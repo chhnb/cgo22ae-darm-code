@@ -184,6 +184,23 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   bool Changed = false, LocalChange = false;
   SmallPtrSet<BasicBlock *, 16> RejectedBBs;
 
+  // In DDG mode, first flatten divergent side-effect-free diamonds, triangles,
+  // and multi-way GEP/ALU boundary ladders bottom-up before region melding.
+  if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+    if (DDGB2BMelder::flattenDivergentPureDiamonds(F, DT, PDT, LI, TTI,
+                                                   ForceMerging)) {
+      Changed = true;
+      if (!NoSimplifyCFGAfterMelding) {
+        if (simplifyFunction(F, TTI)) {
+          DT.recalculate(F);
+          PDT.recalculate(F);
+          LI.releaseMemory();
+          LI.analyze(DT);
+        }
+      }
+    }
+  }
+
   do {
     LocalChange = false;
 

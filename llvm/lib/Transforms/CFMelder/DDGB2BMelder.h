@@ -6,8 +6,11 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/DivergenceAnalysis.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
@@ -129,6 +132,14 @@ public:
 
   /// Estimate 32-bit VGPR slots consumed by a value type (0 for void/i1).
   static int getVGPRSlots(Type *Ty, const DataLayout &DL);
+
+  /// Bottom-up GPU cost-modeled flattening of divergent side-effect-free
+  /// diamonds, triangles, and multi-way if/else-if ladders (e.g., shared-memory
+  /// boundary GEP/ALU ladders) into branchless select + CSE straight-line code.
+  static bool flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
+                                           PostDominatorTree &PDT, LoopInfo &LI,
+                                           const TargetTransformInfo &TTI,
+                                           bool ForceMerging);
 
 private:
   const TargetTransformInfo *TTI;

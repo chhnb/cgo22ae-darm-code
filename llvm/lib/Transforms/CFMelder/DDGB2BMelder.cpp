@@ -2,6 +2,7 @@
 #include "CFMelderUtils.h"
 #include "InstructionMatch.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 
 using namespace llvm;
 
@@ -65,6 +67,25 @@ static cl::opt<int> RegDeltaThreshold(
 static cl::opt<double> MinNetGainThreshold(
     "darm-min-net-gain", cl::init(1.0), cl::Hidden,
     cl::desc("Minimum GPU NetGain required to commit a B2B merge"));
+
+static cl::opt<bool> EnablePureDiamondFlatten(
+    "darm-enable-pure-diamond-flatten", cl::init(true), cl::Hidden,
+    cl::desc("Enable bottom-up branchless flattening of divergent pure "
+             "diamonds and multi-way GEP/ALU ladders in DDG mode"));
+
+static cl::opt<unsigned> PureFlatMaxBlockInsts(
+    "darm-pure-flat-max-insts", cl::init(96), cl::Hidden,
+    cl::desc("Maximum non-terminator instructions in a block after pure "
+             "diamond/ladder flattening"));
+
+static cl::opt<unsigned> PureFlatMaxSelects(
+    "darm-pure-flat-max-selects", cl::init(8), cl::Hidden,
+    cl::desc("Maximum non-trivial PHI selects per flattened pure branch"));
+
+static cl::opt<double> PureFlatBranchBenefit(
+    "darm-pure-flat-branch-benefit", cl::init(8.0), cl::Hidden,
+    cl::desc("AMDGPU EXEC-mask + branch elimination benefit for pure "
+             "diamond/ladder flattening"));
 
 static cl::opt<double> CoalesceBonusWeight(
     "darm-coalesce-bonus", cl::init(3.0), cl::Hidden,
@@ -1933,4 +1954,396 @@ AlignedSeq<Value *> DDGB2BMelder::toAlignedSeq(const B2BPlan &Plan) const {
   Seq.push_back(AlignedPair<Value *>(Plan.LeftBB->getTerminator(),
                                      Plan.RightBB->getTerminator()));
   return Seq;
+}
+
+//===----------------------------------------------------------------------===//
+// Bottom-Up Divergent Pure-Diamond / Ladder Branchless Flattener
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+struct PureCSEKey {
+  unsigned Opcode = 0;
+  Type *Ty = nullptr;
+  unsigned SubclassExtra = 0;
+  SmallVector<Value *, 6> Ops;
+
+  bool operator<(const PureCSEKey &Other) const {
+    if (Opcode != Other.Opcode)
+      return Opcode < Other.Opcode;
+    if (Ty != Other.Ty)
+      return Ty < Other.Ty;
+    if (SubclassExtra != Other.SubclassExtra)
+      return SubclassExtra < Other.SubclassExtra;
+    return Ops < Other.Ops;
+  }
+};
+
+static bool buildPureCSEKey(Instruction *I, PureCSEKey &Key) {
+  if (I->mayHaveSideEffects() || I->mayReadFromMemory() || I->isTerminator() ||
+      isa<PHINode>(I) || isa<AllocaInst>(I) || isa<CallBase>(I))
+    return false;
+
+  if (!isa<BinaryOperator>(I) && !isa<GetElementPtrInst>(I) &&
+      !isa<CastInst>(I) && !isa<CmpInst>(I) && !isa<SelectInst>(I))
+    return false;
+
+  Key.Opcode = I->getOpcode();
+  Key.Ty = I->getType();
+  Key.SubclassExtra = 0;
+  Key.Ops.clear();
+
+  if (auto *CI = dyn_cast<CmpInst>(I)) {
+    Key.SubclassExtra = static_cast<unsigned>(CI->getPredicate());
+  }
+
+  for (Value *Op : I->operands())
+    Key.Ops.push_back(Op);
+
+  if (I->isCommutative() && Key.Ops.size() == 2 && Key.Ops[1] < Key.Ops[0])
+    std::swap(Key.Ops[0], Key.Ops[1]);
+
+  return true;
+}
+
+static void runLocalPureCSE(BasicBlock *BB) {
+  std::map<PureCSEKey, Instruction *> Seen;
+  SmallVector<Instruction *, 16> ToErase;
+
+  for (Instruction &I : *BB) {
+    if (auto *SI = dyn_cast<SelectInst>(&I)) {
+      if (SI->getTrueValue() == SI->getFalseValue()) {
+        SI->replaceAllUsesWith(SI->getTrueValue());
+        ToErase.push_back(SI);
+        continue;
+      }
+    }
+    PureCSEKey Key;
+    if (!buildPureCSEKey(&I, Key))
+      continue;
+    auto It = Seen.find(Key);
+    if (It != Seen.end()) {
+      Instruction *Existing = It->second;
+      Existing->andIRFlags(&I);
+      if (auto *GEP1 = dyn_cast<GetElementPtrInst>(Existing)) {
+        if (auto *GEP2 = dyn_cast<GetElementPtrInst>(&I))
+          GEP1->setIsInBounds(GEP1->isInBounds() && GEP2->isInBounds());
+      }
+      I.replaceAllUsesWith(Existing);
+      ToErase.push_back(&I);
+    } else {
+      Seen.emplace(std::move(Key), &I);
+    }
+  }
+
+  for (Instruction *Dead : ToErase)
+    Dead->eraseFromParent();
+}
+
+static bool isPureFlattenableSideBB(BasicBlock *SideBB, BasicBlock *ExpectedPred,
+                                    BasicBlock *JoinBB, unsigned &OutInsts,
+                                    double &OutCost) {
+  OutInsts = 0;
+  OutCost = 0.0;
+
+  if (!SideBB || SideBB->getSinglePredecessor() != ExpectedPred)
+    return false;
+  if (isa<PHINode>(SideBB->front()))
+    return false;
+
+  auto *Term = dyn_cast<BranchInst>(SideBB->getTerminator());
+  if (!Term || !Term->isUnconditional() || Term->getSuccessor(0) != JoinBB)
+    return false;
+
+  for (Instruction &I : *SideBB) {
+    if (I.isTerminator())
+      break;
+    if (I.mayHaveSideEffects() || I.mayReadFromMemory() || isa<CallBase>(&I) ||
+        isa<AllocaInst>(&I))
+      return false;
+    // Never speculate expensive GPU div/rem instructions.
+    switch (I.getOpcode()) {
+    case Instruction::UDiv:
+    case Instruction::SDiv:
+    case Instruction::URem:
+    case Instruction::SRem:
+    case Instruction::FDiv:
+    case Instruction::FRem:
+      return false;
+    default:
+      break;
+    }
+    if (!isSafeToSpeculativelyExecute(&I))
+      return false;
+
+    // Ensure every external use is strictly a PHINode in JoinBB.
+    for (User *U : I.users()) {
+      auto *UI = dyn_cast<Instruction>(U);
+      if (!UI)
+        return false;
+      if (UI->getParent() != SideBB) {
+        if (UI->getParent() != JoinBB || !isa<PHINode>(UI))
+          return false;
+      }
+    }
+
+    ++OutInsts;
+    if (isa<GetElementPtrInst>(&I) || isa<CastInst>(&I))
+      OutCost += 0.25;
+    else if (isa<SelectInst>(&I))
+      OutCost += 0.5;
+    else if (I.getType()->isFloatingPointTy())
+      OutCost += 1.0;
+    else
+      OutCost += 0.5;
+  }
+
+  return true;
+}
+
+static void hoistPureSideBBInto(BasicBlock *SideBB, BasicBlock *HeaderBB,
+                                Instruction *InsertBefore) {
+  SmallVector<Instruction *, 16> Insts;
+  for (Instruction &I : *SideBB) {
+    if (!I.isTerminator())
+      Insts.push_back(&I);
+  }
+  for (Instruction *I : Insts) {
+    // Drop poison-generating flags when speculating across a branch.
+    if (auto *OBO = dyn_cast<OverflowingBinaryOperator>(I)) {
+      (void)OBO;
+      I->setHasNoUnsignedWrap(false);
+      I->setHasNoSignedWrap(false);
+    }
+    if (auto *PEO = dyn_cast<PossiblyExactOperator>(I)) {
+      (void)PEO;
+      I->setIsExact(false);
+    }
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(I))
+      GEP->setIsInBounds(false);
+    I->moveBefore(InsertBefore);
+  }
+}
+
+} // namespace
+
+bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
+                                                PostDominatorTree &PDT,
+                                                LoopInfo &LI,
+                                                const TargetTransformInfo &TTI,
+                                                bool ForceMerging) {
+  if (!EnablePureDiamondFlatten)
+    return false;
+
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  bool AnyChanged = false;
+  SmallPtrSet<BasicBlock *, 16> FlattenedLadderBBs;
+
+  // Iterate bottom-up until fixed point so nested if/else-if/else ladders
+  // (e.g., SRAD 9-way & 4-way shared-memory boundary ladders) collapse cleanly.
+  bool RoundChanged = false;
+  do {
+    RoundChanged = false;
+
+    std::unique_ptr<GPUDivergenceAnalysis> GPUDA;
+    if (TTI.hasBranchDivergence())
+      GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
+
+    // Collect post-order snapshot of BBs so inner branches flatten before outer.
+    SmallVector<BasicBlock *, 32> PostOrderBBs;
+    for (BasicBlock *BB : post_order(&F))
+      PostOrderBBs.push_back(BB);
+
+    SmallPtrSet<BasicBlock *, 16> ErasedBBs;
+
+    for (BasicBlock *H : PostOrderBBs) {
+      if (ErasedBBs.count(H))
+        continue;
+
+      auto *BI = dyn_cast<BranchInst>(H->getTerminator());
+      if (!BI || !BI->isConditional())
+        continue;
+
+      if (!ForceMerging && SkipUniformBranchInDDG && GPUDA &&
+          !GPUDA->isDivergent(*BI))
+        continue;
+
+      BasicBlock *TBB = BI->getSuccessor(0);
+      BasicBlock *FBB = BI->getSuccessor(1);
+      if (TBB == FBB || TBB == H || FBB == H)
+        continue;
+
+      enum class ShapeKind { None, Diamond, TriangleT, TriangleF };
+      ShapeKind Shape = ShapeKind::None;
+      BasicBlock *JoinBB = nullptr;
+      unsigned InstsT = 0, InstsF = 0;
+      double CostT = 0.0, CostF = 0.0;
+
+      // Check Diamond: H -> {TBB, FBB} -> JoinBB
+      auto *TTerm = dyn_cast<BranchInst>(TBB->getTerminator());
+      auto *FTerm = dyn_cast<BranchInst>(FBB->getTerminator());
+      if (TTerm && TTerm->isUnconditional() && FTerm &&
+          FTerm->isUnconditional() &&
+          TTerm->getSuccessor(0) == FTerm->getSuccessor(0)) {
+        BasicBlock *CandJoin = TTerm->getSuccessor(0);
+        if (CandJoin != H && CandJoin != TBB && CandJoin != FBB &&
+            isPureFlattenableSideBB(TBB, H, CandJoin, InstsT, CostT) &&
+            isPureFlattenableSideBB(FBB, H, CandJoin, InstsF, CostF)) {
+          Shape = ShapeKind::Diamond;
+          JoinBB = CandJoin;
+        }
+      }
+
+      // Check Triangle-T: H -> TBB -> JoinBB (= FBB)
+      if (Shape == ShapeKind::None && TTerm && TTerm->isUnconditional() &&
+          TTerm->getSuccessor(0) == FBB &&
+          isPureFlattenableSideBB(TBB, H, FBB, InstsT, CostT)) {
+        Shape = ShapeKind::TriangleT;
+        JoinBB = FBB;
+      }
+
+      // Check Triangle-F: H -> FBB -> JoinBB (= TBB)
+      if (Shape == ShapeKind::None && FTerm && FTerm->isUnconditional() &&
+          FTerm->getSuccessor(0) == TBB &&
+          isPureFlattenableSideBB(FBB, H, TBB, InstsF, CostF)) {
+        Shape = ShapeKind::TriangleF;
+        JoinBB = TBB;
+      }
+
+      if (Shape == ShapeKind::None || !JoinBB)
+        continue;
+
+      // Avoid folding across loop headers where H is outside and JoinBB is header.
+      if (LI.isLoopHeader(JoinBB) &&
+          LI.getLoopFor(H) != LI.getLoopFor(JoinBB))
+        continue;
+
+      // Evaluate PHI select count and type legality in JoinBB.
+      BasicBlock *TEdge = (Shape == ShapeKind::TriangleF) ? H : TBB;
+      BasicBlock *FEdge = (Shape == ShapeKind::TriangleT) ? H : FBB;
+
+      unsigned NumSelects = 0;
+      double SelectCost = 0.0;
+      bool IllegalPHI = false;
+      for (PHINode &PN : JoinBB->phis()) {
+        int IdxT = PN.getBasicBlockIndex(TEdge);
+        int IdxF = PN.getBasicBlockIndex(FEdge);
+        if (IdxT < 0 || IdxF < 0) {
+          IllegalPHI = true;
+          break;
+        }
+        Value *VT = PN.getIncomingValue(IdxT);
+        Value *VF = PN.getIncomingValue(IdxF);
+        if (VT != VF) {
+          if (PN.getType()->isAggregateType()) {
+            IllegalPHI = true;
+            break;
+          }
+          int Slots = getVGPRSlots(PN.getType(), DL);
+          if (Slots > 2) {
+            IllegalPHI = true;
+            break;
+          }
+          ++NumSelects;
+          SelectCost += CostSelectUnit * std::max(1, Slots);
+        }
+      }
+      if (IllegalPHI || NumSelects > PureFlatMaxSelects)
+        continue;
+
+      // Enforce total block size bound so VGPR pressure stays in high Occupancy.
+      unsigned HNonTerm = H->size() > 0 ? (H->size() - 1) : 0;
+      unsigned TotalAfter = HNonTerm + InstsT + InstsF + NumSelects;
+      if (TotalAfter > PureFlatMaxBlockInsts)
+        continue;
+
+      // Compute AMDGPU branch-elimination NetGain:
+      // In a divergent diamond, both arms already serialize on the wavefront,
+      // so flattening adds at most the smaller arm (or 0 for an already-live
+      // ladder spine) plus select cost, while saving EXEC mask save/xor/or.
+      double SpecExtraCost = 0.0;
+      if (Shape == ShapeKind::Diamond) {
+        SpecExtraCost = std::min(CostT, CostF);
+      } else if (Shape == ShapeKind::TriangleT) {
+        bool IsLadderSpine = FlattenedLadderBBs.count(TBB) != 0;
+        SpecExtraCost = IsLadderSpine ? 0.0 : CostT;
+      } else {
+        bool IsLadderSpine = FlattenedLadderBBs.count(FBB) != 0;
+        SpecExtraCost = IsLadderSpine ? 0.0 : CostF;
+      }
+
+      double NetGain = PureFlatBranchBenefit - SelectCost - SpecExtraCost;
+      if (NetGain <= 0.0)
+        continue;
+
+      INFO << "DDG-B2B pure-diamond flatten at BB ";
+      H->printAsOperand(errs(), false);
+      errs() << " -> Join ";
+      JoinBB->printAsOperand(errs(), false);
+      errs() << " (selects=" << NumSelects
+             << ", NetGain=" << format("%.2f", NetGain) << ")\n";
+
+      Value *Cond = BI->getCondition();
+
+      // 1. Hoist pure instructions from side block(s) into H before BI.
+      if (Shape == ShapeKind::Diamond || Shape == ShapeKind::TriangleT)
+        hoistPureSideBBInto(TBB, H, BI);
+      if (Shape == ShapeKind::Diamond || Shape == ShapeKind::TriangleF)
+        hoistPureSideBBInto(FBB, H, BI);
+
+      // 2. Deduplicate identical GEPs/adds across the merged arms right away
+      //    so PHIs whose arms become identical avoid emitting redundant selects.
+      runLocalPureCSE(H);
+
+      // 3. Rewrite JoinBB's PHINodes using select i1 Cond, VT, VF.
+      for (PHINode &PN : JoinBB->phis()) {
+        Value *VT = PN.getIncomingValueForBlock(TEdge);
+        Value *VF = PN.getIncomingValueForBlock(FEdge);
+        Value *MergedVal =
+            (VT == VF) ? VT
+                       : SelectInst::Create(Cond, VT, VF, "ddg.flat.sel", BI);
+        if (Shape == ShapeKind::Diamond) {
+          PN.removeIncomingValue(TBB, /*DeletePHIIfEmpty=*/false);
+          PN.removeIncomingValue(FBB, /*DeletePHIIfEmpty=*/false);
+          PN.addIncoming(MergedVal, H);
+        } else if (Shape == ShapeKind::TriangleT) {
+          PN.removeIncomingValue(TBB, /*DeletePHIIfEmpty=*/false);
+          PN.setIncomingValueForBlock(H, MergedVal);
+        } else {
+          PN.removeIncomingValue(FBB, /*DeletePHIIfEmpty=*/false);
+          PN.setIncomingValueForBlock(H, MergedVal);
+        }
+      }
+
+      // 4. Replace conditional branch with unconditional jump to JoinBB.
+      BranchInst::Create(JoinBB, H);
+      BI->eraseFromParent();
+
+      if (Shape == ShapeKind::Diamond || Shape == ShapeKind::TriangleT) {
+        TBB->eraseFromParent();
+        ErasedBBs.insert(TBB);
+      }
+      if (Shape == ShapeKind::Diamond || Shape == ShapeKind::TriangleF) {
+        FBB->eraseFromParent();
+        ErasedBBs.insert(FBB);
+      }
+
+      FlattenedLadderBBs.insert(H);
+      RoundChanged = true;
+      AnyChanged = true;
+    }
+
+    if (RoundChanged) {
+      DT.recalculate(F);
+      PDT.recalculate(F);
+      LI.releaseMemory();
+      LI.analyze(DT);
+    }
+  } while (RoundChanged);
+
+  if (AnyChanged) {
+    assert(!verifyFunction(F, &errs()) &&
+           "flattenDivergentPureDiamonds generated invalid LLVM IR!");
+  }
+  return AnyChanged;
 }

@@ -61,6 +61,7 @@ def main():
                 "src": src,
                 "block_size": bs,
                 "opt_level": opt_lvl,
+                "extra_defs": ["-mllvm", "-jump-threading-threshold=0"] if name == "NQU" else [],
                 "hipcc_extra": hipcc_extra,
                 "args": args_fn(bs),
             }
