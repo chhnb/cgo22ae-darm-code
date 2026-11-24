@@ -1,0 +1,144 @@
+#ifndef LLVM_LIB_TRANSFORMS_DDG_B2B_MELDER_H
+#define LLVM_LIB_TRANSFORMS_DDG_B2B_MELDER_H
+
+#include "SeqAlignmentUtils.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/DivergenceAnalysis.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/Instruction.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/raw_ostream.h"
+
+namespace llvm {
+
+enum class CFMelderB2BMode {
+  SW,  // Original DARM Smith-Waterman sequence alignment
+  DDG  // DDG-based co-scheduling + GPU NetGain cost model + 3-state CodeGen
+};
+
+extern cl::opt<CFMelderB2BMode> B2BMeldingMode;
+extern cl::opt<bool> SkipUniformBranchInDDG;
+extern cl::opt<bool> DumpB2BPlan;
+
+/// Detailed breakdown of GPU NetGain for a B2B merge plan.
+/// All quantities are normalized to 1.0 = one 32-bit VALU throughput unit.
+struct B2BCostBreakdown {
+  double DivBenefit = 0.0;      // Saved divergent execution + coalescing bonus
+  double SelectCost = 0.0;      // Cost of v_cndmask / select instructions added
+  double SplitCostDelta = 0.0;  // Net CFG split cost vs original 1x 2-way split
+  double SpecCost = 0.0;        // Resource cost of speculated pure I-G insts
+  double RegPressureCost = 0.0; // Penalty for peak VGPR live-range increase
+  int PeakVGPROrig = 0;
+  int PeakVGPRNew = 0;
+  unsigned NumMerged = 0;
+  unsigned NumSpecL = 0;
+  unsigned NumSpecR = 0;
+  unsigned NumBranch1Way = 0;
+  unsigned NumBranch2Way = 0;
+  unsigned NumSelects = 0;
+  unsigned NumCommutativeSwaps = 0;
+
+  double getNetGain() const {
+    return DivBenefit - SelectCost - SplitCostDelta - SpecCost -
+           RegPressureCost;
+  }
+
+  void print(raw_ostream &OS) const;
+};
+
+/// A single step produced by the dual-ready-queue DDG scheduler.
+struct B2BStep {
+  enum Kind {
+    MERGE,       // Both L and R emitted as one shared instruction
+    SPECULATE_L, // Pure lightweight L inst emitted unconditionally in shared BB
+    SPECULATE_R, // Pure lightweight R inst emitted unconditionally in shared BB
+    BRANCH_L,    // Side-effecting/heavy L inst isolated in conditional block
+    BRANCH_R     // Side-effecting/heavy R inst isolated in conditional block
+  };
+
+  Kind StepKind;
+  Instruction *LeftI = nullptr;
+  Instruction *RightI = nullptr;
+  bool SwapRightOperands = false;
+};
+
+/// Coalesced emission segment for 3-state IR CodeGen.
+struct B2BSegment {
+  bool IsBranch = false;
+  // Used when !IsBranch (MERGE, SPECULATE_L, SPECULATE_R)
+  SmallVector<B2BStep, 16> SharedSteps;
+  // Used when IsBranch: emitted as a single 2-way if-then-else or 1-way if
+  SmallVector<Instruction *, 8> BranchLeftInsts;
+  SmallVector<Instruction *, 8> BranchRightInsts;
+};
+
+/// Complete plan-then-commit artifact for merging two basic blocks.
+struct B2BPlan {
+  BasicBlock *LeftBB = nullptr;
+  BasicBlock *RightBB = nullptr;
+  BasicBlock *DivergentBB = nullptr;
+  BasicBlock *MergeBB = nullptr;
+  Value *DivergentCond = nullptr;
+  bool IsCanonicalDiamond = false;
+
+  SmallVector<B2BStep, 32> Steps;
+  SmallVector<B2BSegment, 8> Segments;
+  B2BCostBreakdown Cost;
+
+  bool isProfitable() const;
+  void print(raw_ostream &OS) const;
+};
+
+/// DDG-based Basic-Block-to-Basic-Block melder tailored for AMDGPU / ROCm.
+class DDGB2BMelder {
+public:
+  DDGB2BMelder(const TargetTransformInfo *TTI,
+               const GPUDivergenceAnalysis *GPUDA, AAResults *AA);
+
+  /// Strict GPU-safe instruction compatibility check (GEP struct indices,
+  /// address spaces, intrinsic immarg, convergent ops, etc.).
+  static bool canMatchInstructions(Instruction *L, Instruction *R);
+
+  /// Whether two basic blocks form a canonical diamond:
+  /// DivergentBB -> {LeftBB, RightBB} -> MergeBB, single predecessors, no
+  /// internal PHIs in LeftBB/RightBB.
+  static bool isCanonicalDiamond(BasicBlock *DivergentBB, BasicBlock *LeftBB,
+                                 BasicBlock *RightBB, BasicBlock *&OutMergeBB);
+
+  /// Plan a B2B merge without mutating any IR (Plan-then-Commit).
+  B2BPlan planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
+                        BasicBlock *DivergentBB, Value *DivergentCond);
+
+  /// Emit ultra-clean 3-state IR directly for a canonical diamond plan.
+  /// Returns true if IR was transformed.
+  bool emitCanonicalDiamond(const B2BPlan &Plan);
+
+  /// Convert a DDG plan into an AlignedSeq<Value *> so RegionMelder can also
+  /// leverage DDG alignment for basic blocks inside multi-block regions.
+  AlignedSeq<Value *> toAlignedSeq(const B2BPlan &Plan) const;
+
+  /// Helper used by RegionMelder in DDG mode to check if an unmatched inst
+  /// can stay in the shared block (speculated) instead of splitting CFG.
+  bool shouldSpeculateUnmatched(Instruction *I) const;
+
+  /// Query the normalized AMDGPU divergence-saving benefit of an instruction.
+  double getInstructionBenefit(const Instruction *I) const;
+
+  /// Estimate 32-bit VGPR slots consumed by a value type (0 for void/i1).
+  static int getVGPRSlots(Type *Ty, const DataLayout &DL);
+
+private:
+  const TargetTransformInfo *TTI;
+  const GPUDivergenceAnalysis *GPUDA;
+  AAResults *AA;
+
+  double getCoalescingBonus(const Instruction *L, const Instruction *R) const;
+  bool canSafelySpeculate(const Instruction *I) const;
+};
+
+} // namespace llvm
+
+#endif

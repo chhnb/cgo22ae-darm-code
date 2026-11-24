@@ -1,6 +1,7 @@
 #ifndef LLVM_LIB_TRANSFORMS_REGION_MELDER_H
 #define LLVM_LIB_TRANSFORMS_REGION_MELDER_H
 
+#include "DDGB2BMelder.h"
 #include "RegionAnalyzer.h"
 #include "InstructionMatch.h"
 #include "SmithWaterman.h"
@@ -41,6 +42,13 @@ public:
 class RegionMelder {
 private:
   RegionAnalyzer &MA;
+  const TargetTransformInfo *TTI = nullptr;
+  const GPUDivergenceAnalysis *GPUDA = nullptr;
+  AAResults *AA = nullptr;
+
+  // Select CSE cache and commutative operand-swap map used in DDG mode
+  DenseMap<std::pair<Value *, Value *>, Value *> SelectCache;
+  DenseMap<Instruction *, bool> SwapRightOperandsMap;
 
   // entry and exits of currently merging regions
   // if single BB, exit is null
@@ -133,9 +141,12 @@ private:
   Region* getRegionToReplicate(BasicBlock * MatchedBlock, BasicBlock* PathEntry);
 
 public:
-  RegionMelder(RegionAnalyzer &MA) : MA(MA) {}
-  // meld I'th region pair
-  void merge(unsigned Index);
+  RegionMelder(RegionAnalyzer &MA, const TargetTransformInfo *TTI = nullptr,
+               const GPUDivergenceAnalysis *GPUDA = nullptr,
+               AAResults *AA = nullptr)
+      : MA(MA), TTI(TTI), GPUDA(GPUDA), AA(AA) {}
+  // meld I'th region pair; returns true if IR was modified
+  bool merge(unsigned Index);
 
 };
 

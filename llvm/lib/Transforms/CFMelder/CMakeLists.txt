@@ -24,7 +24,8 @@
 
 add_llvm_component_library(LLVMCFMelder
   CFMelder.cpp
-  CFMelderUtils.cpp 
+  CFMelderUtils.cpp
+  DDGB2BMelder.cpp
   InstructionMatch.cpp
   RegionAnalyzer.cpp
   RegionMelder.cpp

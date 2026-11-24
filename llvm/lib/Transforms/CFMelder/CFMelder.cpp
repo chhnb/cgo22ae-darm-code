@@ -12,7 +12,9 @@
 //===----------------------------------------------------------------------===//
 #include "llvm/Transforms/CFMelder/CFMelder.h"
 #include "CFMelderUtils.h"
+#include "DDGB2BMelder.h"
 #include "RegionMelder.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/DivergenceAnalysis.h"
@@ -142,7 +144,8 @@ static bool simplifyFunction(Function& F, TargetTransformInfo& TTI) {
 }
 
 static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
-                    LoopInfo &LI, TargetTransformInfo &TTI) {
+                    LoopInfo &LI, TargetTransformInfo &TTI,
+                    AAResults *AA = nullptr) {
 
   // if the target does not has branch divergence, just exit
   if (!TTI.hasBranchDivergence() && !ForceMerging)
@@ -179,31 +182,60 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   //   return false;
 
   bool Changed = false, LocalChange = false;
+  SmallPtrSet<BasicBlock *, 16> RejectedBBs;
 
   do {
     LocalChange = false;
 
+    std::unique_ptr<GPUDivergenceAnalysis> GPUDA;
+    if (B2BMeldingMode == CFMelderB2BMode::DDG && TTI.hasBranchDivergence()) {
+      GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
+    }
+
     for (auto &BB : F) {
+      if (RejectedBBs.count(&BB))
+        continue;
+
       // check if this BB is the enrty to a diamond shaped control-flow
       if (Utils::isValidMergeLocation(BB, PDT)) {
+        // In DDG mode, skip branches proven uniform by GPUDivergenceAnalysis
+        if (B2BMeldingMode == CFMelderB2BMode::DDG && SkipUniformBranchInDDG &&
+            GPUDA && !ForceMerging &&
+            !GPUDA->isDivergent(*BB.getTerminator())) {
+          INFO << "DDG-B2B skipping uniform branch at BB ";
+          BB.printAsOperand(errs(), false);
+          errs() << "\n";
+          RejectedBBs.insert(&BB);
+          continue;
+        }
+
         INFO << "Valid merge location found at BB ";
         BB.printAsOperand(errs(), false);
         errs() << "\n";
 
         RegionAnalyzer MA(&BB, DT, PDT);
         MA.computeRegionMatch();
-        if (MA.hasAnyProfitableMatch()) {
-          INFO << "Melding is profitable\n";
+
+        // In DDG mode, allow single-BB pairs to be gated by DDG NetGain model
+        // directly instead of DARM's coarse opcode-frequency heuristic.
+        bool TryDDGB2B =
+            (B2BMeldingMode == CFMelderB2BMode::DDG &&
+             MA.regionMatchSize() == 1 && !MA.requireRegionReplication() &&
+             !MA.getRegionMatchExitBlocks(0).first &&
+             !MA.getRegionMatchExitBlocks(0).second);
+
+        if (MA.hasAnyProfitableMatch() || TryDDGB2B) {
+          INFO << "Melding candidate found\n";
 
           for (unsigned I = 0; I < MA.regionMatchSize(); I++) {
-            // skip unprofitable melding
-            if (!MA.isRegionMatchProfitable(I))
+            // skip unprofitable melding (unless DDG B2B will evaluate NetGain)
+            if (!TryDDGB2B && !MA.isRegionMatchProfitable(I))
               continue;
-            RegionMelder RM(MA);
-            RM.merge(I);
-            LocalChange = true;
-            MA.recomputeControlFlowAnalyses();
-            
+            RegionMelder RM(MA, &TTI, GPUDA.get(), AA);
+            if (RM.merge(I)) {
+              LocalChange = true;
+              MA.recomputeControlFlowAnalyses();
+            }
           }
           if (LocalChange) {
             if(!NoSimplifyCFGAfterMelding){
@@ -213,7 +245,13 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                 PDT.recalculate(F);
               }
             }
+            if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+              LI.releaseMemory();
+              LI.analyze(DT);
+            }
             break;
+          } else {
+            RejectedBBs.insert(&BB);
           }
         }
       }
@@ -235,7 +273,8 @@ bool CFMelderLegacyPass::runOnFunction(Function &F) {
   auto &PDT = getAnalysis<PostDominatorTreeWrapperPass>().getPostDomTree();
   auto &TTI = getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F);
   auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
-  return runImpl(F, DT, PDT, LI, TTI);
+  auto &AA = getAnalysis<AAResultsWrapperPass>().getAAResults();
+  return runImpl(F, DT, PDT, LI, TTI, &AA);
 }
 
 void CFMelderLegacyPass::getAnalysisUsage(AnalysisUsage &AU) const {
@@ -243,6 +282,7 @@ void CFMelderLegacyPass::getAnalysisUsage(AnalysisUsage &AU) const {
   AU.addRequired<DominatorTreeWrapperPass>();
   AU.addRequired<TargetTransformInfoWrapperPass>();
   AU.addRequired<LoopInfoWrapperPass>();
+  AU.addRequired<AAResultsWrapperPass>();
 }
 
 PreservedAnalyses CFMelderPass::run(Function &F, FunctionAnalysisManager &AM) {
@@ -251,8 +291,9 @@ PreservedAnalyses CFMelderPass::run(Function &F, FunctionAnalysisManager &AM) {
   auto &PDT = AM.getResult<PostDominatorTreeAnalysis>(F);
   auto &TTI = AM.getResult<TargetIRAnalysis>(F);
   auto &LI = AM.getResult<LoopAnalysis>(F);
+  auto &AA = AM.getResult<AAManager>(F);
 
-  if (!runImpl(F, DT, PDT, LI, TTI)) {
+  if (!runImpl(F, DT, PDT, LI, TTI, &AA)) {
     // No changes, all analyses are preserved.
     return PreservedAnalyses::all();
   }
@@ -270,6 +311,8 @@ INITIALIZE_PASS_BEGIN(CFMelderLegacyPass, "cfmelder",
 INITIALIZE_PASS_DEPENDENCY(PostDominatorTreeWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(DominatorTreeWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(TargetTransformInfoWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(AAResultsWrapperPass)
 INITIALIZE_PASS_END(CFMelderLegacyPass, "cfmelder", "Meld similar control-flow",
                     false, false)
 

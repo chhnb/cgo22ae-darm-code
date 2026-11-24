@@ -37,6 +37,21 @@ STATISTIC(InstrAlignTime, "Time spent in instruction alignment in microseconds")
 
 AlignedSeq<Value *> RegionMelder::getAlignmentOfBlocks(BasicBlock *LeftBb,
                                                        BasicBlock *RightBb) {
+  if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+    DDGB2BMelder Melder(TTI, GPUDA, AA);
+    B2BPlan Plan = Melder.planBlockPair(LeftBb, RightBb, MA.getDivergentBlock(),
+                                        MA.getDivergentCondition());
+    for (const auto &Seg : Plan.Segments) {
+      if (!Seg.IsBranch) {
+        for (const auto &St : Seg.SharedSteps) {
+          if (St.StepKind == B2BStep::MERGE && St.SwapRightOperands)
+            SwapRightOperandsMap[St.LeftI] = true;
+        }
+      }
+    }
+    return Melder.toAlignedSeq(Plan);
+  }
+
   // do sequence aligment
   SmallVector<Value *, 32> LSeq;
   SmallVector<Value *, 32> RSeq;
@@ -145,6 +160,8 @@ void RegionMelder::cloneInstructions() {
           Instruction *RightI = dyn_cast<Instruction>(REntry);
 
           Instruction *NewI = cloneInstruction(LeftI, Builder);
+          if (B2BMeldingMode == CFMelderB2BMode::DDG)
+            NewI->andIRFlags(RightI);
 
           // update the maps
           MergedValuesToLeftValues[NewI] = LeftI;
@@ -156,6 +173,7 @@ void RegionMelder::cloneInstructions() {
         }
       }
     } else {
+      DDGB2BMelder DDGHelper(TTI, GPUDA, AA);
       if (LEntry != nullptr && !isa<PHINode>(LEntry)) {
         Instruction *LeftI = dyn_cast<Instruction>(LEntry);
         Instruction *NewI = cloneInstruction(LeftI, Builder);
@@ -172,8 +190,16 @@ void RegionMelder::cloneInstructions() {
         assert(ClonedRightParentIt != MergedValuesToRightValues.end() &&
                "Cloned left BB not found for right value!");
         // if (cast<BasicBlock>(ClonedRightParentIt->second)->size() > 1)
-        if(requireUnpredication(LeftI->getParent(), cast<BasicBlock>(ClonedRightParentIt->second)))
-          updateSplitRangeMap(true, NewI);
+        if (requireUnpredication(
+                LeftI->getParent(),
+                cast<BasicBlock>(ClonedRightParentIt->second))) {
+          if (B2BMeldingMode == CFMelderB2BMode::DDG &&
+              DDGHelper.shouldSpeculateUnmatched(LeftI)) {
+            NewI->dropPoisonGeneratingFlags();
+          } else {
+            updateSplitRangeMap(true, NewI);
+          }
+        }
       }
 
       if (REntry != nullptr && !isa<PHINode>(REntry)) {
@@ -192,8 +218,16 @@ void RegionMelder::cloneInstructions() {
         assert(ClonedLeftParentIt != MergedValuesToLeftValues.end() &&
                "Cloned left BB not found for right value!");
         // if (cast<BasicBlock>(ClonedLeftParentIt->second)->size() > 1)
-        if(requireUnpredication(RightI->getParent(), cast<BasicBlock>(ClonedLeftParentIt->second)))
-          updateSplitRangeMap(false, NewI);
+        if (requireUnpredication(
+                RightI->getParent(),
+                cast<BasicBlock>(ClonedLeftParentIt->second))) {
+          if (B2BMeldingMode == CFMelderB2BMode::DDG &&
+              DDGHelper.shouldSpeculateUnmatched(RightI)) {
+            NewI->dropPoisonGeneratingFlags();
+          } else {
+            updateSplitRangeMap(false, NewI);
+          }
+        }
       }
     }
   }
@@ -419,13 +453,17 @@ void RegionMelder::setOprendsForNonMatchingStore(StoreInst *SI, bool IsLeft) {
 
 void RegionMelder::setOperends(Instruction *LeftI, Instruction *RightI,
                                Instruction *MergedI) {
+  bool SwapR = (B2BMeldingMode == CFMelderB2BMode::DDG && LeftI && RightI &&
+                MergedI->getNumOperands() == 2 &&
+                SwapRightOperandsMap.lookup(LeftI));
+
   for (unsigned I = 0; I < MergedI->getNumOperands(); I++) {
     Value *LeftOp = nullptr, *RightOp = nullptr;
 
     if (LeftI)
       LeftOp = LeftI->getOperand(I);
     if (RightI)
-      RightOp = RightI->getOperand(I);
+      RightOp = RightI->getOperand(SwapR ? (1 - I) : I);
 
     if (LeftOp && OrigToMergedValues.find(LeftOp) != OrigToMergedValues.end())
       LeftOp = OrigToMergedValues[LeftOp];
@@ -435,9 +473,23 @@ void RegionMelder::setOperends(Instruction *LeftI, Instruction *RightI,
     // if the operends are different add a select to pick the correct one
     Value *NewOp = LeftOp ? LeftOp : RightOp;
     if (LeftOp && RightOp && LeftOp != RightOp) {
+      if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+        auto It = SelectCache.find({LeftOp, RightOp});
+        if (It != SelectCache.end()) {
+          if (auto *CachedI = dyn_cast<Instruction>(It->second)) {
+            if (CachedI->getParent() == MergedI->getParent()) {
+              NewOp = CachedI;
+              MergedI->setOperand(I, NewOp);
+              continue;
+            }
+          }
+        }
+      }
       SelectInst *Select =
           SelectInst::Create(MA.getDivergentCondition(), LeftOp, RightOp,
                              "merged.select", MergedI);
+      if (B2BMeldingMode == CFMelderB2BMode::DDG)
+        SelectCache[{LeftOp, RightOp}] = Select;
       NewOp = dyn_cast<Value>(Select);
     }
 
@@ -565,9 +617,39 @@ Region* RegionMelder::getRegionToReplicate(BasicBlock * MatchedBlock, BasicBlock
 }
 
 
-void RegionMelder::merge(unsigned Index) {
+bool RegionMelder::merge(unsigned Index) {
 
   bool RegionAlreadySimplified = false;
+
+  // Plan-then-Commit fast path for B2B in DDG mode (before any CFG mutation!)
+  if (B2BMeldingMode == CFMelderB2BMode::DDG && !MA.requireRegionReplication()) {
+    auto ExitBlocks = MA.getRegionMatchExitBlocks(Index);
+    if (!ExitBlocks.first && !ExitBlocks.second) {
+      EntryBlockL = MA.getRegionMatchEntryBlocks(Index).first;
+      EntryBlockR = MA.getRegionMatchEntryBlocks(Index).second;
+
+      DDGB2BMelder Melder(TTI, GPUDA, AA);
+      B2BPlan Plan = Melder.planBlockPair(
+          EntryBlockL, EntryBlockR, MA.getDivergentBlock(),
+          MA.getDivergentCondition());
+
+      if (!Plan.isProfitable()) {
+        INFO << "DDG-B2B rejected unprofitable merge (NetGain="
+             << Plan.Cost.getNetGain() << ")\n";
+        return false;
+      }
+
+      if (Plan.IsCanonicalDiamond && !DisableMelding) {
+        INFO << "DDG-B2B committing canonical diamond merge (NetGain="
+             << Plan.Cost.getNetGain() << ")\n";
+        if (Melder.emitCanonicalDiamond(Plan)) {
+          BBToBBMeldings++;
+          NumMeldings++;
+          return true;
+        }
+      }
+    }
+  }
 
   if (MA.requireRegionReplication()) {
     INFO << "Replicating regions in BB-region match\n";
@@ -729,6 +811,7 @@ void RegionMelder::merge(unsigned Index) {
   // verify the function
   // assert(!verifyFunction(*MA.getParentFunction()) &&
   //        "function verification failed!");
+  return true;
 }
 
 void RegionMelder::linearizeBb(BasicBlock *BB,
