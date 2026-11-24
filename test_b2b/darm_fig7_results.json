@@ -18,7 +18,7 @@
       "vmem": 2,
       "isa": 448
     },
-    "time_ms": 6.35069,
+    "time_ms": 6.3326,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -42,8 +42,8 @@
       "vmem": 2,
       "isa": 448
     },
-    "time_ms": 6.34556,
-    "speedup_vs_base": 1.0008084392866823,
+    "time_ms": 6.32316,
+    "speedup_vs_base": 1.0014929244238642,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -66,8 +66,8 @@
       "vmem": 2,
       "isa": 351
     },
-    "time_ms": 6.26479,
-    "speedup_vs_base": 1.0137115529810259,
+    "time_ms": 6.2302,
+    "speedup_vs_base": 1.016436069468075,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -90,9 +90,9 @@
       "vmem": 2,
       "isa": 351
     },
-    "time_ms": 6.26269,
-    "speedup_vs_base": 1.014051469895524,
-    "speedup_vs_sw": 1.0003353191679614,
+    "time_ms": 6.22493,
+    "speedup_vs_base": 1.017296580041864,
+    "speedup_vs_sw": 1.000846595865335,
     "ok": true
   },
   {
@@ -114,7 +114,7 @@
       "vmem": 2,
       "isa": 613
     },
-    "time_ms": 4.40238,
+    "time_ms": 4.39118,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -138,8 +138,8 @@
       "vmem": 2,
       "isa": 613
     },
-    "time_ms": 4.4067,
-    "speedup_vs_base": 0.9990196745864253,
+    "time_ms": 4.39005,
+    "speedup_vs_base": 1.0002574002574005,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -162,8 +162,8 @@
       "vmem": 2,
       "isa": 478
     },
-    "time_ms": 4.25167,
-    "speedup_vs_base": 1.03544724778734,
+    "time_ms": 4.23982,
+    "speedup_vs_base": 1.0356996287578246,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -186,9 +186,9 @@
       "vmem": 2,
       "isa": 478
     },
-    "time_ms": 4.25934,
-    "speedup_vs_base": 1.033582667737255,
-    "speedup_vs_sw": 0.9981992515272319,
+    "time_ms": 4.24046,
+    "speedup_vs_base": 1.035543313697099,
+    "speedup_vs_sw": 0.9998490729779317,
     "ok": true
   },
   {
@@ -210,7 +210,7 @@
       "vmem": 2,
       "isa": 804
     },
-    "time_ms": 5.23101,
+    "time_ms": 5.22285,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -234,8 +234,8 @@
       "vmem": 2,
       "isa": 804
     },
-    "time_ms": 5.2187,
-    "speedup_vs_base": 1.0023588249947306,
+    "time_ms": 5.21469,
+    "speedup_vs_base": 1.001564810180471,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -258,8 +258,8 @@
       "vmem": 2,
       "isa": 625
     },
-    "time_ms": 4.90333,
-    "speedup_vs_base": 1.0668280535880719,
+    "time_ms": 4.88588,
+    "speedup_vs_base": 1.0689681285663994,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -282,9 +282,9 @@
       "vmem": 2,
       "isa": 625
     },
-    "time_ms": 4.89391,
-    "speedup_vs_base": 1.0688815282667643,
-    "speedup_vs_sw": 1.0019248412823285,
+    "time_ms": 4.89021,
+    "speedup_vs_base": 1.0680216187034914,
+    "speedup_vs_sw": 0.9991145574525431,
     "ok": true
   },
   {
@@ -306,7 +306,7 @@
       "vmem": 2,
       "isa": 1027
     },
-    "time_ms": 5.96896,
+    "time_ms": 5.95436,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -330,8 +330,8 @@
       "vmem": 2,
       "isa": 1027
     },
-    "time_ms": 6.00703,
-    "speedup_vs_base": 0.9936624255247601,
+    "time_ms": 5.95183,
+    "speedup_vs_base": 1.0004250793453442,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -354,8 +354,8 @@
       "vmem": 2,
       "isa": 791
     },
-    "time_ms": 5.36845,
-    "speedup_vs_base": 1.1118591027205245,
+    "time_ms": 5.34317,
+    "speedup_vs_base": 1.1143871521961684,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -378,9 +378,9 @@
       "vmem": 2,
       "isa": 791
     },
-    "time_ms": 5.36431,
-    "speedup_vs_base": 1.1127171994161411,
-    "speedup_vs_sw": 1.0007717674780168,
+    "time_ms": 5.34653,
+    "speedup_vs_base": 1.1136868211718631,
+    "speedup_vs_sw": 0.9993715550085757,
     "ok": true
   },
   {
@@ -402,7 +402,7 @@
       "vmem": 8,
       "isa": 650
     },
-    "time_ms": 814.343,
+    "time_ms": 814.326,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -426,8 +426,8 @@
       "vmem": 8,
       "isa": 564
     },
-    "time_ms": 657.031,
-    "speedup_vs_base": 1.2394285809954173,
+    "time_ms": 657.001,
+    "speedup_vs_base": 1.2394593006707753,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -450,8 +450,8 @@
       "vmem": 8,
       "isa": 622
     },
-    "time_ms": 630.371,
-    "speedup_vs_base": 1.2918471820562811,
+    "time_ms": 630.324,
+    "speedup_vs_base": 1.2919165381613267,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -466,17 +466,17 @@
       "r2r": 1
     },
     "isa": {
-      "vgpr": 36,
-      "sgpr": 28,
+      "vgpr": 30,
+      "sgpr": 20,
       "spill": 0,
       "exec": 16,
-      "mask": 123,
+      "mask": 114,
       "vmem": 8,
-      "isa": 615
+      "isa": 587
     },
-    "time_ms": 573.472,
-    "speedup_vs_base": 1.4200222504324536,
-    "speedup_vs_sw": 1.0992184448412476,
+    "time_ms": 561.693,
+    "speedup_vs_base": 1.4497706042268643,
+    "speedup_vs_sw": 1.1221859627946227,
     "ok": true
   },
   {
@@ -498,7 +498,7 @@
       "vmem": 8,
       "isa": 650
     },
-    "time_ms": 947.034,
+    "time_ms": 946.99,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -522,8 +522,8 @@
       "vmem": 8,
       "isa": 564
     },
-    "time_ms": 813.881,
-    "speedup_vs_base": 1.163602541403473,
+    "time_ms": 813.829,
+    "speedup_vs_base": 1.1636228249423406,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -546,8 +546,8 @@
       "vmem": 8,
       "isa": 622
     },
-    "time_ms": 760.768,
-    "speedup_vs_base": 1.2448394254227306,
+    "time_ms": 760.793,
+    "speedup_vs_base": 1.244740685048364,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -562,17 +562,17 @@
       "r2r": 1
     },
     "isa": {
-      "vgpr": 36,
-      "sgpr": 28,
+      "vgpr": 30,
+      "sgpr": 20,
       "spill": 0,
       "exec": 16,
-      "mask": 123,
+      "mask": 114,
       "vmem": 8,
-      "isa": 615
+      "isa": 587
     },
-    "time_ms": 698.429,
-    "speedup_vs_base": 1.3559488509211388,
-    "speedup_vs_sw": 1.0892560303194743,
+    "time_ms": 688.029,
+    "speedup_vs_base": 1.3763809374314164,
+    "speedup_vs_sw": 1.1057571701192828,
     "ok": true
   },
   {
@@ -594,7 +594,7 @@
       "vmem": 32,
       "isa": 5368
     },
-    "time_ms": 1177.46,
+    "time_ms": 1177.15,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -618,8 +618,8 @@
       "vmem": 32,
       "isa": 5102
     },
-    "time_ms": 888.478,
-    "speedup_vs_base": 1.3252550991695913,
+    "time_ms": 888.937,
+    "speedup_vs_base": 1.3242220764801107,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -642,8 +642,8 @@
       "vmem": 32,
       "isa": 5877
     },
-    "time_ms": 928.61,
-    "speedup_vs_base": 1.2679811761665285,
+    "time_ms": 929.057,
+    "speedup_vs_base": 1.2670374368849275,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -652,23 +652,23 @@
     "bs": 128,
     "mode": "DDG-B2B",
     "stats": {
-      "meld": 249,
-      "b2b": 186,
+      "meld": 250,
+      "b2b": 187,
       "b2r": 1,
       "r2r": 62
     },
     "isa": {
-      "vgpr": 105,
-      "sgpr": 86,
+      "vgpr": 215,
+      "sgpr": 84,
       "spill": 0,
-      "exec": 552,
-      "mask": 2021,
+      "exec": 282,
+      "mask": 2163,
       "vmem": 32,
-      "isa": 4561
+      "isa": 4283
     },
-    "time_ms": 957.614,
-    "speedup_vs_base": 1.2295768441146433,
-    "speedup_vs_sw": 0.9697122222523897,
+    "time_ms": 835.06,
+    "speedup_vs_base": 1.4096591861662637,
+    "speedup_vs_sw": 1.1125631691135967,
     "ok": true
   },
   {
@@ -690,7 +690,7 @@
       "vmem": 16,
       "isa": 2767
     },
-    "time_ms": 1706.82,
+    "time_ms": 1706.72,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -714,8 +714,8 @@
       "vmem": 16,
       "isa": 2572
     },
-    "time_ms": 1625.11,
-    "speedup_vs_base": 1.050279673375956,
+    "time_ms": 1625.12,
+    "speedup_vs_base": 1.050211676676184,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -738,8 +738,8 @@
       "vmem": 16,
       "isa": 2963
     },
-    "time_ms": 1477.0,
-    "speedup_vs_base": 1.1555991875423155,
+    "time_ms": 1477.17,
+    "speedup_vs_base": 1.155398498480202,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -748,23 +748,23 @@
     "bs": 256,
     "mode": "DDG-B2B",
     "stats": {
-      "meld": 121,
-      "b2b": 90,
+      "meld": 122,
+      "b2b": 91,
       "b2r": 1,
       "r2r": 30
     },
     "isa": {
-      "vgpr": 67,
-      "sgpr": 52,
+      "vgpr": 119,
+      "sgpr": 50,
       "spill": 0,
-      "exec": 262,
-      "mask": 990,
+      "exec": 144,
+      "mask": 1061,
       "vmem": 16,
-      "isa": 2295
+      "isa": 2179
     },
-    "time_ms": 1356.18,
-    "speedup_vs_base": 1.2585497500331813,
-    "speedup_vs_sw": 1.089088469082275,
+    "time_ms": 1202.38,
+    "speedup_vs_base": 1.4194514213476603,
+    "speedup_vs_sw": 1.228538398842296,
     "ok": true
   },
   {
@@ -786,7 +786,7 @@
       "vmem": 3,
       "isa": 68
     },
-    "time_ms": 151.081,
+    "time_ms": 151.031,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -810,8 +810,8 @@
       "vmem": 3,
       "isa": 49
     },
-    "time_ms": 151.057,
-    "speedup_vs_base": 1.000158880422622,
+    "time_ms": 151.024,
+    "speedup_vs_base": 1.0000463502489672,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -834,8 +834,8 @@
       "vmem": 3,
       "isa": 49
     },
-    "time_ms": 151.087,
-    "speedup_vs_base": 0.9999602877812122,
+    "time_ms": 151.098,
+    "speedup_vs_base": 0.9995565791737812,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -858,9 +858,9 @@
       "vmem": 3,
       "isa": 49
     },
-    "time_ms": 151.01,
-    "speedup_vs_base": 1.0004701675385737,
-    "speedup_vs_sw": 1.000509900006622,
+    "time_ms": 151.032,
+    "speedup_vs_base": 0.9999933788865936,
+    "speedup_vs_sw": 1.0004369934848245,
     "ok": true
   },
   {
@@ -882,7 +882,7 @@
       "vmem": 3,
       "isa": 68
     },
-    "time_ms": 39.006,
+    "time_ms": 38.9523,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -906,8 +906,8 @@
       "vmem": 3,
       "isa": 49
     },
-    "time_ms": 39.0276,
-    "speedup_vs_base": 0.9994465455216308,
+    "time_ms": 38.9882,
+    "speedup_vs_base": 0.9990792085810579,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -930,8 +930,8 @@
       "vmem": 3,
       "isa": 49
     },
-    "time_ms": 39.0352,
-    "speedup_vs_base": 0.9992519572078533,
+    "time_ms": 38.9695,
+    "speedup_vs_base": 0.9995586291843622,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -954,9 +954,9 @@
       "vmem": 3,
       "isa": 49
     },
-    "time_ms": 39.0484,
-    "speedup_vs_base": 0.9989141680581022,
-    "speedup_vs_sw": 0.9996619579803526,
+    "time_ms": 38.9532,
+    "speedup_vs_base": 0.9999768953513447,
+    "speedup_vs_sw": 1.0004184508589793,
     "ok": true
   },
   {
@@ -978,7 +978,7 @@
       "vmem": 3,
       "isa": 68
     },
-    "time_ms": 15.2308,
+    "time_ms": 15.2465,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -1002,8 +1002,8 @@
       "vmem": 3,
       "isa": 49
     },
-    "time_ms": 14.6087,
-    "speedup_vs_base": 1.042584213516603,
+    "time_ms": 14.6115,
+    "speedup_vs_base": 1.043458919344352,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -1026,8 +1026,8 @@
       "vmem": 3,
       "isa": 49
     },
-    "time_ms": 14.5739,
-    "speedup_vs_base": 1.0450737276912838,
+    "time_ms": 14.6375,
+    "speedup_vs_base": 1.041605465414176,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -1050,9 +1050,9 @@
       "vmem": 3,
       "isa": 49
     },
-    "time_ms": 14.6607,
-    "speedup_vs_base": 1.0388862741888176,
-    "speedup_vs_sw": 0.9940794095779873,
+    "time_ms": 14.5641,
+    "speedup_vs_base": 1.0468549378265735,
+    "speedup_vs_sw": 1.0050397896196812,
     "ok": true
   },
   {
@@ -1074,7 +1074,7 @@
       "vmem": 85,
       "isa": 571
     },
-    "time_ms": 1243.57,
+    "time_ms": 1239.81,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -1098,8 +1098,8 @@
       "vmem": 85,
       "isa": 540
     },
-    "time_ms": 983.285,
-    "speedup_vs_base": 1.26470962132037,
+    "time_ms": 983.51,
+    "speedup_vs_base": 1.260597248629907,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -1122,8 +1122,8 @@
       "vmem": 85,
       "isa": 540
     },
-    "time_ms": 988.346,
-    "speedup_vs_base": 1.2582334526572678,
+    "time_ms": 988.746,
+    "speedup_vs_base": 1.2539216340698218,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -1146,9 +1146,9 @@
       "vmem": 85,
       "isa": 540
     },
-    "time_ms": 992.417,
-    "speedup_vs_base": 1.2530720453196589,
-    "speedup_vs_sw": 0.9958978937281404,
+    "time_ms": 997.995,
+    "speedup_vs_base": 1.2423008131303261,
+    "speedup_vs_sw": 0.9907324184990907,
     "ok": true
   },
   {
@@ -1170,7 +1170,7 @@
       "vmem": 85,
       "isa": 571
     },
-    "time_ms": 1249.33,
+    "time_ms": 1248.77,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -1194,8 +1194,8 @@
       "vmem": 85,
       "isa": 540
     },
-    "time_ms": 992.654,
-    "speedup_vs_base": 1.2585754955906086,
+    "time_ms": 995.97,
+    "speedup_vs_base": 1.253822906312439,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -1218,8 +1218,8 @@
       "vmem": 85,
       "isa": 540
     },
-    "time_ms": 997.214,
-    "speedup_vs_base": 1.2528203575160395,
+    "time_ms": 998.271,
+    "speedup_vs_base": 1.2509328629199887,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -1242,9 +1242,9 @@
       "vmem": 85,
       "isa": 540
     },
-    "time_ms": 1006.09,
-    "speedup_vs_base": 1.2417676351022273,
-    "speedup_vs_sw": 0.9911777276386805,
+    "time_ms": 1007.43,
+    "speedup_vs_base": 1.239560068689636,
+    "speedup_vs_sw": 0.990908549477383,
     "ok": true
   },
   {
@@ -1266,7 +1266,7 @@
       "vmem": 85,
       "isa": 571
     },
-    "time_ms": 1267.42,
+    "time_ms": 1267.11,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -1290,8 +1290,8 @@
       "vmem": 85,
       "isa": 540
     },
-    "time_ms": 1008.81,
-    "speedup_vs_base": 1.2563515429069896,
+    "time_ms": 1014.73,
+    "speedup_vs_base": 1.2487164073201737,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -1314,8 +1314,8 @@
       "vmem": 85,
       "isa": 540
     },
-    "time_ms": 1010.53,
-    "speedup_vs_base": 1.2542131356812762,
+    "time_ms": 1018.57,
+    "speedup_vs_base": 1.244008757375536,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -1338,9 +1338,9 @@
       "vmem": 85,
       "isa": 540
     },
-    "time_ms": 1019.71,
-    "speedup_vs_base": 1.242922007237352,
-    "speedup_vs_sw": 0.9909974404487549,
+    "time_ms": 1020.84,
+    "speedup_vs_base": 1.241242506171388,
+    "speedup_vs_sw": 0.9977763410524666,
     "ok": true
   },
   {
@@ -1362,7 +1362,7 @@
       "vmem": 85,
       "isa": 571
     },
-    "time_ms": 1277.18,
+    "time_ms": 1284.13,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -1386,8 +1386,8 @@
       "vmem": 85,
       "isa": 540
     },
-    "time_ms": 1030.25,
-    "speedup_vs_base": 1.2396796893957778,
+    "time_ms": 1033.36,
+    "speedup_vs_base": 1.2426743825965785,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -1410,8 +1410,8 @@
       "vmem": 85,
       "isa": 540
     },
-    "time_ms": 1035.31,
-    "speedup_vs_base": 1.2336208478619932,
+    "time_ms": 1037.85,
+    "speedup_vs_base": 1.2372982608276728,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -1434,9 +1434,9 @@
       "vmem": 85,
       "isa": 540
     },
-    "time_ms": 1046.77,
-    "speedup_vs_base": 1.2201152115555471,
-    "speedup_vs_sw": 0.9890520362639357,
+    "time_ms": 1040.51,
+    "speedup_vs_base": 1.2341351837079895,
+    "speedup_vs_sw": 0.9974435613305013,
     "ok": true
   },
   {
@@ -1458,7 +1458,7 @@
       "vmem": 56,
       "isa": 1253
     },
-    "time_ms": 223.339,
+    "time_ms": 223.433,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -1482,8 +1482,8 @@
       "vmem": 39,
       "isa": 1464
     },
-    "time_ms": 221.835,
-    "speedup_vs_base": 1.006779813825591,
+    "time_ms": 219.652,
+    "speedup_vs_base": 1.017213592409812,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -1506,8 +1506,8 @@
       "vmem": 39,
       "isa": 1464
     },
-    "time_ms": 223.815,
-    "speedup_vs_base": 0.9978732435270201,
+    "time_ms": 221.506,
+    "speedup_vs_base": 1.0086995386129496,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -1516,23 +1516,23 @@
     "bs": 8,
     "mode": "DDG-B2B",
     "stats": {
-      "meld": 3,
-      "b2b": 3,
+      "meld": 2,
+      "b2b": 2,
       "b2r": 0,
       "r2r": 0
     },
     "isa": {
-      "vgpr": 59,
+      "vgpr": 48,
       "sgpr": 12,
       "spill": 0,
-      "exec": 129,
-      "mask": 119,
+      "exec": 34,
+      "mask": 49,
       "vmem": 39,
-      "isa": 1439
+      "isa": 1136
     },
-    "time_ms": 222.426,
-    "speedup_vs_base": 1.0041047359571273,
-    "speedup_vs_sw": 1.0062447735426614,
+    "time_ms": 222.94,
+    "speedup_vs_base": 1.0022113573158697,
+    "speedup_vs_sw": 0.9935677760832511,
     "ok": true
   },
   {
@@ -1554,7 +1554,7 @@
       "vmem": 112,
       "isa": 3506
     },
-    "time_ms": 221.106,
+    "time_ms": 226.052,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -1578,8 +1578,8 @@
       "vmem": 75,
       "isa": 4346
     },
-    "time_ms": 220.566,
-    "speedup_vs_base": 1.0024482467832758,
+    "time_ms": 220.774,
+    "speedup_vs_base": 1.0239068006196381,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -1602,8 +1602,8 @@
       "vmem": 75,
       "isa": 4346
     },
-    "time_ms": 220.149,
-    "speedup_vs_base": 1.0043470558576237,
+    "time_ms": 223.7,
+    "speedup_vs_base": 1.0105140813589628,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -1626,9 +1626,9 @@
       "vmem": 75,
       "isa": 3365
     },
-    "time_ms": 221.914,
-    "speedup_vs_base": 0.9963589498634606,
-    "speedup_vs_sw": 0.9920464684517426,
+    "time_ms": 218.576,
+    "speedup_vs_base": 1.0342032062074518,
+    "speedup_vs_sw": 1.0234426469511748,
     "ok": true
   },
   {
@@ -1650,7 +1650,7 @@
       "vmem": 224,
       "isa": 6234
     },
-    "time_ms": 225.272,
+    "time_ms": 228.007,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -1674,8 +1674,8 @@
       "vmem": 147,
       "isa": 9481
     },
-    "time_ms": 228.171,
-    "speedup_vs_base": 0.9872946167567307,
+    "time_ms": 223.448,
+    "speedup_vs_base": 1.0204029572876017,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -1698,8 +1698,8 @@
       "vmem": 147,
       "isa": 9494
     },
-    "time_ms": 224.854,
-    "speedup_vs_base": 1.0018589840518735,
+    "time_ms": 227.619,
+    "speedup_vs_base": 1.0017046028670717,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -1722,9 +1722,9 @@
       "vmem": 148,
       "isa": 5935
     },
-    "time_ms": 222.814,
-    "speedup_vs_base": 1.011031622788514,
-    "speedup_vs_sw": 1.009155618587701,
+    "time_ms": 226.965,
+    "speedup_vs_base": 1.0045910162359835,
+    "speedup_vs_sw": 1.002881501553103,
     "ok": true
   },
   {
@@ -1746,7 +1746,7 @@
       "vmem": 448,
       "isa": 11284
     },
-    "time_ms": 232.97,
+    "time_ms": 231.436,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -1770,8 +1770,8 @@
       "vmem": 291,
       "isa": 10510
     },
-    "time_ms": 232.313,
-    "speedup_vs_base": 1.0028280810802668,
+    "time_ms": 234.016,
+    "speedup_vs_base": 0.9889751128127992,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -1794,8 +1794,8 @@
       "vmem": 291,
       "isa": 10540
     },
-    "time_ms": 230.905,
-    "speedup_vs_base": 1.0089430718260757,
+    "time_ms": 232.643,
+    "speedup_vs_base": 0.9948117931766699,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -1804,23 +1804,23 @@
     "bs": 64,
     "mode": "DDG-B2B",
     "stats": {
-      "meld": 2,
-      "b2b": 2,
+      "meld": 1,
+      "b2b": 1,
       "b2r": 0,
       "r2r": 0
     },
     "isa": {
-      "vgpr": 256,
-      "sgpr": 24,
-      "spill": 132,
-      "exec": 161,
-      "mask": 362,
-      "vmem": 377,
-      "isa": 12539
+      "vgpr": 206,
+      "sgpr": 45,
+      "spill": 0,
+      "exec": 14,
+      "mask": 189,
+      "vmem": 386,
+      "isa": 11268
     },
-    "time_ms": 232.558,
-    "speedup_vs_base": 1.0017716010629607,
-    "speedup_vs_sw": 0.9928920957352575,
+    "time_ms": 236.011,
+    "speedup_vs_base": 0.9806153103033334,
+    "speedup_vs_sw": 0.9857294787107381,
     "ok": true
   },
   {
@@ -1842,7 +1842,7 @@
       "vmem": 24,
       "isa": 541
     },
-    "time_ms": 5.239976,
+    "time_ms": 5.203669,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -1866,8 +1866,8 @@
       "vmem": 24,
       "isa": 543
     },
-    "time_ms": 5.303512,
-    "speedup_vs_base": 0.9880200139077654,
+    "time_ms": 5.302059,
+    "speedup_vs_base": 0.9814430582534068,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -1883,15 +1883,15 @@
     },
     "isa": {
       "vgpr": 20,
-      "sgpr": 38,
+      "sgpr": 32,
       "spill": 0,
-      "exec": 46,
-      "mask": 38,
+      "exec": 45,
+      "mask": 26,
       "vmem": 23,
-      "isa": 605
+      "isa": 604
     },
-    "time_ms": 5.357093,
-    "speedup_vs_base": 0.9781379565372489,
+    "time_ms": 5.339337,
+    "speedup_vs_base": 0.9745908527594342,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -1914,9 +1914,9 @@
       "vmem": 24,
       "isa": 526
     },
-    "time_ms": 4.593431,
-    "speedup_vs_base": 1.1407542640784198,
-    "speedup_vs_sw": 1.1662508917626062,
+    "time_ms": 4.584154,
+    "speedup_vs_base": 1.1351427111741883,
+    "speedup_vs_sw": 1.1647377029654764,
     "ok": true
   },
   {
@@ -1938,7 +1938,7 @@
       "vmem": 24,
       "isa": 541
     },
-    "time_ms": 0.371998,
+    "time_ms": 0.372637,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -1962,8 +1962,8 @@
       "vmem": 24,
       "isa": 543
     },
-    "time_ms": 0.359998,
-    "speedup_vs_base": 1.0333335185195474,
+    "time_ms": 0.365117,
+    "speedup_vs_base": 1.0205961376764159,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -1972,22 +1972,22 @@
     "bs": 32,
     "mode": "DARM-SW",
     "stats": {
-      "meld": 8,
+      "meld": 7,
       "b2b": 2,
-      "b2r": 6,
+      "b2r": 5,
       "r2r": 0
     },
     "isa": {
       "vgpr": 20,
-      "sgpr": 42,
+      "sgpr": 36,
       "spill": 0,
-      "exec": 53,
-      "mask": 65,
+      "exec": 47,
+      "mask": 26,
       "vmem": 23,
-      "isa": 674
+      "isa": 608
     },
-    "time_ms": 0.381917,
-    "speedup_vs_base": 0.9740283883671059,
+    "time_ms": 0.381597,
+    "speedup_vs_base": 0.9765197315492522,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -2010,9 +2010,9 @@
       "vmem": 24,
       "isa": 525
     },
-    "time_ms": 0.372638,
-    "speedup_vs_base": 0.9982825154707785,
-    "speedup_vs_sw": 1.0249008421041332,
+    "time_ms": 0.373438,
+    "speedup_vs_base": 0.9978550656333849,
+    "speedup_vs_sw": 1.0218483389478308,
     "ok": true
   },
   {
@@ -2034,7 +2034,7 @@
       "vmem": 4,
       "isa": 190
     },
-    "time_ms": 928.966003,
+    "time_ms": 934.55603,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -2058,8 +2058,8 @@
       "vmem": 4,
       "isa": 190
     },
-    "time_ms": 927.366028,
-    "speedup_vs_base": 1.001725289639357,
+    "time_ms": 940.997009,
+    "speedup_vs_base": 0.9931551546515064,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -2082,8 +2082,8 @@
       "vmem": 4,
       "isa": 188
     },
-    "time_ms": 877.950989,
-    "speedup_vs_base": 1.0581069041884752,
+    "time_ms": 885.689026,
+    "speedup_vs_base": 1.0551739973799787,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -2106,9 +2106,9 @@
       "vmem": 4,
       "isa": 188
     },
-    "time_ms": 860.453003,
-    "speedup_vs_base": 1.0796243371353542,
-    "speedup_vs_sw": 1.0203357835221596,
+    "time_ms": 869.474976,
+    "speedup_vs_base": 1.0748509799550574,
+    "speedup_vs_sw": 1.0186480927543107,
     "ok": true
   },
   {
@@ -2130,7 +2130,7 @@
       "vmem": 4,
       "isa": 198
     },
-    "time_ms": 701.458984,
+    "time_ms": 706.98999,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -2154,8 +2154,8 @@
       "vmem": 4,
       "isa": 198
     },
-    "time_ms": 698.921021,
-    "speedup_vs_base": 1.00363125864546,
+    "time_ms": 704.73999,
+    "speedup_vs_base": 1.003192666844406,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -2178,8 +2178,8 @@
       "vmem": 4,
       "isa": 196
     },
-    "time_ms": 674.663025,
-    "speedup_vs_base": 1.0397175449180722,
+    "time_ms": 673.172974,
+    "speedup_vs_base": 1.0502352549881184,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -2202,9 +2202,9 @@
       "vmem": 4,
       "isa": 196
     },
-    "time_ms": 661.171021,
-    "speedup_vs_base": 1.0609342541042797,
-    "speedup_vs_sw": 1.020406224065286,
+    "time_ms": 661.911011,
+    "speedup_vs_base": 1.0681042893241732,
+    "speedup_vs_sw": 1.0170143158413176,
     "ok": true
   },
   {
@@ -2226,7 +2226,7 @@
       "vmem": 4,
       "isa": 199
     },
-    "time_ms": 592.499023,
+    "time_ms": 590.049988,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": true
@@ -2250,8 +2250,8 @@
       "vmem": 4,
       "isa": 199
     },
-    "time_ms": 596.341003,
-    "speedup_vs_base": 0.9935574109768198,
+    "time_ms": 591.827026,
+    "speedup_vs_base": 0.9969973692955346,
     "speedup_vs_sw": null,
     "ok": true
   },
@@ -2274,8 +2274,8 @@
       "vmem": 4,
       "isa": 197
     },
-    "time_ms": 566.61499,
-    "speedup_vs_base": 1.0456818712120552,
+    "time_ms": 563.505981,
+    "speedup_vs_base": 1.0471051025099944,
     "speedup_vs_sw": 1.0,
     "ok": true
   },
@@ -2298,9 +2298,9 @@
       "vmem": 4,
       "isa": 197
     },
-    "time_ms": 559.072021,
-    "speedup_vs_base": 1.0597901535838081,
-    "speedup_vs_sw": 1.0134919450744613,
+    "time_ms": 554.487976,
+    "speedup_vs_base": 1.0641348659289953,
+    "speedup_vs_sw": 1.0162636619554037,
     "ok": true
   },
   {
@@ -2322,7 +2322,7 @@
       "vmem": 4,
       "isa": 199
     },
-    "time_ms": 408.223999,
+    "time_ms": 405.671997,
     "speedup_vs_base": 1.0,
     "speedup_vs_sw": null,
     "ok": false
@@ -2346,8 +2346,8 @@
       "vmem": 4,
       "isa": 199
     },
-    "time_ms": 407.540985,
-    "speedup_vs_base": 1.001675939415026,
+    "time_ms": 406.746002,
+    "speedup_vs_base": 0.9973595192215313,
     "speedup_vs_sw": null,
     "ok": false
   },
@@ -2370,8 +2370,8 @@
       "vmem": 4,
       "isa": 197
     },
-    "time_ms": 394.403992,
-    "speedup_vs_base": 1.0350402310329556,
+    "time_ms": 395.355011,
+    "speedup_vs_base": 1.02609549825587,
     "speedup_vs_sw": 1.0,
     "ok": false
   },
@@ -2394,9 +2394,9 @@
       "vmem": 4,
       "isa": 197
     },
-    "time_ms": 392.283997,
-    "speedup_vs_base": 1.0406338319225394,
-    "speedup_vs_sw": 1.0054042352382782,
+    "time_ms": 387.412994,
+    "speedup_vs_base": 1.0471305900493362,
+    "speedup_vs_sw": 1.0205001306693393,
     "ok": false
   }
 ]

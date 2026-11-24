@@ -10,6 +10,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include <chrono>
 
 using namespace llvm;
@@ -160,8 +161,20 @@ void RegionMelder::cloneInstructions() {
           Instruction *RightI = dyn_cast<Instruction>(REntry);
 
           Instruction *NewI = cloneInstruction(LeftI, Builder);
-          if (B2BMeldingMode == CFMelderB2BMode::DDG)
+          if (B2BMeldingMode == CFMelderB2BMode::DDG) {
             NewI->andIRFlags(RightI);
+            if (auto *NewLI = dyn_cast<LoadInst>(NewI)) {
+              NewLI->setAlignment(
+                  std::min(cast<LoadInst>(LeftI)->getAlign(),
+                           cast<LoadInst>(RightI)->getAlign()));
+              combineMetadataForCSE(NewLI, RightI, /*DoesKMove=*/true);
+            } else if (auto *NewSI = dyn_cast<StoreInst>(NewI)) {
+              NewSI->setAlignment(
+                  std::min(cast<StoreInst>(LeftI)->getAlign(),
+                           cast<StoreInst>(RightI)->getAlign()));
+              combineMetadataForCSE(NewSI, RightI, /*DoesKMove=*/true);
+            }
+          }
 
           // update the maps
           MergedValuesToLeftValues[NewI] = LeftI;

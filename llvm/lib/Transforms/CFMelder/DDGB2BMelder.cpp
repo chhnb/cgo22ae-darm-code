@@ -12,6 +12,7 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Format.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -115,6 +116,11 @@ static cl::opt<int> MaxBlockVGPRPeak(
     "darm-max-block-vgpr-peak", cl::init(64), cl::Hidden,
     cl::desc("AMDGPU VGPR occupancy cliff threshold for steep NetGain penalty"));
 
+static cl::opt<unsigned> MaxBranchSplitsPerBlock(
+    "darm-max-branch-splits", cl::init(16), cl::Hidden,
+    cl::desc("Reject a single B2B merge if it shatters 1 divergent branch "
+             "into more than this many EXEC-mask branch splits"));
+
 } // namespace llvm
 
 //===----------------------------------------------------------------------===//
@@ -140,7 +146,10 @@ void B2BCostBreakdown::print(raw_ostream &OS) const {
 }
 
 bool B2BPlan::isProfitable() const {
-  if (Cost.NumMerged == 0 && (Cost.NumBranch1Way + Cost.NumBranch2Way) > 0)
+  unsigned TotalSplits = Cost.NumBranch1Way + Cost.NumBranch2Way;
+  if (Cost.NumMerged == 0 && TotalSplits > 0)
+    return false;
+  if (TotalSplits > MaxBranchSplitsPerBlock)
     return false;
   return Cost.getNetGain() >= MinNetGainThreshold;
 }
@@ -399,23 +408,35 @@ bool DDGB2BMelder::canMatchInstructions(Instruction *L, Instruction *R) {
       isa<VAArgInst>(R) || isa<FenceInst>(L) || isa<FenceInst>(R))
     return false;
 
-  if (!InstructionMatch::match(L, R))
-    return false;
-
-  // Address space must match for loads and stores (cannot select pointers of
-  // different address spaces).
+  // Allow merging LoadInst / StoreInst with differing alignments (e.g., align 4
+  // vs align 8/16 in unrolled GPU loops); codegen emits min(AlignL, AlignR) and
+  // intersects metadata via combineMetadataForCSE.
   if (auto *LI1 = dyn_cast<LoadInst>(L)) {
-    auto *LI2 = cast<LoadInst>(R);
-    if (LI1->getPointerAddressSpace() != LI2->getPointerAddressSpace() ||
-        LI1->getSyncScopeID() != LI2->getSyncScopeID())
+    auto *LI2 = dyn_cast<LoadInst>(R);
+    if (!LI2)
       return false;
+    return LI1->getType() == LI2->getType() &&
+           LI1->getPointerOperandType() == LI2->getPointerOperandType() &&
+           LI1->isVolatile() == LI2->isVolatile() &&
+           LI1->getOrdering() == LI2->getOrdering() &&
+           LI1->getPointerAddressSpace() == LI2->getPointerAddressSpace() &&
+           LI1->getSyncScopeID() == LI2->getSyncScopeID();
   }
   if (auto *SI1 = dyn_cast<StoreInst>(L)) {
-    auto *SI2 = cast<StoreInst>(R);
-    if (SI1->getPointerAddressSpace() != SI2->getPointerAddressSpace() ||
-        SI1->getSyncScopeID() != SI2->getSyncScopeID())
+    auto *SI2 = dyn_cast<StoreInst>(R);
+    if (!SI2)
       return false;
+    return SI1->getValueOperand()->getType() ==
+               SI2->getValueOperand()->getType() &&
+           SI1->getPointerOperandType() == SI2->getPointerOperandType() &&
+           SI1->isVolatile() == SI2->isVolatile() &&
+           SI1->getOrdering() == SI2->getOrdering() &&
+           SI1->getPointerAddressSpace() == SI2->getPointerAddressSpace() &&
+           SI1->getSyncScopeID() == SI2->getSyncScopeID();
   }
+
+  if (!InstructionMatch::match(L, R))
+    return false;
 
   // GEP: source element type, pointer address space, and any struct field
   // indices (which MUST remain ConstantInt in LLVM IR) must match.
@@ -1759,6 +1780,17 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
           Instruction *V = St.RightI;
           Instruction *NewI = U->clone();
           NewI->andIRFlags(V);
+          if (auto *NewLI = dyn_cast<LoadInst>(NewI)) {
+            NewLI->setAlignment(
+                std::min(cast<LoadInst>(U)->getAlign(),
+                         cast<LoadInst>(V)->getAlign()));
+            combineMetadataForCSE(NewLI, V, /*DoesKMove=*/true);
+          } else if (auto *NewSI = dyn_cast<StoreInst>(NewI)) {
+            NewSI->setAlignment(
+                std::min(cast<StoreInst>(U)->getAlign(),
+                         cast<StoreInst>(V)->getAlign()));
+            combineMetadataForCSE(NewSI, V, /*DoesKMove=*/true);
+          }
           NewI->setName(U->hasName() ? U->getName() + ".meld" : "");
 
           unsigned NumOps = U->getNumOperands();
