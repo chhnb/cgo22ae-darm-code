@@ -19,8 +19,27 @@ static bool matchIntrinsicCalls(Intrinsic::ID ID, const CallInst *CI1,
     return false;
 
   switch (ID) {
-  default:
-    break;
+  default: {
+    // Allow matching any non-convergent target/LLVM intrinsic (e.g. AMDGPU
+    // rcp, rsq, ldexp, image.sample.*) provided return type, arity, metadata
+    // arguments, and all immarg operands are identical.
+    if (CI1->isConvergent() || CI2->isConvergent())
+      return false;
+    if (CI1->getType() != CI2->getType() ||
+        CI1->getNumArgOperands() != CI2->getNumArgOperands())
+      return false;
+    for (unsigned I = 0; I < CI1->getNumArgOperands(); ++I) {
+      Value *A1 = CI1->getArgOperand(I);
+      Value *A2 = CI2->getArgOperand(I);
+      if (isa<MetadataAsValue>(A1) || isa<MetadataAsValue>(A2) ||
+          CI1->paramHasAttr(I, Attribute::ImmArg) ||
+          CI2->paramHasAttr(I, Attribute::ImmArg)) {
+        if (A1 != A2)
+          return false;
+      }
+    }
+    return true;
+  }
   case Intrinsic::coro_id: {
     /*
     auto *InfoArg = CS.getArgOperand(3)->stripPointerCasts();
@@ -178,25 +197,11 @@ static bool matchIntrinsicCalls(Intrinsic::ID ID, const CallInst *CI1,
     */
     break;
   }
-  case Intrinsic::localrecover: {
-    /*
-    Value *FnArg = CS.getArgOperand(0)->stripPointerCasts();
-    Function *Fn = dyn_cast<Function>(FnArg);
-    Assert(Fn && !Fn->isDeclaration(),
-           "llvm.localrecover first "
-           "argument must be function defined in this module",
-           CS);
-    auto *IdxArg = dyn_cast<ConstantInt>(CS.getArgOperand(2));
-    Assert(IdxArg, "idx argument of llvm.localrecover must be a constant int",
-           CS);
-    auto &Entry = FrameEscapeInfo[Fn];
-    Entry.second = unsigned(
-        std::max(uint64_t(Entry.second), IdxArg->getLimitedValue(~0U) + 1));
-    */
-    break;
+  case Intrinsic::localrecover:
+  case Intrinsic::assume:
+    return false;
   }
-  };
-  return false; // TODO: change to false by default
+  return false;
 }
 
 // bool FunctionMerger::matchLandingPad(LandingPadInst *LP1, LandingPadInst
