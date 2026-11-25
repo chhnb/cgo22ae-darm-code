@@ -131,15 +131,30 @@ public:
   /// Returns true if transforming a cold (LoopDepth==0) block BB in a hot-loop
   /// kernel with an estimated VGPR increase would risk lowering the kernel's
   /// occupancy below the hot loop's occupancy tier.
-  static bool shouldProtectColdPathOccupancy(BasicBlock *BB, int LocalPeakNew,
-                                             int LocalPeakOrig,
-                                             const DominatorTree *DT,
-                                             const LoopInfo *LI,
-                                             const GPUDivergenceAnalysis *GPUDA);
+  /// If CachedHotPeak is non-null, reuses/populates *CachedHotPeak (>= 0) to
+  /// avoid recomputing function-wide hot-loop VGPR peak on every candidate.
+  static bool shouldProtectColdPathOccupancy(
+      BasicBlock *BB, int LocalPeakNew, int LocalPeakOrig,
+      const DominatorTree *DT, const LoopInfo *LI,
+      const GPUDivergenceAnalysis *GPUDA, int *CachedHotPeak = nullptr);
 
   /// Strict GPU-safe instruction compatibility check (GEP struct indices,
   /// address spaces, intrinsic immarg, convergent ops, etc.).
   static bool canMatchInstructions(Instruction *L, Instruction *R);
+
+  /// Drop poison-generating flags (including nnan/ninf on FPMathOperators)
+  /// and unknown non-debug metadata when speculating/hoisting an instruction.
+  static void sanitizeSpeculatedInst(Instruction *I);
+
+  /// Pure soundness check: returns true iff I can be executed unconditionally
+  /// on inactive lanes without causing UB, traps, memory access, or convergent
+  /// violations (independent of speculation cost threshold).
+  static bool isSafeToSpeculateUnconditionally(const Instruction *I);
+
+  /// Intersect IR flags, alignments, tail-call kinds, and metadata safely
+  /// after cloning U to represent the merged instruction of (U, V).
+  static void finalizeMergedInst(Instruction *NewI, Instruction *U,
+                                 Instruction *V);
 
   /// Whether two basic blocks form a canonical diamond:
   /// DivergentBB -> {LeftBB, RightBB} -> MergeBB, single predecessors, no
@@ -161,9 +176,9 @@ public:
 
   /// Emit ultra-clean 3-state IR for merging two single-successor leaf blocks
   /// (Plan.LeftBB and Plan.RightBB) that both jump to JoinBB under Cond
-  /// (true -> LeftBB, false -> RightBB). Updates JoinBB PHIs, erases old leaf
-  /// blocks, and returns the created (OutEntryBB, OutExitBB) pair without
-  /// touching DivergentBB.
+  /// (true -> LeftBB, false -> RightBB). Updates JoinBB PHIs and returns the
+  /// created (OutEntryBB, OutExitBB) pair without touching DivergentBB or
+  /// erasing LeftBB/RightBB (caller rewires predecessors and erases them).
   bool emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
                              BasicBlock *JoinBB, BasicBlock *&OutEntryBB,
                              BasicBlock *&OutExitBB);
@@ -176,12 +191,21 @@ public:
   /// can stay in the shared block (speculated) instead of splitting CFG.
   bool shouldSpeculateUnmatched(Instruction *I) const;
 
+  /// Invalidate cached VGPR estimates after IR mutation.
+  void invalidateCaches() {
+    CachedLiveAcrossBB.clear();
+    CachedHotLoopPeakVGPR = -1;
+    CachedHotLoopFunc = nullptr;
+  }
+
   /// Register a freshly synthesized divergent block (e.g., created by
   /// MultiWayMelder between rounds) so stale GPUDivergenceAnalysis does not
   /// misclassify its new instructions as uniform.
   void markFreshDivergentBlock(const BasicBlock *BB) {
-    if (BB)
+    if (BB) {
       FreshDivergentBBs.insert(BB);
+      invalidateCaches();
+    }
   }
 
   /// Query the normalized AMDGPU divergence-saving benefit of an instruction.
@@ -195,13 +219,16 @@ public:
   /// swap True/False operands or branch targets).
   static bool stripNotCondition(Value *&Cond);
 
+  using CleanSelectCache =
+      DenseMap<std::pair<Value *, std::pair<Value *, Value *>>, Value *>;
+
   /// Emit a canonicalized select: unwraps negated conditions (swapping arms so
   /// `select (xor c, true), a, b` becomes `select c, b, a`), folds constants,
   /// identities, undefs, redundant nested selects, and trivial i1 selects.
-  static Value *createCleanSelect(
-      Value *Cond, Value *TrueV, Value *FalseV, IRBuilder<> &Builder,
-      const Twine &Name = "b2b.sel",
-      DenseMap<std::pair<Value *, Value *>, Value *> *SelectCache = nullptr);
+  static Value *createCleanSelect(Value *Cond, Value *TrueV, Value *FalseV,
+                                  IRBuilder<> &Builder,
+                                  const Twine &Name = "b2b.sel",
+                                  CleanSelectCache *SelectCache = nullptr);
 
   /// Emit a canonicalized conditional branch: unwraps negated conditions
   /// (swapping TrueBB/FalseBB) and folds constant conditions.
@@ -224,7 +251,10 @@ private:
   const DominatorTree *DT;
   const LoopInfo *LI;
   SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;
-  mutable DenseMap<const BasicBlock *, int> CachedLiveAcrossBB;
+  using LiveAcrossKey =
+      std::pair<const BasicBlock *,
+                std::pair<const BasicBlock *, const BasicBlock *>>;
+  mutable DenseMap<LiveAcrossKey, int> CachedLiveAcrossBB;
   mutable int CachedHotLoopPeakVGPR = -1;
   mutable const Function *CachedHotLoopFunc = nullptr;
 

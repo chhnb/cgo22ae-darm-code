@@ -167,6 +167,31 @@ def check_targeted_cases(case_name, funcs):
         if "loop.then:" in fn or "loop.else:" in fn:
             errors.append("[15_cold_prologue_hot_loop_guard] hot loop diamond failed to merge")
 
+    elif case_name == "16_hardening_edge_cases.ll":
+        f1 = funcs["switch_multi_direct_join_phi"]
+        loads1 = len(re.findall(r"=\s*load\b", f1))
+        if loads1 != 1:
+            errors.append(f"[16/switch_multi_direct_join_phi] expected 2 arms merged -> 1 load, got {loads1}")
+
+        f2 = funcs["diamond_convergent_and_sdiv"]
+        if "b2b.then:" not in f2:
+            errors.append("[16/diamond_convergent_and_sdiv] expected convergent+sdiv isolated in b2b.then")
+        if not re.search(r"b2b\.then:[\s\S]*readfirstlane[\s\S]*sdiv", f2):
+            errors.append("[16/diamond_convergent_and_sdiv] expected readfirstlane followed by sdiv inside b2b.then")
+
+        f3 = funcs["diamond_speculate_drops_nnan_ninf"]
+        if re.search(r"\bnnan\b|\bninf\b", f3):
+            errors.append("[16/diamond_speculate_drops_nnan_ninf] speculated fadd retained nnan/ninf flags")
+        if re.search(r"\bbr i1\b", f3):
+            errors.append("[16/diamond_speculate_drops_nnan_ninf] expected canonical diamond to merge (0 br i1)")
+
+        f4 = funcs["r2r_shared_dead_not"]
+        if re.search(r"=\s*xor\s+i1\b", f4):
+            errors.append("[16/r2r_shared_dead_not] expected shared dead xor i1 to be eliminated")
+        loads4 = len(re.findall(r"=\s*load\b", f4))
+        if loads4 != 1:
+            errors.append(f"[16/r2r_shared_dead_not] expected 2 loads merged -> 1, got {loads4}")
+
     return errors
 
 

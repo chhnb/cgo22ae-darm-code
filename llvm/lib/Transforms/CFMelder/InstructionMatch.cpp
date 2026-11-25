@@ -4,38 +4,103 @@
 
 // code is taken from : https://github.com/rcorcs/llvm-project/tree/func-merge
 
+static bool isSafeTargetIntrinsicName(StringRef Name) {
+  // Explicit allowlist of safe non-convergent AMDGPU/NVVM math, bitop, and
+  // vector-lane texture/buffer-load intrinsics. Excludes cross-lane/EXEC-mask
+  // intrinsics (wqm, softwqm, kill, ps.live), scalar-only s.* intrinsics
+  // (s.sendmsg, s.buffer.load, s.waitcnt), and token/EH/coro/va intrinsics.
+  static const char *const SafePrefixes[] = {
+      "llvm.amdgcn.rcp.",
+      "llvm.amdgcn.rsq.",
+      "llvm.amdgcn.ldexp.",
+      "llvm.amdgcn.frexp.",
+      "llvm.amdgcn.fract.",
+      "llvm.amdgcn.fmed3.",
+      "llvm.amdgcn.fmad.",
+      "llvm.amdgcn.fma.",
+      "llvm.amdgcn.trig.preop.",
+      "llvm.amdgcn.div.",
+      "llvm.amdgcn.sin.",
+      "llvm.amdgcn.cos.",
+      "llvm.amdgcn.log.",
+      "llvm.amdgcn.exp.",
+      "llvm.amdgcn.sqrt.",
+      "llvm.amdgcn.cvt.",
+      "llvm.amdgcn.ubfe.",
+      "llvm.amdgcn.sbfe.",
+      "llvm.amdgcn.mul.",
+      "llvm.amdgcn.sad.",
+      "llvm.amdgcn.class.",
+      "llvm.amdgcn.image.sample",
+      "llvm.amdgcn.image.load",
+      "llvm.amdgcn.image.gather4",
+      "llvm.amdgcn.raw.buffer.load",
+      "llvm.amdgcn.struct.buffer.load",
+  };
+  for (const char *Pfx : SafePrefixes)
+    if (Name.startswith(Pfx))
+      return true;
+  return false;
+}
+
 static bool matchIntrinsicCalls(Intrinsic::ID ID, const CallInst *CI1,
                                 const CallInst *CI2) {
-  Intrinsic::ID ID1;
-  Intrinsic::ID ID2;
-  if (Function *F = CI1->getCalledFunction())
-    ID1 = (Intrinsic::ID)F->getIntrinsicID();
-  if (Function *F = CI2->getCalledFunction())
-    ID2 = (Intrinsic::ID)F->getIntrinsicID();
+  Intrinsic::ID ID1 = Intrinsic::not_intrinsic;
+  Intrinsic::ID ID2 = Intrinsic::not_intrinsic;
+  Function *F1 = CI1->getCalledFunction();
+  Function *F2 = CI2->getCalledFunction();
+  if (F1)
+    ID1 = (Intrinsic::ID)F1->getIntrinsicID();
+  if (F2)
+    ID2 = (Intrinsic::ID)F2->getIntrinsicID();
 
-  if (ID1 != ID)
+  if (ID1 != ID || ID1 != ID2 || !F1 || !F2)
     return false;
-  if (ID1 != ID2)
+  if (CI1->isConvergent() || CI2->isConvergent())
     return false;
+  if (CI1->getType() != CI2->getType() ||
+      CI1->getNumArgOperands() != CI2->getNumArgOperands())
+    return false;
+  if (CI1->getType()->isTokenTy())
+    return false;
+  for (unsigned I = 0; I < CI1->getNumArgOperands(); ++I) {
+    Value *A1 = CI1->getArgOperand(I);
+    Value *A2 = CI2->getArgOperand(I);
+    if (A1->getType()->isTokenTy() || A2->getType()->isTokenTy() ||
+        A1->getType()->isLabelTy() || A2->getType()->isLabelTy())
+      return false;
+    if (isa<MetadataAsValue>(A1) || isa<MetadataAsValue>(A2) ||
+        CI1->paramHasAttr(I, Attribute::ImmArg) ||
+        CI2->paramHasAttr(I, Attribute::ImmArg)) {
+      if (A1 != A2)
+        return false;
+    }
+  }
 
   switch (ID) {
   default: {
-    // Allow matching any non-convergent target/LLVM intrinsic (e.g. AMDGPU
-    // rcp, rsq, ldexp, image.sample.*) provided return type, arity, metadata
-    // arguments, and all immarg operands are identical.
-    if (CI1->isConvergent() || CI2->isConvergent())
+    StringRef Name = F1->getName();
+    if (!isSafeTargetIntrinsicName(Name))
       return false;
-    if (CI1->getType() != CI2->getType() ||
-        CI1->getNumArgOperands() != CI2->getNumArgOperands())
-      return false;
-    for (unsigned I = 0; I < CI1->getNumArgOperands(); ++I) {
-      Value *A1 = CI1->getArgOperand(I);
-      Value *A2 = CI2->getArgOperand(I);
-      if (isa<MetadataAsValue>(A1) || isa<MetadataAsValue>(A2) ||
-          CI1->paramHasAttr(I, Attribute::ImmArg) ||
-          CI2->paramHasAttr(I, Attribute::ImmArg)) {
-        if (A1 != A2)
-          return false;
+    // For AMDGPU image/buffer loads, avoid creating a divergent VGPR select on
+    // an SGPR resource/sampler descriptor (<8 x i32> / <4 x i32>) unless both
+    // sides either share the exact descriptor or load it locally in each arm
+    // (where DDG merges the constant loads into one SGPR load).
+    if (Name.startswith("llvm.amdgcn.image.") ||
+        Name.startswith("llvm.amdgcn.raw.buffer.") ||
+        Name.startswith("llvm.amdgcn.struct.buffer.")) {
+      for (unsigned I = 0; I < CI1->getNumArgOperands(); ++I) {
+        Value *A1 = CI1->getArgOperand(I);
+        Value *A2 = CI2->getArgOperand(I);
+        if (A1 == A2)
+          continue;
+        if (auto *VT = dyn_cast<FixedVectorType>(A1->getType())) {
+          if (VT->getElementType()->isIntegerTy(32) &&
+              (VT->getNumElements() == 4 || VT->getNumElements() == 8)) {
+            if (!isa<LoadInst>(A1) || !isa<LoadInst>(A2))
+              return false;
+          }
+        }
       }
     }
     return true;
@@ -310,20 +375,30 @@ bool matchSwitchInsts(const SwitchInst *SI1, const SwitchInst *SI2) {
 bool matchCallInsts(const CallInst *CI1, const CallInst *CI2) {
   if (CI1->isInlineAsm() || CI2->isInlineAsm())
     return false;
+  if (CI1->hasOperandBundles() || CI2->hasOperandBundles())
+    return false;
+  if (CI1->isMustTailCall() || CI2->isMustTailCall())
+    return false;
+  if (CI1->getType()->isTokenTy() || CI2->getType()->isTokenTy())
+    return false;
   if (CI1->getCalledFunction() != CI2->getCalledFunction())
+    return false;
+  // Require identical call-site attributes so merging never applies one arm's
+  // nonnull/align/dereferenceable/noundef constraint to the other arm's args.
+  if (CI1->getAttributes() != CI2->getAttributes())
     return false;
   if (Function *F = CI1->getCalledFunction()) {
     if (Intrinsic::ID ID = (Intrinsic::ID)F->getIntrinsicID()) {
-
       if (!matchIntrinsicCalls(ID, CI1, CI2))
         return false;
     }
+  } else {
+    // Indirect calls must still have matching operand types and no token args.
+    if (CI1->getFunctionType() != CI2->getFunctionType())
+      return false;
   }
 
-  return CI1->getCallingConv() ==
-         CI2->getCallingConv(); // &&
-                                // CI->getAttributes() ==
-                                // cast<CallInst>(I2)->getAttributes();
+  return CI1->getCallingConv() == CI2->getCallingConv();
 }
 
 bool matchInvokeInsts(const InvokeInst *II1, const InvokeInst *II2) {

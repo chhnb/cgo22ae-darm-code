@@ -285,13 +285,21 @@ struct BlockDDG {
         return LI->isVolatile() || LI->isAtomic();
       if (auto *SI = dyn_cast<StoreInst>(I))
         return SI->isVolatile() || SI->isAtomic();
-      return I->mayHaveSideEffects() && !isa<StoreInst>(I);
+      // Trapping / UB-on-execute instructions (e.g. sdiv/udiv/srem/urem)
+      // must stay ordered relative to memory ops, calls, and barriers.
+      if (!isSafeToSpeculativelyExecute(I))
+        return true;
+      return I->mayHaveSideEffects();
     };
 
     SmallVector<unsigned, 16> MemNodes;
     for (unsigned I = 0; I < N; ++I) {
-      if (Insts[I]->mayReadOrWriteMemory() || Insts[I]->mayHaveSideEffects() ||
-          Insts[I]->mayThrow())
+      Instruction *Inst = Insts[I];
+      bool IsConvergentCall =
+          isa<CallBase>(Inst) && cast<CallBase>(Inst)->isConvergent();
+      if (Inst->mayReadOrWriteMemory() || Inst->mayHaveSideEffects() ||
+          Inst->mayThrow() || IsConvergentCall ||
+          !isSafeToSpeculativelyExecute(Inst))
         MemNodes.push_back(I);
     }
 
@@ -332,8 +340,10 @@ static bool isCommutativeBinOp(const Instruction *I) {
 }
 
 /// Estimate peak VGPR pressure when executing a single basic block linearly.
-static int estimateSingleBBPeakVGPR(const BlockDDG &DDG, const DataLayout &DL,
-                                    const GPUDivergenceAnalysis *GPUDA) {
+static int estimateSingleBBPeakVGPR(
+    const BlockDDG &DDG, const DataLayout &DL,
+    const GPUDivergenceAnalysis *GPUDA,
+    const SmallPtrSetImpl<const BasicBlock *> &FreshDivergentBBs) {
   DenseMap<const Value *, unsigned> RemainingUses;
   DenseSet<const Value *> LiveSet;
   int CurVGPR = 0;
@@ -345,8 +355,12 @@ static int estimateSingleBBPeakVGPR(const BlockDDG &DDG, const DataLayout &DL,
     int Slots = DDGB2BMelder::getVGPRSlots(V->getType(), DL);
     if (Slots <= 0)
       return false;
-    if (GPUDA && GPUDA->isUniform(*V))
-      return false;
+    if (GPUDA) {
+      auto *VI = dyn_cast<Instruction>(V);
+      if ((!VI || !FreshDivergentBBs.count(VI->getParent())) &&
+          GPUDA->isUniform(*V))
+        return false;
+    }
     return true;
   };
 
@@ -545,7 +559,7 @@ bool DDGB2BMelder::isColdPathInHotLoopKernel(BasicBlock *BB,
 bool DDGB2BMelder::shouldProtectColdPathOccupancy(
     BasicBlock *BB, int LocalPeakNew, int LocalPeakOrig,
     const DominatorTree *DT, const LoopInfo *LI,
-    const GPUDivergenceAnalysis *GPUDA) {
+    const GPUDivergenceAnalysis *GPUDA, int *CachedHotPeak) {
   if (!ProtectHotLoopColdPath || !EnableOccupancyAwareCost || !DT || !LI)
     return false;
   if (!isColdPathInHotLoopKernel(BB, LI))
@@ -557,7 +571,14 @@ bool DDGB2BMelder::shouldProtectColdPathOccupancy(
   int LiveIn = estimateLiveAcrossVGPR(BB, nullptr, nullptr, DT, GPUDA, LI);
   int TotalOrig = LiveIn + LocalPeakOrig;
   int TotalNew = LiveIn + LocalPeakNew;
-  int HotPeak = estimateHotLoopPeakVGPR(*F, DT, LI, GPUDA);
+  int HotPeak = 0;
+  if (CachedHotPeak && *CachedHotPeak >= 0) {
+    HotPeak = *CachedHotPeak;
+  } else {
+    HotPeak = estimateHotLoopPeakVGPR(*F, DT, LI, GPUDA);
+    if (CachedHotPeak)
+      *CachedHotPeak = HotPeak;
+  }
   unsigned WavesOrig = estimateAMDGPUWavesPerSIMD(TotalOrig);
   unsigned WavesNew = estimateAMDGPUWavesPerSIMD(TotalNew);
   unsigned HotWaves = estimateAMDGPUWavesPerSIMD(HotPeak);
@@ -594,6 +615,8 @@ bool DDGB2BMelder::canMatchInstructions(Instruction *L, Instruction *R) {
       R->isTerminator() || isa<AllocaInst>(L) || isa<AllocaInst>(R) ||
       isa<LandingPadInst>(L) || isa<LandingPadInst>(R) || isa<VAArgInst>(L) ||
       isa<VAArgInst>(R) || isa<FenceInst>(L) || isa<FenceInst>(R))
+    return false;
+  if (L->getType()->isTokenTy() || R->getType()->isTokenTy())
     return false;
 
   // Allow merging LoadInst / StoreInst with differing alignments (e.g., align 4
@@ -653,17 +676,26 @@ bool DDGB2BMelder::canMatchInstructions(Instruction *L, Instruction *R) {
       return false;
   }
 
-  // CallInst: respect convergent calls and immarg parameters (critical for
-  // AMDGPU intrinsics!).
+  // CallInst: respect convergent calls, operand bundles, musttail, attributes,
+  // token/label args, and immarg parameters (critical for AMDGPU intrinsics!).
   if (auto *CI1 = dyn_cast<CallInst>(L)) {
     auto *CI2 = cast<CallInst>(R);
     if (CI1->isConvergent() || CI2->isConvergent())
+      return false;
+    if (CI1->hasOperandBundles() || CI2->hasOperandBundles())
+      return false;
+    if (CI1->isMustTailCall() || CI2->isMustTailCall())
+      return false;
+    if (CI1->getAttributes() != CI2->getAttributes())
       return false;
     if (CI1->getNumArgOperands() != CI2->getNumArgOperands())
       return false;
     for (unsigned I = 0; I < CI1->getNumArgOperands(); ++I) {
       Value *Arg1 = CI1->getArgOperand(I);
       Value *Arg2 = CI2->getArgOperand(I);
+      if (Arg1->getType()->isTokenTy() || Arg2->getType()->isTokenTy() ||
+          Arg1->getType()->isLabelTy() || Arg2->getType()->isLabelTy())
+        return false;
       if (isa<MetadataAsValue>(Arg1) || isa<MetadataAsValue>(Arg2)) {
         if (Arg1 != Arg2)
           return false;
@@ -677,6 +709,45 @@ bool DDGB2BMelder::canMatchInstructions(Instruction *L, Instruction *R) {
   }
 
   return true;
+}
+
+void DDGB2BMelder::sanitizeSpeculatedInst(Instruction *I) {
+  if (!I)
+    return;
+  I->dropPoisonGeneratingFlags();
+  // LLVM 12's dropPoisonGeneratingFlags() does not clear FastMathFlags
+  // (nnan / ninf) on FPMathOperators; clear them explicitly.
+  if (isa<FPMathOperator>(I)) {
+    I->setHasNoNaNs(false);
+    I->setHasNoInfs(false);
+  }
+  I->dropUnknownNonDebugMetadata();
+}
+
+void DDGB2BMelder::finalizeMergedInst(Instruction *NewI, Instruction *U,
+                                      Instruction *V) {
+  NewI->andIRFlags(V);
+  if (auto *NewLI = dyn_cast<LoadInst>(NewI)) {
+    NewLI->setAlignment(std::min(cast<LoadInst>(U)->getAlign(),
+                                 cast<LoadInst>(V)->getAlign()));
+  } else if (auto *NewSI = dyn_cast<StoreInst>(NewI)) {
+    NewSI->setAlignment(std::min(cast<StoreInst>(U)->getAlign(),
+                                 cast<StoreInst>(V)->getAlign()));
+  } else if (auto *NewCI = dyn_cast<CallInst>(NewI)) {
+    auto *CI1 = cast<CallInst>(U);
+    auto *CI2 = cast<CallInst>(V);
+    if (CI1->getTailCallKind() == CI2->getTailCallKind() &&
+        CI1->getTailCallKind() != CallInst::TCK_MustTail)
+      NewCI->setTailCallKind(CI1->getTailCallKind());
+    else
+      NewCI->setTailCallKind(CallInst::TCK_None);
+  }
+  combineMetadataForCSE(NewI, V, /*DoesKMove=*/true);
+  // LLVM 12's combineMetadataForCSE propagates !invariant.group even if only
+  // one arm carried it; keep it only when identical on both arms.
+  if (U->getMetadata(LLVMContext::MD_invariant_group) !=
+      V->getMetadata(LLVMContext::MD_invariant_group))
+    NewI->setMetadata(LLVMContext::MD_invariant_group, nullptr);
 }
 
 bool DDGB2BMelder::isCanonicalDiamond(BasicBlock *DivergentBB,
@@ -855,16 +926,54 @@ double DDGB2BMelder::getCoalescingBonus(const Instruction *L,
   return 0.0;
 }
 
-bool DDGB2BMelder::canSafelySpeculate(const Instruction *I) const {
+bool DDGB2BMelder::isSafeToSpeculateUnconditionally(const Instruction *I) {
   if (!I || isa<PHINode>(I) || I->isTerminator())
     return false;
+  if (I->getType()->isTokenTy())
+    return false;
   if (auto *CB = dyn_cast<CallBase>(I)) {
-    if (CB->isConvergent())
+    if (CB->isConvergent() || CB->hasOperandBundles())
       return false;
+    // Reject calls with UB-inducing return/parameter attributes (e.g. nonnull,
+    // noundef, dereferenceable, align) that could trigger immediate UB if
+    // speculated with unexecuted-path arguments.
+    auto hasUBAttr = [&](const AttributeList &Attrs, unsigned Idx) -> bool {
+      return Attrs.hasAttribute(Idx, Attribute::NonNull) ||
+             Attrs.hasAttribute(Idx, Attribute::NoUndef) ||
+             Attrs.hasAttribute(Idx, Attribute::Dereferenceable) ||
+             Attrs.hasAttribute(Idx, Attribute::DereferenceableOrNull) ||
+             Attrs.hasAttribute(Idx, Attribute::Alignment);
+    };
+    const AttributeList &Attrs = CB->getAttributes();
+    if (hasUBAttr(Attrs, AttributeList::ReturnIndex))
+      return false;
+    for (unsigned K = 0; K < CB->arg_size(); ++K) {
+      if (hasUBAttr(Attrs, AttributeList::FirstArgIndex + K))
+        return false;
+    }
+    if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::ctlz:
+      case Intrinsic::cttz:
+      case Intrinsic::abs: {
+        // Second operand is poison-on-zero / poison-on-int-min flag.
+        auto *Flag = dyn_cast<ConstantInt>(II->getArgOperand(1));
+        if (!Flag || !Flag->isZero())
+          return false;
+        break;
+      }
+      default:
+        break;
+      }
+    }
   }
   if (I->mayReadOrWriteMemory() || I->mayHaveSideEffects() || I->mayThrow())
     return false;
-  if (!isSafeToSpeculativelyExecute(I))
+  return isSafeToSpeculativelyExecute(I);
+}
+
+bool DDGB2BMelder::canSafelySpeculate(const Instruction *I) const {
+  if (!isSafeToSpeculateUnconditionally(I))
     return false;
   return getInstructionBenefit(I) <= MaxSpecPureCost;
 }
@@ -905,8 +1014,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   unsigned NR = DDGR.Insts.size();
 
   // Compute baseline peak VGPR pressure (max of executing L or R)
-  int PeakL = estimateSingleBBPeakVGPR(DDGL, DL, GPUDA);
-  int PeakR = estimateSingleBBPeakVGPR(DDGR, DL, GPUDA);
+  int PeakL = estimateSingleBBPeakVGPR(DDGL, DL, GPUDA, FreshDivergentBBs);
+  int PeakR = estimateSingleBBPeakVGPR(DDGR, DL, GPUDA, FreshDivergentBBs);
   Plan.Cost.PeakVGPROrig = std::max(PeakL, PeakR);
 
   if (NL == 0 && NR == 0) {
@@ -1141,22 +1250,26 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   // VGPR explosion on large unrolled basic blocks like LUD!).
   SmallVector<unsigned, 32> LiveRemUsesL = DDGL.TotalUseCount;
   SmallVector<unsigned, 32> LiveRemUsesR = DDGR.TotalUseCount;
+  SmallVector<bool, 32> CountedL(NL, false), CountedR(NR, false);
   int SchedCurVGPR = 0;
 
   auto updateSchedLiveOnEmit = [&](unsigned Idx, bool IsLeft,
                                    bool CountProduced) {
     const BlockDDG &DDG = IsLeft ? DDGL : DDGR;
     auto &Rem = IsLeft ? LiveRemUsesL : LiveRemUsesR;
+    auto &Counted = IsLeft ? CountedL : CountedR;
     Instruction *I = DDG.Insts[Idx];
-    if (CountProduced && Rem[Idx] > 0)
+    if (CountProduced && Rem[Idx] > 0) {
       SchedCurVGPR += getVGPRSlots(I->getType(), DL);
+      Counted[Idx] = true;
+    }
     for (Use &Op : I->operands()) {
       if (auto *OpI = dyn_cast<Instruction>(Op.get())) {
         auto It = DDG.InstToIdx.find(OpI);
         if (It != DDG.InstToIdx.end()) {
           unsigned PIdx = It->second;
-          if (Rem[PIdx] > 0 && --Rem[PIdx] == 0) {
-            // Only subtract if it was counted when produced
+          if (Rem[PIdx] > 0 && --Rem[PIdx] == 0 && Counted[PIdx]) {
+            Counted[PIdx] = false;
             SchedCurVGPR = std::max(
                 0, SchedCurVGPR - getVGPRSlots(OpI->getType(), DL));
           }
@@ -1735,13 +1848,25 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     }
   }
 
-  // Remove any SHARED segments that became empty after sinking
-  Plan.Segments.erase(
-      std::remove_if(Plan.Segments.begin(), Plan.Segments.end(),
-                     [](const B2BSegment &Seg) {
-                       return !Seg.IsBranch && Seg.SharedSteps.empty();
-                     }),
-      Plan.Segments.end());
+  // Remove any SHARED segments that became empty after sinking and coalesce
+  // adjacent BRANCH segments so we never emit back-to-back splits on the same
+  // condition.
+  SmallVector<B2BSegment, 8> CoalescedSegs;
+  for (auto &Seg : Plan.Segments) {
+    if (!Seg.IsBranch && Seg.SharedSteps.empty())
+      continue;
+    if (Seg.IsBranch && !CoalescedSegs.empty() &&
+        CoalescedSegs.back().IsBranch) {
+      auto &Prev = CoalescedSegs.back();
+      Prev.BranchLeftInsts.append(Seg.BranchLeftInsts.begin(),
+                                  Seg.BranchLeftInsts.end());
+      Prev.BranchRightInsts.append(Seg.BranchRightInsts.begin(),
+                                   Seg.BranchRightInsts.end());
+    } else {
+      CoalescedSegs.push_back(std::move(Seg));
+    }
+  }
+  Plan.Segments = std::move(CoalescedSegs);
 
   // 5. Exact GPU NetGain accounting over finalized segments
   // Re-simulate exact SelectCache & peak VGPR pressure across finalized plan.
@@ -1777,6 +1902,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
 
   // Track approximate live VGPR slots across the merged stream
   DenseMap<const Value *, unsigned> RemUses;
+  DenseMap<const Value *, const Value *> MergedRep;
   DenseSet<const Value *> LiveVals;
   int CurVGPR = 0;
   int PeakVGPRNew = 0;
@@ -1786,8 +1912,12 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       return false;
     if (getVGPRSlots(V->getType(), DL) <= 0)
       return false;
-    if (GPUDA && GPUDA->isUniform(*V))
-      return false;
+    if (GPUDA) {
+      auto *VI = dyn_cast<Instruction>(V);
+      if ((!VI || !FreshDivergentBBs.count(VI->getParent())) &&
+          GPUDA->isUniform(*V))
+        return false;
+    }
     return true;
   };
 
@@ -1818,6 +1948,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   auto consumeOperands = [&](const Instruction *I) {
     for (const Use &Op : I->operands()) {
       const Value *V = Op.get();
+      auto RepIt = MergedRep.find(V);
+      if (RepIt != MergedRep.end())
+        V = RepIt->second;
       auto It = RemUses.find(V);
       if (It != RemUses.end() && It->second > 0) {
         if (--It->second == 0 && LiveVals.erase(V))
@@ -1859,9 +1992,18 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           FinalIdL[U] = Mid;
           FinalIdR[V] = Mid;
 
-          // Merged instruction produces ONE register value instead of two!
+          // Merged instruction produces ONE register value representing both U
+          // and V: fold V's remaining uses into U so U stays live until all
+          // consumers of either U or V finish.
+          if (isTrackedVGPR(V)) {
+            unsigned VUses = RemUses.lookup(V);
+            if (VUses > 0) {
+              RemUses[U] += VUses;
+              RemUses.erase(V);
+            }
+            MergedRep[V] = U;
+          }
           produceValue(U);
-          // Account for V's external/internal uses being folded into U's reg
           consumeOperands(U);
           consumeOperands(V);
         } else if (St.StepKind == B2BStep::SPECULATE_L) {
@@ -1946,13 +2088,14 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
 
   if (EnableOccupancyAwareCost && DT && DivergentBB) {
     int LiveIn = 0;
-    auto ItLive = CachedLiveAcrossBB.find(DivergentBB);
+    LiveAcrossKey LKey{DivergentBB, {LeftBB, RightBB}};
+    auto ItLive = CachedLiveAcrossBB.find(LKey);
     if (ItLive != CachedLiveAcrossBB.end()) {
       LiveIn = ItLive->second;
     } else {
       LiveIn = estimateLiveAcrossVGPR(DivergentBB, LeftBB, RightBB, DT, GPUDA,
                                       LI);
-      CachedLiveAcrossBB[DivergentBB] = LiveIn;
+      CachedLiveAcrossBB[LKey] = LiveIn;
     }
     // Avoid double-counting live-in operands already reflected in local peak,
     // and apply a 0.75x RA coalescing factor to SSA peak delta so estimated
@@ -2049,10 +2192,9 @@ bool DDGB2BMelder::stripNotCondition(Value *&Cond) {
   return Flipped;
 }
 
-Value *DDGB2BMelder::createCleanSelect(
-    Value *Cond, Value *TrueV, Value *FalseV, IRBuilder<> &Builder,
-    const Twine &Name,
-    DenseMap<std::pair<Value *, Value *>, Value *> *SelectCache) {
+Value *DDGB2BMelder::createCleanSelect(Value *Cond, Value *TrueV, Value *FalseV,
+                                       IRBuilder<> &Builder, const Twine &Name,
+                                       CleanSelectCache *SelectCache) {
   if (stripNotCondition(Cond))
     std::swap(TrueV, FalseV);
 
@@ -2060,9 +2202,11 @@ Value *DDGB2BMelder::createCleanSelect(
     return CI->isOne() ? TrueV : FalseV;
   if (TrueV == FalseV)
     return TrueV;
-  if (isa<UndefValue>(TrueV))
+  // Folding `select c, undef, x -> x` is sound when the surviving arm is
+  // guaranteed not to be undef/poison.
+  if (isa<UndefValue>(TrueV) && isGuaranteedNotToBeUndefOrPoison(FalseV))
     return FalseV;
-  if (isa<UndefValue>(FalseV))
+  if (isa<UndefValue>(FalseV) && isGuaranteedNotToBeUndefOrPoison(TrueV))
     return TrueV;
 
   // Collapse redundant nested selects with the same condition:
@@ -2089,7 +2233,9 @@ Value *DDGB2BMelder::createCleanSelect(
   if (TrueV == FalseV)
     return TrueV;
 
-  // Canonical i1 select simplifications (cheaper SALU/VCC ops on AMDGPU):
+  // Canonical i1 select simplifications (cheaper SALU/VCC ops on AMDGPU).
+  // Rewriting `select c, true/c, x -> or c, x` or `select c, x, false/c -> and
+  // c, x` must only happen when the other arm cannot propagate poison.
   if (TrueV->getType()->isIntegerTy(1)) {
     auto *CT = dyn_cast<ConstantInt>(TrueV);
     auto *CF = dyn_cast<ConstantInt>(FalseV);
@@ -2099,21 +2245,23 @@ Value *DDGB2BMelder::createCleanSelect(
       if (CT->isZero() && CF->isOne())
         return Builder.CreateNot(Cond, Name + ".not");
     }
-    if ((CT && CT->isOne()) || TrueV == Cond)
+    if (((CT && CT->isOne()) || TrueV == Cond) &&
+        isGuaranteedNotToBeUndefOrPoison(FalseV))
       return Builder.CreateOr(Cond, FalseV, Name + ".or");
-    if ((CF && CF->isZero()) || FalseV == Cond)
+    if (((CF && CF->isZero()) || FalseV == Cond) &&
+        isGuaranteedNotToBeUndefOrPoison(TrueV))
       return Builder.CreateAnd(Cond, TrueV, Name + ".and");
   }
 
   if (SelectCache) {
-    auto It = SelectCache->find({TrueV, FalseV});
+    auto It = SelectCache->find({Cond, {TrueV, FalseV}});
     if (It != SelectCache->end())
       return It->second;
   }
 
   Value *Sel = Builder.CreateSelect(Cond, TrueV, FalseV, Name);
   if (SelectCache)
-    (*SelectCache)[{TrueV, FalseV}] = Sel;
+    (*SelectCache)[{Cond, {TrueV, FalseV}}] = Sel;
   return Sel;
 }
 
@@ -2134,7 +2282,8 @@ BranchInst *DDGB2BMelder::createCleanCondBranch(Value *Cond, BasicBlock *TrueBB,
 //===----------------------------------------------------------------------===//
 
 bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
-  if (!Plan.IsCanonicalDiamond || !Plan.MergeBB)
+  if (!Plan.IsCanonicalDiamond || !Plan.MergeBB || !Plan.DivergentBB ||
+      !Plan.LeftBB || !Plan.RightBB || !Plan.DivergentCond)
     return false;
 
   BasicBlock *DivergentBB = Plan.DivergentBB;
@@ -2142,6 +2291,11 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
   BasicBlock *RightBB = Plan.RightBB;
   BasicBlock *MergeBB = Plan.MergeBB;
   Value *Cond = Plan.DivergentCond;
+  auto *CheckDivBr = dyn_cast<BranchInst>(DivergentBB->getTerminator());
+  if (!CheckDivBr || !CheckDivBr->isConditional() ||
+      CheckDivBr->getSuccessor(0) != LeftBB ||
+      CheckDivBr->getSuccessor(1) != RightBB)
+    return false;
   Function *F = DivergentBB->getParent();
   LLVMContext &Ctx = F->getContext();
 
@@ -2162,11 +2316,8 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
     return (It != Map.end()) ? It->second : V;
   };
 
-  // Local Select CSE cache per BasicBlock (we clear it across branch joins if
-  // needed, though values dominated by CurBB stay valid; caching per-value pair
-  // when both values dominate CurBB is always safe because CurBB dominates all
-  // subsequent blocks in our linear segment chain!).
-  DenseMap<std::pair<Value *, Value *>, Value *> SelectCache;
+  // Local Select CSE cache keyed on (Cond, (TrueV, FalseV)).
+  CleanSelectCache SelectCache;
 
   auto getOrCreateSelect = [&](Value *VL, Value *VR,
                                IRBuilder<> &Builder) -> Value * {
@@ -2196,18 +2347,7 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
           Instruction *U = St.LeftI;
           Instruction *V = St.RightI;
           Instruction *NewI = U->clone();
-          NewI->andIRFlags(V);
-          if (auto *NewLI = dyn_cast<LoadInst>(NewI)) {
-            NewLI->setAlignment(
-                std::min(cast<LoadInst>(U)->getAlign(),
-                         cast<LoadInst>(V)->getAlign()));
-            combineMetadataForCSE(NewLI, V, /*DoesKMove=*/true);
-          } else if (auto *NewSI = dyn_cast<StoreInst>(NewI)) {
-            NewSI->setAlignment(
-                std::min(cast<StoreInst>(U)->getAlign(),
-                         cast<StoreInst>(V)->getAlign()));
-            combineMetadataForCSE(NewSI, V, /*DoesKMove=*/true);
-          }
+          finalizeMergedInst(NewI, U, V);
           NewI->setName(U->hasName() ? U->getName() + ".meld" : "");
 
           unsigned NumOps = U->getNumOperands();
@@ -2226,7 +2366,7 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
         } else if (St.StepKind == B2BStep::SPECULATE_L) {
           Instruction *U = St.LeftI;
           Instruction *NewI = U->clone();
-          NewI->dropPoisonGeneratingFlags();
+          sanitizeSpeculatedInst(NewI);
           for (unsigned K = 0; K < U->getNumOperands(); ++K)
             NewI->setOperand(K, resolveVal(U->getOperand(K), MapL));
           Builder.Insert(NewI);
@@ -2234,7 +2374,7 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
         } else if (St.StepKind == B2BStep::SPECULATE_R) {
           Instruction *V = St.RightI;
           Instruction *NewI = V->clone();
-          NewI->dropPoisonGeneratingFlags();
+          sanitizeSpeculatedInst(NewI);
           for (unsigned K = 0; K < V->getNumOperands(); ++K)
             NewI->setOperand(K, resolveVal(V->getOperand(K), MapR));
           Builder.Insert(NewI);
@@ -2246,6 +2386,33 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
       bool HasR = !Seg.BranchRightInsts.empty();
       if (!HasL && !HasR)
         continue;
+
+      // If Cond folds to a constant (possibly after stripping NOT), emit only
+      // the taken arm inline in CurBB without creating dead blocks/PHIs.
+      Value *BrCond = Cond;
+      bool BrFlipped = stripNotCondition(BrCond);
+      if (auto *ConstC = dyn_cast<ConstantInt>(BrCond)) {
+        bool TakeL = BrFlipped ? ConstC->isZero() : ConstC->isOne();
+        IRBuilder<> InlineB(CurBB);
+        if (TakeL) {
+          for (Instruction *U : Seg.BranchLeftInsts) {
+            Instruction *NewU = U->clone();
+            for (unsigned K = 0; K < U->getNumOperands(); ++K)
+              NewU->setOperand(K, resolveVal(U->getOperand(K), MapL));
+            InlineB.Insert(NewU);
+            MapL[U] = NewU;
+          }
+        } else {
+          for (Instruction *V : Seg.BranchRightInsts) {
+            Instruction *NewV = V->clone();
+            for (unsigned K = 0; K < V->getNumOperands(); ++K)
+              NewV->setOperand(K, resolveVal(V->getOperand(K), MapR));
+            InlineB.Insert(NewV);
+            MapR[V] = NewV;
+          }
+        }
+        continue;
+      }
 
       BasicBlock *JoinBB = BasicBlock::Create(Ctx, "b2b.join", F, MergeBB);
       BasicBlock *ThenBB =
@@ -2358,6 +2525,7 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
   // Erase old diamond branch blocks
   LeftBB->eraseFromParent();
   RightBB->eraseFromParent();
+  invalidateCaches();
 
   // If Cond was an `xor i1 %c, true` that became dead after unwrapping in
   // createCleanSelect / createCleanCondBranch, erase it cleanly.
@@ -2396,7 +2564,7 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
     return (It != Map.end()) ? It->second : V;
   };
 
-  DenseMap<std::pair<Value *, Value *>, Value *> SelectCache;
+  CleanSelectCache SelectCache;
   auto getOrCreateSelect = [&](Value *VL, Value *VR,
                                IRBuilder<> &Builder) -> Value * {
     return createCleanSelect(Cond, VL, VR, Builder, "mw.sel", &SelectCache);
@@ -2421,18 +2589,7 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
           Instruction *U = St.LeftI;
           Instruction *V = St.RightI;
           Instruction *NewI = U->clone();
-          NewI->andIRFlags(V);
-          if (auto *NewLI = dyn_cast<LoadInst>(NewI)) {
-            NewLI->setAlignment(
-                std::min(cast<LoadInst>(U)->getAlign(),
-                         cast<LoadInst>(V)->getAlign()));
-            combineMetadataForCSE(NewLI, V, /*DoesKMove=*/true);
-          } else if (auto *NewSI = dyn_cast<StoreInst>(NewI)) {
-            NewSI->setAlignment(
-                std::min(cast<StoreInst>(U)->getAlign(),
-                         cast<StoreInst>(V)->getAlign()));
-            combineMetadataForCSE(NewSI, V, /*DoesKMove=*/true);
-          }
+          finalizeMergedInst(NewI, U, V);
           NewI->setName(U->hasName() ? U->getName() + ".mw" : "");
 
           unsigned NumOps = U->getNumOperands();
@@ -2450,7 +2607,7 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
         } else if (St.StepKind == B2BStep::SPECULATE_L) {
           Instruction *U = St.LeftI;
           Instruction *NewI = U->clone();
-          NewI->dropPoisonGeneratingFlags();
+          sanitizeSpeculatedInst(NewI);
           for (unsigned K = 0; K < U->getNumOperands(); ++K)
             NewI->setOperand(K, resolveVal(U->getOperand(K), MapL));
           Builder.Insert(NewI);
@@ -2458,7 +2615,7 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
         } else if (St.StepKind == B2BStep::SPECULATE_R) {
           Instruction *V = St.RightI;
           Instruction *NewI = V->clone();
-          NewI->dropPoisonGeneratingFlags();
+          sanitizeSpeculatedInst(NewI);
           for (unsigned K = 0; K < V->getNumOperands(); ++K)
             NewI->setOperand(K, resolveVal(V->getOperand(K), MapR));
           Builder.Insert(NewI);
@@ -2470,6 +2627,33 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
       bool HasR = !Seg.BranchRightInsts.empty();
       if (!HasL && !HasR)
         continue;
+
+      // If Cond folds to a constant (possibly after stripping NOT), emit only
+      // the taken arm inline in CurBB without creating dead blocks/PHIs.
+      Value *BrCond = Cond;
+      bool BrFlipped = stripNotCondition(BrCond);
+      if (auto *ConstC = dyn_cast<ConstantInt>(BrCond)) {
+        bool TakeL = BrFlipped ? ConstC->isZero() : ConstC->isOne();
+        IRBuilder<> InlineB(CurBB);
+        if (TakeL) {
+          for (Instruction *U : Seg.BranchLeftInsts) {
+            Instruction *NewU = U->clone();
+            for (unsigned K = 0; K < U->getNumOperands(); ++K)
+              NewU->setOperand(K, resolveVal(U->getOperand(K), MapL));
+            InlineB.Insert(NewU);
+            MapL[U] = NewU;
+          }
+        } else {
+          for (Instruction *V : Seg.BranchRightInsts) {
+            Instruction *NewV = V->clone();
+            for (unsigned K = 0; K < V->getNumOperands(); ++K)
+              NewV->setOperand(K, resolveVal(V->getOperand(K), MapR));
+            InlineB.Insert(NewV);
+            MapR[V] = NewV;
+          }
+        }
+        continue;
+      }
 
       BasicBlock *SegJoin = BasicBlock::Create(Ctx, "mw.join", F, JoinBB);
       BasicBlock *ThenBB =
@@ -2565,6 +2749,7 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
 
   EndBuilder.CreateBr(JoinBB);
   OutExitBB = CurBB;
+  invalidateCaches();
   return true;
 }
 
@@ -2681,6 +2866,10 @@ static void runLocalPureCSE(BasicBlock *BB) {
         if (auto *GEP2 = dyn_cast<GetElementPtrInst>(&I))
           GEP1->setIsInBounds(GEP1->isInBounds() && GEP2->isInBounds());
       }
+      combineMetadataForCSE(Existing, &I, /*DoesKMove=*/false);
+      if (Existing->getMetadata(LLVMContext::MD_invariant_group) !=
+          I.getMetadata(LLVMContext::MD_invariant_group))
+        Existing->setMetadata(LLVMContext::MD_invariant_group, nullptr);
       I.replaceAllUsesWith(Existing);
       ToErase.push_back(&I);
     } else {
@@ -2761,18 +2950,7 @@ static void hoistPureSideBBInto(BasicBlock *SideBB, BasicBlock *HeaderBB,
       Insts.push_back(&I);
   }
   for (Instruction *I : Insts) {
-    // Drop poison-generating flags when speculating across a branch.
-    if (auto *OBO = dyn_cast<OverflowingBinaryOperator>(I)) {
-      (void)OBO;
-      I->setHasNoUnsignedWrap(false);
-      I->setHasNoSignedWrap(false);
-    }
-    if (auto *PEO = dyn_cast<PossiblyExactOperator>(I)) {
-      (void)PEO;
-      I->setIsExact(false);
-    }
-    if (auto *GEP = dyn_cast<GetElementPtrInst>(I))
-      GEP->setIsInBounds(false);
+    DDGB2BMelder::sanitizeSpeculatedInst(I);
     I->moveBefore(InsertBefore);
   }
 }
@@ -2807,6 +2985,7 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
       PostOrderBBs.push_back(BB);
 
     SmallPtrSet<BasicBlock *, 16> ErasedBBs;
+    int RoundHotPeak = -1;
 
     for (BasicBlock *H : PostOrderBBs) {
       if (ErasedBBs.count(H))
@@ -2931,7 +3110,7 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
       // Protect hot-loop occupancy from cold prologue/epilogue VGPR inflation.
       int FlatExtraVGPR = static_cast<int>(NumSelects + std::min(InstsT, InstsF));
       if (shouldProtectColdPathOccupancy(H, FlatExtraVGPR, 0, &DT, &LI,
-                                         GPUDA.get())) {
+                                         GPUDA.get(), &RoundHotPeak)) {
         INFO << "DDG-B2B skipping cold-path pure-diamond flatten at BB ";
         H->printAsOperand(errs(), false);
         errs() << " to protect hot-loop occupancy\n";
@@ -2959,7 +3138,7 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
 
       // 3. Rewrite JoinBB's PHINodes using canonical clean selects.
       IRBuilder<> FlatBuilder(BI);
-      DenseMap<std::pair<Value *, Value *>, Value *> FlatSelectCache;
+      CleanSelectCache FlatSelectCache;
       for (PHINode &PN : JoinBB->phis()) {
         Value *VT = PN.getIncomingValueForBlock(TEdge);
         Value *VF = PN.getIncomingValueForBlock(FEdge);

@@ -36,11 +36,13 @@ public:
   }
 
   /// Returns true iff SI can be safely converted into a branchless
-  /// load-select-store RMW inside a replicated region (non-volatile,
-  /// non-atomic, LDS/Private address space, and provably dereferenceable or
-  /// already loaded by a dominating instruction).
+  /// load-select-store RMW inside a replicated region: strictly thread-private
+  /// (addrspace 5) static alloca with constant in-bounds offset, provably
+  /// dereferenceable & aligned at CtxI (DivergentBB) for all lanes (zero data
+  /// race, zero OOB/fault risk on inactive lanes).
   static bool isSafeForPredicatedRMW(const StoreInst *SI,
-                                     const DominatorTree *DT);
+                                     const DominatorTree *DT,
+                                     const Instruction *CtxI = nullptr);
 
   /// Compute the subset of blocks in RToReplicate (excluding MatchedBlock)
   /// that ExpandedBlock threads can actually traverse (ancestors U descendants

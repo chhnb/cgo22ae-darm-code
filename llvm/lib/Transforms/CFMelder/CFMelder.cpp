@@ -173,7 +173,8 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     while(RunOnlyFuncs.good()){
       std::string Fs;
       std::getline(RunOnlyFuncs, Fs, ';');
-      FuncNames.insert(Fs);
+      if (!Fs.empty())
+        FuncNames.insert(Fs);
     }
 
     bool ContainsName = false;
@@ -282,6 +283,9 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             if (RM.merge(I)) {
               LocalChange = true;
               MA.recomputeControlFlowAnalyses();
+              // Recompute LI/GPUDA and re-run RegionAnalyzer on the updated CFG
+              // before attempting any further merges.
+              break;
             }
           }
           if (LocalChange) {
@@ -296,6 +300,9 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
               LI.releaseMemory();
               LI.analyze(DT);
             }
+            // Clear rejected set so blocks affected by this CFG change can be
+            // re-evaluated and erased BB pointers cannot alias reused memory.
+            RejectedBBs.clear();
             break;
           } else {
             RejectedBBs.insert(&BB);

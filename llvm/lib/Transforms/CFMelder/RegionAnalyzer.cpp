@@ -86,11 +86,71 @@ bool RegionComparator::compare() {
     return true;
   }
 
-  // DDG mode: branch-inversion-aware recursive isomorphism with bounded
-  // backtracking, selecting the orientation with highest BB similarity.
+  // DDG mode: seed with a fast O(N) unflipped DFS first so large regions never
+  // fail due to backtracking budget exhaustion, then run branch-inversion-aware
+  // recursive isomorphism with bounded backtracking to pick highest similarity.
   DenseMap<BasicBlock *, BasicBlock *> BestMap;
   DenseSet<BasicBlock *> BestFlips;
   double BestScore = -1.0;
+
+  {
+    DenseMap<BasicBlock *, int> Lab1, Lab2;
+    DenseMap<BasicBlock *, BasicBlock *> UnflippedMap;
+    SmallVector<std::pair<BasicBlock *, BasicBlock *>, 16> UStack;
+    UStack.push_back({R1->getEntry(), R2->getEntry()});
+    bool UnflippedOk = true;
+    while (!UStack.empty() && UnflippedOk) {
+      auto Pair = UStack.pop_back_val();
+      BasicBlock *B1 = Pair.first;
+      BasicBlock *B2 = Pair.second;
+      auto It1 = Lab1.find(B1);
+      auto It2 = Lab2.find(B2);
+      if (It1 != Lab1.end() || It2 != Lab2.end()) {
+        if (It1 == Lab1.end() || It2 == Lab2.end() ||
+            It1->second != It2->second)
+          UnflippedOk = false;
+        continue;
+      }
+      Instruction *T1 = B1->getTerminator();
+      Instruction *T2 = B2->getTerminator();
+      if (T1->getOpcode() != T2->getOpcode() || !isa<BranchInst>(T1) ||
+          T1->getNumSuccessors() != T2->getNumSuccessors()) {
+        UnflippedOk = false;
+        break;
+      }
+      int Id = static_cast<int>(Lab1.size());
+      Lab1[B1] = Id;
+      Lab2[B2] = Id;
+      UnflippedMap[B1] = B2;
+      for (unsigned I = 0; I < T1->getNumSuccessors(); ++I) {
+        BasicBlock *S1 = T1->getSuccessor(I);
+        BasicBlock *S2 = T2->getSuccessor(I);
+        bool IsExit1 = (S1 == R1->getExit());
+        bool IsExit2 = (S2 == R2->getExit());
+        if (IsExit1 != IsExit2) {
+          UnflippedOk = false;
+          break;
+        }
+        if (IsExit1)
+          continue;
+        auto SIt1 = Lab1.find(S1);
+        auto SIt2 = Lab2.find(S2);
+        int L1 = (SIt1 != Lab1.end()) ? SIt1->second : -1;
+        int L2 = (SIt2 != Lab2.end()) ? SIt2->second : -1;
+        if (L1 != L2) {
+          UnflippedOk = false;
+          break;
+        }
+        if (L1 == -1)
+          UStack.push_back({S1, S2});
+      }
+    }
+    if (UnflippedOk && !UnflippedMap.empty()) {
+      BestScore = Utils::computeRegionSimilarity(UnflippedMap, R1->getExit());
+      BestMap = std::move(UnflippedMap);
+    }
+  }
+
   unsigned Budget = 64;
 
   using StackTy = SmallVector<std::pair<BasicBlock *, BasicBlock *>, 16>;
@@ -121,6 +181,8 @@ bool RegionComparator::compare() {
 
           Instruction *T1 = B1->getTerminator();
           Instruction *T2 = B2->getTerminator();
+          if (T1->getOpcode() != T2->getOpcode() || !isa<BranchInst>(T1))
+            return;
           unsigned NumSuccs = T1->getNumSuccessors();
           if (NumSuccs != T2->getNumSuccessors())
             return;

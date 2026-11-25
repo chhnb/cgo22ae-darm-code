@@ -84,18 +84,22 @@ struct Cluster {
 /// instructions (so all dispatch comparisons can be hoisted into EntryBB
 /// without violating short-circuit semantics).
 static bool isPureDispatchBlock(BasicBlock *BB) {
-  if (!BB)
+  if (!BB || BB->hasAddressTaken())
     return false;
   for (Instruction &I : *BB) {
     if (isa<PHINode>(&I))
       return false;
     if (I.isTerminator())
       continue;
-    if (!isSafeToSpeculativelyExecute(&I))
+    if (I.getType()->isTokenTy())
       return false;
-    // Be conservative: disallow loads/stores/calls even if readnone unless
-    // simple scalar math intrinsic
-    if (I.mayReadOrWriteMemory())
+    if (auto *CB = dyn_cast<CallBase>(&I)) {
+      if (CB->isConvergent())
+        return false;
+    }
+    if (I.mayReadOrWriteMemory() || I.mayHaveSideEffects() || I.mayThrow())
+      return false;
+    if (!isSafeToSpeculativelyExecute(&I))
       return false;
   }
   return true;
@@ -104,18 +108,27 @@ static bool isPureDispatchBlock(BasicBlock *BB) {
 /// Check if Cand is a valid single-predecessor leaf block jumping directly
 /// to JoinBB, with no PHIs and no SSA uses outside Cand and JoinBB's PHIs.
 static bool isValidLeafArm(BasicBlock *Cand, BasicBlock *ExpectedPred,
-                           BasicBlock *JoinBB) {
-  if (!Cand || Cand == JoinBB)
+                           BasicBlock *JoinBB,
+                           bool AllowMultipleEdgesFromPred = false) {
+  if (!Cand || Cand == JoinBB || Cand->hasAddressTaken())
     return false;
-  if (Cand->getSinglePredecessor() != ExpectedPred)
-    return false;
-  if (Cand->getUniqueSuccessor() != JoinBB)
+  if (AllowMultipleEdgesFromPred) {
+    if (Cand->getUniquePredecessor() != ExpectedPred)
+      return false;
+  } else {
+    if (Cand->getSinglePredecessor() != ExpectedPred)
+      return false;
+  }
+  auto *BI = dyn_cast<BranchInst>(Cand->getTerminator());
+  if (!BI || !BI->isUnconditional() || BI->getSuccessor(0) != JoinBB)
     return false;
   if (isa<PHINode>(Cand->begin()))
     return false;
   for (Instruction &I : *Cand) {
     if (I.isTerminator())
       continue;
+    if (I.getType()->isTokenTy())
+      return false;
     for (User *U : I.users()) {
       auto *UI = dyn_cast<Instruction>(U);
       if (!UI)
@@ -170,7 +183,7 @@ static bool certifyMonotonicLadder(const MultiWayPattern &Pat) {
         Key = RHS;
         P = CmpInst::getSwappedPredicate(P);
       }
-      if (!C || C->getValueAPF().isNaN())
+      if (!C || C->getValueAPF().isNaN() || isa<UndefValue>(Key))
         return false;
       if (!CommonKey)
         CommonKey = Key;
@@ -189,7 +202,7 @@ static bool certifyMonotonicLadder(const MultiWayPattern &Pat) {
         Key = RHS;
         P = CmpInst::getSwappedPredicate(P);
       }
-      if (!C)
+      if (!C || isa<UndefValue>(Key))
         return false;
       if (!CommonKey)
         CommonKey = Key;
@@ -454,7 +467,9 @@ static bool recognizeSwitch(BasicBlock *EntryBB, PostDominatorTree &PDT,
     auto It = DestToArm.find(Dest);
     if (It != DestToArm.end())
       return static_cast<int>(It->second);
-    if (Dest != JoinBB && !isValidLeafArm(Dest, EntryBB, JoinBB))
+    if (Dest != JoinBB &&
+        !isValidLeafArm(Dest, EntryBB, JoinBB,
+                        /*AllowMultipleEdgesFromPred=*/true))
       return -1;
     unsigned Idx = Out.Arms.size();
     MultiWayArm Arm;
@@ -511,7 +526,9 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
                                 const DominatorTree &DT,
                                 const LoopInfo &LI,
                                 const GPUDivergenceAnalysis *GPUDA,
-                                bool ForceMerging) {
+                                bool ForceMerging,
+                                int *CachedHotPeak,
+                                SmallPtrSetImpl<BasicBlock *> &ErasedOut) {
   // Skip uniform multi-way branches (no SIMT divergence to save)
   if (!ForceMerging && GPUDA) {
     bool AnyDivergent = false;
@@ -551,61 +568,77 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       EstExtraVGPR = std::max(EstExtraVGPR, ArmVGPR);
     }
     if (DDGB2BMelder::shouldProtectColdPathOccupancy(
-            Pat.EntryBB, EstExtraVGPR, 0, &DT, &LI, GPUDA)) {
+            Pat.EntryBB, EstExtraVGPR, 0, &DT, &LI, GPUDA, CachedHotPeak)) {
       INFO << "MultiWayMelder: skipping cold-path pattern at %"
            << Pat.EntryBB->getName() << " to protect hot-loop occupancy\n";
       return false;
     }
   }
 
-  // Read-only Plan-then-Commit pre-check: ensure at least ONE pair of arms is
-  // profitable before mutating any IR (hoisting dispatch blocks / stubs).
+  // Read-only Plan-then-Commit pre-check: ensure at least ONE pair of arms
+  // reachable under the active MultiWayMode is profitable before mutating IR.
   auto dummyCond = ConstantInt::getTrue(Type::getInt1Ty(Ctx));
+  MultiWayOrderMode Mode = MultiWayMode.getValue();
+  const DataLayout &DL = F->getParent()->getDataLayout();
+
+  auto isPairProfitablePreCheck = [&](unsigned I, unsigned J) -> bool {
+    if (Pat.Arms[I].LeafBB && Pat.Arms[J].LeafBB) {
+      B2BPlan P = Melder.planBlockPair(Pat.Arms[I].LeafBB, Pat.Arms[J].LeafBB,
+                                       Pat.EntryBB, dummyCond, Pat.JoinBB);
+      return P.isProfitable();
+    }
+
+    // At least one arm is a direct edge to JoinBB (would become an empty stub).
+    BasicBlock *PredI = Pat.Arms[I].LeafBB ? Pat.Arms[I].LeafBB
+                                           : Pat.Arms[I].ParentDispatchBB;
+    BasicBlock *PredJ = Pat.Arms[J].LeafBB ? Pat.Arms[J].LeafBB
+                                           : Pat.Arms[J].ParentDispatchBB;
+    double PhiSelCost = 0.0;
+    for (PHINode &PN : Pat.JoinBB->phis()) {
+      if (PN.getType()->isTokenTy())
+        return false;
+      int IdxI = PN.getBasicBlockIndex(PredI);
+      int IdxJ = PN.getBasicBlockIndex(PredJ);
+      if (IdxI >= 0 && IdxJ >= 0 &&
+          PN.getIncomingValue(IdxI) != PN.getIncomingValue(IdxJ)) {
+        int Slots = std::max(1, DDGB2BMelder::getVGPRSlots(PN.getType(), DL));
+        PhiSelCost += static_cast<double>(Slots);
+      }
+    }
+
+    double SpecCost = 0.0;
+    BasicBlock *NonEmpty =
+        Pat.Arms[I].LeafBB ? Pat.Arms[I].LeafBB : Pat.Arms[J].LeafBB;
+    if (NonEmpty) {
+      unsigned PureCount = 0;
+      for (Instruction &Inst : *NonEmpty) {
+        if (Inst.isTerminator())
+          continue;
+        if (!Melder.shouldSpeculateUnmatched(&Inst))
+          return false;
+        SpecCost += 0.25 * Melder.getInstructionBenefit(&Inst);
+        ++PureCount;
+      }
+      if (PureCount > 6)
+        return false;
+    }
+    // Eliminating 1 divergent 2-way split saves ~7.0 units; require NetGain >= 1.0
+    return (7.0 - PhiSelCost - SpecCost) >= 1.0;
+  };
+
   auto hasAnyProfitablePair = [&]() -> bool {
+    if (Mode == MultiWayOrderMode::Chain)
+      return N >= 2 && isPairProfitablePreCheck(N - 2, N - 1);
+    if (Mode == MultiWayOrderMode::Balanced) {
+      for (unsigned I = 0; I + 1 < N; I += 2) {
+        if (isPairProfitablePreCheck(I, I + 1))
+          return true;
+      }
+      return false;
+    }
     for (unsigned I = 0; I < N; ++I) {
       for (unsigned J = I + 1; J < N; ++J) {
-        // Direct edges to JoinBB (empty arms differing only in JoinBB PHIs)
-        // are always profitable when JoinBB has <= 6 PHIs (NetGain ~ +6.0).
-        if (!Pat.Arms[I].LeafBB && !Pat.Arms[J].LeafBB) {
-          unsigned NumPhis = 0;
-          for (PHINode &PN : Pat.JoinBB->phis()) {
-            (void)PN;
-            ++NumPhis;
-          }
-          if (NumPhis <= 6)
-            return true;
-          continue;
-        }
-        if (!Pat.Arms[I].LeafBB || !Pat.Arms[J].LeafBB) {
-          // One empty arm + one pure lightweight arm can only be profitable
-          // if JoinBB PHI select cost doesn't outweigh eliminating one branch.
-          unsigned NumPhis = 0;
-          for (PHINode &PN : Pat.JoinBB->phis()) {
-            (void)PN;
-            ++NumPhis;
-          }
-          if (NumPhis > 6)
-            continue;
-          BasicBlock *NonEmpty =
-              Pat.Arms[I].LeafBB ? Pat.Arms[I].LeafBB : Pat.Arms[J].LeafBB;
-          unsigned PureCount = 0;
-          bool AllPure = true;
-          for (Instruction &Inst : *NonEmpty) {
-            if (Inst.isTerminator())
-              continue;
-            if (!Melder.shouldSpeculateUnmatched(&Inst)) {
-              AllPure = false;
-              break;
-            }
-            ++PureCount;
-          }
-          if (AllPure && PureCount <= 6)
-            return true;
-          continue;
-        }
-        B2BPlan P = Melder.planBlockPair(Pat.Arms[I].LeafBB, Pat.Arms[J].LeafBB,
-                                         Pat.EntryBB, dummyCond, Pat.JoinBB);
-        if (P.isProfitable())
+        if (isPairProfitablePreCheck(I, J))
           return true;
       }
     }
@@ -632,9 +665,11 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
     }
     for (Instruction *Inst : ToMove) {
       Inst->moveBefore(EntryTerm);
-      Inst->dropPoisonGeneratingFlags();
+      DDGB2BMelder::sanitizeSpeculatedInst(Inst);
     }
   }
+  if (Pat.DispatchBBs.size() > 1)
+    Melder.invalidateCaches();
 
   // Track every predicate instruction we synthesize in EntryBB so any unused
   // ones (e.g., mw.not unwrapped by createCleanSelect/createCleanCondBranch)
@@ -726,15 +761,11 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
                           : P;
       }
       if (DefaultArmIdx >= 0) {
+        // !AnyNonDefault already covers both the switch default and any
+        // explicit cases that share the default destination.
         Value *DefP =
             AnyNonDefault ? trackPred(B.CreateNot(AnyNonDefault, "mw.def"))
                           : ConstantInt::getTrue(Type::getInt1Ty(Ctx));
-        if (!Pat.Arms[DefaultArmIdx].SwitchCases.empty()) {
-          for (ConstantInt *C : Pat.Arms[DefaultArmIdx].SwitchCases) {
-            Value *Eq = trackPred(B.CreateICmpEQ(Pat.SwitchKey, C, "mw.case"));
-            DefP = trackPred(B.CreateOr(DefP, Eq, "mw.def.or"));
-          }
-        }
         ArmPreds[DefaultArmIdx] = DefP;
       }
     } else {
@@ -768,10 +799,23 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       BasicBlock *Stub =
           BasicBlock::Create(Ctx, "mw.stub", F, Pat.JoinBB);
       BranchInst::Create(Pat.JoinBB, Stub);
+      BasicBlock *ParentDisp = Pat.Arms[I].ParentDispatchBB;
       for (PHINode &PN : Pat.JoinBB->phis()) {
-        int Idx = PN.getBasicBlockIndex(Pat.Arms[I].ParentDispatchBB);
-        if (Idx >= 0)
-          PN.setIncomingBlock(Idx, Stub);
+        // A SwitchInst with multiple cases (or case + default) targeting JoinBB
+        // produces multiple identical incoming entries from ParentDisp; rebind
+        // one to Stub and drop the duplicates.
+        bool ReboundFirst = false;
+        for (int K = static_cast<int>(PN.getNumIncomingValues()) - 1; K >= 0;
+             --K) {
+          if (PN.getIncomingBlock(K) != ParentDisp)
+            continue;
+          if (!ReboundFirst) {
+            PN.setIncomingBlock(K, Stub);
+            ReboundFirst = true;
+          } else {
+            PN.removeIncomingValue(K, /*DeletePHIIfEmpty=*/false);
+          }
+        }
       }
       C.EntryBB = Stub;
       C.ExitBB = Stub;
@@ -881,7 +925,6 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
   };
 
   unsigned TotalMerges = 0;
-  MultiWayOrderMode Mode = MultiWayMode.getValue();
 
   if (Mode == MultiWayOrderMode::Chain) {
     // Bottom-up sequential right-to-left chain: (N-2, N-1) -> ... -> (0, 1..N-1)
@@ -1086,10 +1129,13 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       }
       unsigned TotalCases = 0;
       for (unsigned M = 0; M < K; ++M)
-        TotalCases += Clusters[M].SwitchCases.size();
+        if (M != DefCluster)
+          TotalCases += Clusters[M].SwitchCases.size();
       SwitchInst *NewSI = SwitchInst::Create(
           Pat.SwitchKey, Clusters[DefCluster].EntryBB, TotalCases, Pat.EntryBB);
       for (unsigned M = 0; M < K; ++M) {
+        if (M == DefCluster)
+          continue;
         for (ConstantInt *CaseVal : Clusters[M].SwitchCases)
           NewSI->addCase(CaseVal, Clusters[M].EntryBB);
       }
@@ -1130,6 +1176,7 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
   for (BasicBlock *DeadBB : BlocksToEraseLater) {
     if (!Erased.insert(DeadBB).second)
       continue;
+    ErasedOut.insert(DeadBB);
     if (DeadBB->getTerminator())
       DeadBB->getTerminator()->eraseFromParent();
     // Drop remaining instructions in reverse order
@@ -1165,7 +1212,9 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
 
   assert(!verifyFunction(*F, &errs()) &&
          "MultiWayMelder generated invalid LLVM IR!");
-  return TotalMerges > 0;
+  // IR was mutated (dispatch hoisting / stub creation / CFG rebuild), so always
+  // report true so the caller recalculates DT/PDT/LI/GPUDA and re-snapshots BBs.
+  return true;
 }
 
 } // end anonymous namespace
@@ -1188,6 +1237,7 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
 
     DDGB2BMelder Melder(&TTI, GPUDA.get(), AA, &DT, &LI);
+    int RoundHotPeak = -1;
 
     // Collect post-order snapshot so inner multi-way patterns fold before outer
     SmallVector<BasicBlock *, 64> WorkBBs;
@@ -1204,7 +1254,11 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         continue;
 
       VisitedEntries.insert(BB);
-      if (meldMultiWayPattern(Pat, Melder, DT, LI, GPUDA.get(), ForceMerging)) {
+      SmallPtrSet<BasicBlock *, 32> ErasedBBs;
+      if (meldMultiWayPattern(Pat, Melder, DT, LI, GPUDA.get(), ForceMerging,
+                              &RoundHotPeak, ErasedBBs)) {
+        for (BasicBlock *Dead : ErasedBBs)
+          VisitedEntries.erase(Dead);
         AnyChanged = true;
         LocalChanged = true;
         DT.recalculate(F);

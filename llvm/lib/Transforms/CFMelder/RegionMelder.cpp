@@ -40,21 +40,6 @@ static cl::opt<bool> EnableRegionNetGainGate(
     cl::desc("Gate R2R and B2R merges with GPU Plan-then-Commit RegionNetGain "
              "in DDG mode"));
 
-static bool isUnpredicatedSideEffect(const Instruction *I) {
-  if (!I || !I->mayHaveSideEffects())
-    return false;
-  if (auto *SI = dyn_cast<StoreInst>(I)) {
-    // Already safely converted into branchless load-select-store by
-    // RegionReplicator::fullPredicateStores.
-    if (auto *Sel = dyn_cast<SelectInst>(SI->getValueOperand())) {
-      if (Sel->getName().startswith("rr.store.sel"))
-        return false;
-    }
-    return true;
-  }
-  return true;
-}
-
 STATISTIC(NumMeldings, "Number of profitable meldings performed");
 STATISTIC(BBToBBMeldings, "Number of profitable basic block to basic block meldings");
 STATISTIC(BBToRegionMeldings, "Number of profitable basic block to region meldings");
@@ -99,10 +84,30 @@ AlignedSeq<Value *> RegionMelder::getAlignmentOfBlocks(BasicBlock *LeftBb,
 
 void RegionMelder::computeRegionSeqAlignment(
     DenseMap<BasicBlock *, BasicBlock *> BbMap) {
-  for (auto It = BbMap.begin(); It != BbMap.end(); It++) {
-    BasicBlock *LBB = It->first;
-    BasicBlock *RBB = It->second;
-
+  // Traverse matched blocks in deterministic Reverse Post-Order starting from
+  // EntryBlockL (avoiding raw DenseMap pointer-hash iteration order).
+  SmallVector<BasicBlock *, 16> PostOrderL;
+  SmallPtrSet<BasicBlock *, 16> Visited;
+  std::function<void(BasicBlock *)> dfs = [&](BasicBlock *BB) {
+    if (!BB || !BbMap.count(BB) || !Visited.insert(BB).second)
+      return;
+    for (BasicBlock *Succ : successors(BB)) {
+      if (BbMap.count(Succ))
+        dfs(Succ);
+    }
+    PostOrderL.push_back(BB);
+  };
+  if (EntryBlockL && BbMap.count(EntryBlockL))
+    dfs(EntryBlockL);
+  if (Visited.size() < BbMap.size()) {
+    for (BasicBlock &BB : *MA.getParentFunction()) {
+      if (BbMap.count(&BB) && !Visited.count(&BB))
+        dfs(&BB);
+    }
+  }
+  for (auto It = PostOrderL.rbegin(); It != PostOrderL.rend(); ++It) {
+    BasicBlock *LBB = *It;
+    BasicBlock *RBB = BbMap[LBB];
     RegionInstrAlignement.concat(getAlignmentOfBlocks(LBB, RBB));
   }
   if (DumpSeqAlignStats) {
@@ -186,20 +191,8 @@ void RegionMelder::cloneInstructions() {
           Instruction *RightI = dyn_cast<Instruction>(REntry);
 
           Instruction *NewI = cloneInstruction(LeftI, Builder);
-          if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-            NewI->andIRFlags(RightI);
-            if (auto *NewLI = dyn_cast<LoadInst>(NewI)) {
-              NewLI->setAlignment(
-                  std::min(cast<LoadInst>(LeftI)->getAlign(),
-                           cast<LoadInst>(RightI)->getAlign()));
-              combineMetadataForCSE(NewLI, RightI, /*DoesKMove=*/true);
-            } else if (auto *NewSI = dyn_cast<StoreInst>(NewI)) {
-              NewSI->setAlignment(
-                  std::min(cast<StoreInst>(LeftI)->getAlign(),
-                           cast<StoreInst>(RightI)->getAlign()));
-              combineMetadataForCSE(NewSI, RightI, /*DoesKMove=*/true);
-            }
-          }
+          if (B2BMeldingMode == CFMelderB2BMode::DDG)
+            DDGB2BMelder::finalizeMergedInst(NewI, LeftI, RightI);
 
           // update the maps
           MergedValuesToLeftValues[NewI] = LeftI;
@@ -233,17 +226,20 @@ void RegionMelder::cloneInstructions() {
                 cast<BasicBlock>(ClonedRightParentIt->second))) {
           if (B2BMeldingMode == CFMelderB2BMode::DDG &&
               DDGHelper.shouldSpeculateUnmatched(LeftI)) {
-            NewI->dropPoisonGeneratingFlags();
+            DDGB2BMelder::sanitizeSpeculatedInst(NewI);
           } else {
             updateSplitRangeMap(true, NewI);
           }
         } else if (B2BMeldingMode == CFMelderB2BMode::DDG &&
                    ActiveReplicatedOrigBBs.count(LeftI->getParent()) &&
-                   isUnpredicatedSideEffect(LeftI) &&
                    !PredicatedRMWStores.count(dyn_cast<StoreInst>(LeftI))) {
-          // Safe B2R store/side-effect guard when paired with an empty
-          // replicated block on a path reachable by ExpandedBlock threads.
-          updateSplitRangeMap(true, NewI);
+          // Guard any unsafe-to-speculate op (side effects, trapping div/rem,
+          // loads, convergent calls) on a path reachable by ExpandedBlock
+          // threads, and sanitize safe pure ops without forcing extra splits.
+          if (DDGB2BMelder::isSafeToSpeculateUnconditionally(LeftI))
+            DDGB2BMelder::sanitizeSpeculatedInst(NewI);
+          else
+            updateSplitRangeMap(true, NewI);
         }
       }
 
@@ -268,15 +264,17 @@ void RegionMelder::cloneInstructions() {
                 cast<BasicBlock>(ClonedLeftParentIt->second))) {
           if (B2BMeldingMode == CFMelderB2BMode::DDG &&
               DDGHelper.shouldSpeculateUnmatched(RightI)) {
-            NewI->dropPoisonGeneratingFlags();
+            DDGB2BMelder::sanitizeSpeculatedInst(NewI);
           } else {
             updateSplitRangeMap(false, NewI);
           }
         } else if (B2BMeldingMode == CFMelderB2BMode::DDG &&
                    ActiveReplicatedOrigBBs.count(RightI->getParent()) &&
-                   isUnpredicatedSideEffect(RightI) &&
                    !PredicatedRMWStores.count(dyn_cast<StoreInst>(RightI))) {
-          updateSplitRangeMap(false, NewI);
+          if (DDGB2BMelder::isSafeToSpeculateUnconditionally(RightI))
+            DDGB2BMelder::sanitizeSpeculatedInst(NewI);
+          else
+            updateSplitRangeMap(false, NewI);
         }
       }
     }
@@ -560,7 +558,9 @@ void RegionMelder::setOperends(Instruction *LeftI, Instruction *RightI,
         Value *CanonR = RightOp;
         if (DDGB2BMelder::stripNotCondition(CanonCond))
           std::swap(CanonL, CanonR);
-        auto It = SelectCache.find({CanonL, CanonR});
+        RegionSelectKey Key{MergedI->getParent(),
+                            {CanonCond, {CanonL, CanonR}}};
+        auto It = SelectCache.find(Key);
         if (It != SelectCache.end()) {
           if (auto *CachedI = dyn_cast<Instruction>(It->second)) {
             if (CachedI->getParent() == MergedI->getParent()) {
@@ -575,7 +575,7 @@ void RegionMelder::setOperends(Instruction *LeftI, Instruction *RightI,
             CanonCond, CanonL, CanonR, SelB, "merged.select");
         if (auto *SelI = dyn_cast<Instruction>(NewOp))
           if (SelI->getParent() == MergedI->getParent())
-            SelectCache[{CanonL, CanonR}] = NewOp;
+            SelectCache[Key] = NewOp;
       } else {
         SelectInst *Select =
             SelectInst::Create(MA.getDivergentCondition(), LeftOp, RightOp,
@@ -680,49 +680,44 @@ void RegionMelder::runPostMergeCleanup() {
       }
     }
   }
-
-  // Erase any unwrapped `xor i1 %c, true` conditions that became dead after
-  // RAUW and original-block cleanup.
-  SmallPtrSet<Instruction *, 8> SeenDead;
-  for (Instruction *DeadI : DeadUnwrappedConds) {
-    if (DeadI && DeadI->getParent() && SeenDead.insert(DeadI).second &&
-        DeadI->use_empty())
-      DeadI->eraseFromParent();
-  }
-  DeadUnwrappedConds.clear();
 }
 
-Region* RegionMelder::getRegionToReplicate(BasicBlock * MatchedBlock, BasicBlock* PathEntry) {
-  BasicBlock* Curr = MatchedBlock;
-  Region* R = nullptr;
-  SmallPtrSet<BasicBlock *, 32> Visited;
-  do {
-    if (!Curr || !Visited.insert(Curr).second)
-      return nullptr;
-    Region* Candidate = MA.getRI()->getRegionFor(Curr);
-    if (!Candidate)
-      return nullptr;
-    BasicBlock* Entry = Candidate->getEntry();
-    if (MA.getPDT()->dominates(Entry, PathEntry)) {
-      R = Candidate;
-    } else {
-      BasicBlock *NextCurr = nullptr;
-      for (auto *Pred : make_range(pred_begin(Entry), pred_end(Entry))) {
-        if (!Candidate->contains(Pred) && !Visited.count(Pred)) {
-          NextCurr = Pred;
-          break;
-        }
-      }
-      if (!NextCurr)
-        return nullptr;
-      Curr = NextCurr;
+Region *RegionMelder::getRegionToReplicate(BasicBlock *MatchedBlock,
+                                           BasicBlock *PathEntry) {
+  Region *Candidate = MA.getRI()->getRegionFor(MatchedBlock);
+  while (Candidate && !Candidate->isTopLevelRegion()) {
+    BasicBlock *Entry = Candidate->getEntry();
+    if (Candidate->getExit() && Candidate->contains(MatchedBlock) &&
+        MA.getDT()->dominates(PathEntry, Entry) &&
+        MA.getPDT()->dominates(Entry, PathEntry)) {
+      return Candidate;
     }
-  } while (!R);
-  return R;
+    Candidate = Candidate->getParent();
+  }
+  return nullptr;
 }
 
 
 bool RegionMelder::merge(unsigned Index) {
+  // Reset per-merge state so a RegionMelder instance is clean on every call.
+  SelectCache.clear();
+  SwapRightOperandsMap.clear();
+  FlippedLeftBranches.clear();
+  ActiveReplicatedOrigBBs.clear();
+  PredicatedRMWStores.clear();
+  EntryBlockL = EntryBlockR = nullptr;
+  ExitBlockL = ExitBlockR = nullptr;
+  CurrMapping.clear();
+  RegionInstrAlignement.clear();
+  MergedValuesToLeftValues.clear();
+  MergedValuesToRightValues.clear();
+  OrigToMergedValues.clear();
+  LeftBbToMergedBb.clear();
+  RightBbToMergedBb.clear();
+  MergedInstructions.clear();
+  MergedBBs.clear();
+  DeadUnwrappedConds.clear();
+  SplitRanges.clear();
 
   bool RegionAlreadySimplified = false;
 
@@ -829,13 +824,17 @@ bool RegionMelder::merge(unsigned Index) {
           if (BI->isConditional())
             ++ExtraCondBr;
         bool HasGuardedSideEffect = false;
+        Instruction *DivTerm = MA.getDivergentBlock()->getTerminator();
         for (Instruction &I : *BB) {
+          if (I.isTerminator() || isa<PHINode>(&I))
+            continue;
           if (auto *SI = dyn_cast<StoreInst>(&I)) {
-            if (RegionReplicator::isSafeForPredicatedRMW(SI, MA.getDT()))
+            if (RegionReplicator::isSafeForPredicatedRMW(SI, MA.getDT(),
+                                                         DivTerm))
               ++SafeRMWStores;
             else
               HasGuardedSideEffect = true;
-          } else if (I.mayHaveSideEffects()) {
+          } else if (!DDGB2BMelder::isSafeToSpeculateUnconditionally(&I)) {
             HasGuardedSideEffect = true;
           }
         }
@@ -843,12 +842,16 @@ bool RegionMelder::merge(unsigned Index) {
           ++GuardedBBs;
       }
       // Match DDGB2BMelder's CostSplit2Way (7.0) for eliminating the outer
-      // 2-way divergent branch, and CostSplit1Way (4.0) per active replicated
-      // BB that needs a coalesced 1-way side-effect guard.
+      // 2-way divergent branch (weighted by DivergentBB's loop depth), and
+      // CostSplit1Way (4.0) per active replicated BB needing a 1-way guard.
       double RepCost = 0.5 * ExtraBlocks + 4.0 * GuardedBBs +
                        0.5 * SafeRMWStores + 0.5 * ExtraCondBr;
-      double LoopW = 1.0 + (LI ? 2.0 * LI->getLoopDepth(MatchedBlock) : 0.0);
-      double B2RNetGain = LoopW * (Plan.Cost.getNetGain() + 7.0 - RepCost);
+      double DivLoopW =
+          1.0 + (LI ? 2.0 * LI->getLoopDepth(MA.getDivergentBlock()) : 0.0);
+      double MatchLoopW =
+          1.0 + (LI ? 2.0 * LI->getLoopDepth(MatchedBlock) : 0.0);
+      double B2RNetGain =
+          MatchLoopW * Plan.Cost.getNetGain() + DivLoopW * (7.0 - RepCost);
       unsigned TotalSplits = Plan.Cost.NumBranch1Way + Plan.Cost.NumBranch2Way;
       bool HighPressureSplitCliff =
           ((Plan.Cost.WavesNew <= 1 || Plan.Cost.LiveAcrossVGPR >= 100) &&
@@ -1036,6 +1039,19 @@ bool RegionMelder::merge(unsigned Index) {
 
     if (!EnableFullPredication)
       runUnpredicationPass();
+
+    // Erase any unwrapped `xor i1 %c, true` conditions that became dead AFTER
+    // RAUW, original-block cleanup, and unpredication.
+    SmallPtrSet<Instruction *, 8> SeenDead;
+    for (WeakTrackingVH &VH : DeadUnwrappedConds) {
+      if (auto *DeadI =
+              dyn_cast_or_null<Instruction>(static_cast<Value *>(VH))) {
+        if (SeenDead.insert(DeadI).second && DeadI->getParent() &&
+            DeadI->use_empty())
+          DeadI->eraseFromParent();
+      }
+    }
+    DeadUnwrappedConds.clear();
   }
   NumMeldings++;
   // verify the function
@@ -1167,8 +1183,16 @@ void RegionMelder::runUnpredicationPass() {
           Instruction *OldBr = BB->getTerminator();
           BasicBlock *TrueT = Range.splitToTrue() ? Split1 : Split2;
           BasicBlock *FalseT = Range.splitToTrue() ? Split2 : Split1;
-          BranchInst *NewBr = BranchInst::Create(
-              TrueT, FalseT, MA.getDivergentCondition(), BB);
+          Value *SplitCond = MA.getDivergentCondition();
+          if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+            Value *OrigCond = SplitCond;
+            if (DDGB2BMelder::stripNotCondition(SplitCond)) {
+              std::swap(TrueT, FalseT);
+              if (auto *OrigI = dyn_cast_or_null<Instruction>(OrigCond))
+                DeadUnwrappedConds.push_back(OrigI);
+            }
+          }
+          BranchInst *NewBr = BranchInst::Create(TrueT, FalseT, SplitCond, BB);
           OldBr->replaceAllUsesWith(NewBr);
           OldBr->eraseFromParent();
 
@@ -1223,8 +1247,17 @@ void RegionMelder::runUnpredicationPass() {
       TrueTarget = TailBlock;
       FalseTarget = SplitBb;
     }
-    BranchInst *NewBr = BranchInst::Create(TrueTarget, FalseTarget,
-                                           MA.getDivergentCondition(), BB);
+    Value *SplitCond = MA.getDivergentCondition();
+    if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+      Value *OrigCond = SplitCond;
+      if (DDGB2BMelder::stripNotCondition(SplitCond)) {
+        std::swap(TrueTarget, FalseTarget);
+        if (auto *OrigI = dyn_cast_or_null<Instruction>(OrigCond))
+          DeadUnwrappedConds.push_back(OrigI);
+      }
+    }
+    BranchInst *NewBr =
+        BranchInst::Create(TrueTarget, FalseTarget, SplitCond, BB);
     OldBr->replaceAllUsesWith(NewBr);
     OldBr->eraseFromParent();
 

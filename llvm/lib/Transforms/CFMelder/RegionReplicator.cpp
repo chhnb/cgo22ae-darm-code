@@ -159,68 +159,36 @@ BasicBlock *RegionReplicator::replicateCFG(BasicBlock *ExpandedBlock,
   return ReplicatedEntry;
 }
 
-static bool isThreadIdIntrinsic(const Value *V) {
-  while (auto *CI = dyn_cast<CastInst>(V))
-    V = CI->getOperand(0);
-  auto *Call = dyn_cast<CallBase>(V);
-  if (!Call || !Call->getCalledFunction())
-    return false;
-  StringRef Name = Call->getCalledFunction()->getName();
-  return Name == "llvm.amdgcn.workitem.id.x" ||
-         Name == "llvm.amdgcn.workitem.id.y" ||
-         Name == "llvm.amdgcn.workitem.id.z" ||
-         Name == "llvm.nvvm.read.ptx.sreg.tid.x" ||
-         Name == "llvm.nvvm.read.ptx.sreg.tid.y" ||
-         Name == "llvm.nvvm.read.ptx.sreg.tid.z";
-}
-
 bool RegionReplicator::isSafeForPredicatedRMW(const StoreInst *SI,
-                                              const DominatorTree *DT) {
+                                              const DominatorTree *DT,
+                                              const Instruction *CtxI) {
   if (!SI || SI->isVolatile() || SI->isAtomic())
     return false;
   unsigned AS = SI->getPointerAddressSpace();
-  // Only allow branchless RMW on thread/workgroup-local memory (LDS=3, Priv=5),
-  // never on arbitrary global memory where inactive lanes can fault or race.
-  if (AS != 3 && AS != 5)
+  // Strictly restrict branchless load-select-store RMW to thread-private
+  // scratch/alloca memory (AS == 5). Never perform unguarded RMW on shared
+  // LDS (AS == 3) or global memory (AS == 1/0), where inactive lanes writing
+  // back stale values can cause cross-thread/intra-wavefront lost updates.
+  if (AS != 5)
     return false;
   const Value *Addr = SI->getPointerOperand();
-  const DataLayout &DL = SI->getModule()->getDataLayout();
-  if (isDereferenceablePointer(Addr, SI->getValueOperand()->getType(), DL, SI,
-                               DT))
-    return true;
-
-  // Check underlying object for provably fault-free, race-free local memory:
   const Value *Base = getUnderlyingObject(Addr);
-  if (AS == 5 && isa<AllocaInst>(Base)) {
-    if (Addr == Base)
-      return true;
-    if (auto *GEP = dyn_cast<GEPOperator>(Addr))
-      if (GEP->isInBounds())
-        return true;
-  }
-  if (AS == 3 && isa<GlobalVariable>(Base)) {
-    // Static LDS array slice indexed by workitem.id (e.g., arr[tid][i]):
-    // provably per-thread disjoint (zero cross-lane data race) and inbounds
-    // inside hardware LDS (zero page-fault risk).
-    if (auto *GEP = dyn_cast<GEPOperator>(Addr)) {
-      if (GEP->isInBounds()) {
-        for (auto It = GEP->idx_begin(); It != GEP->idx_end(); ++It) {
-          if (isThreadIdIntrinsic(It->get()))
-            return true;
-        }
-      }
-    }
+  auto *AI = dyn_cast<AllocaInst>(Base);
+  if (!AI || !AI->isStaticAlloca())
+    return false;
+
+  // Require constant offset so inactive lanes cannot index OOB via a divergent
+  // or undef/poison dynamic index.
+  if (Addr != Base) {
+    auto *GEP = dyn_cast<GEPOperator>(Addr);
+    if (!GEP || !GEP->hasAllConstantIndices())
+      return false;
   }
 
-  if (DT) {
-    for (const User *U : Addr->users()) {
-      if (auto *LI = dyn_cast<LoadInst>(U)) {
-        if (LI->getPointerOperand() == Addr && DT->dominates(LI, SI))
-          return true;
-      }
-    }
-  }
-  return false;
+  const DataLayout &DL = SI->getModule()->getDataLayout();
+  const Instruction *CheckCtx = CtxI ? CtxI : SI;
+  return isDereferenceableAndAlignedPointer(
+      Addr, SI->getValueOperand()->getType(), SI->getAlign(), DL, CheckCtx, DT);
 }
 
 SmallPtrSet<BasicBlock *, 16>
@@ -290,23 +258,32 @@ void RegionReplicator::fullPredicateStores(
     IRBuilder<> Builder(BB);
     // process the stores
     for(StoreInst* SI : Stores) {
-      // In DDG mode, never emit unsound rr.redun.load on global/unverified
+      // In DDG mode, never emit unsound rr.redun.load on global/LDS/unverified
       // stores; leave them for RegionMelder's safe conditional guard branch.
       if (B2BMeldingMode == CFMelderB2BMode::DDG &&
-          !isSafeForPredicatedRMW(SI, MA.getDT()))
+          !isSafeForPredicatedRMW(SI, MA.getDT(),
+                                  MA.getDivergentBlock()->getTerminator()))
         continue;
 
       Value* NewData = SI->getValueOperand();
       Value* Addr = SI->getPointerOperand();
-      // add a load instruction 
+      // add a load instruction preserving the store's exact alignment
       Builder.SetInsertPoint(SI);
       LoadInst* OldData = Builder.CreateLoad(Addr, "rr.redun.load");
-      // add a select to pick the right value to store 
+      OldData->setAlignment(SI->getAlign());
+      // add a select to pick the right value to store
       Value* SelectI = nullptr;
-      if(IsExpandingLeft) {
+      if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+        SelectI = IsExpandingLeft
+                      ? DDGB2BMelder::createCleanSelect(
+                            MA.getDivergentCondition(), OldData, NewData,
+                            Builder, "rr.store.sel")
+                      : DDGB2BMelder::createCleanSelect(
+                            MA.getDivergentCondition(), NewData, OldData,
+                            Builder, "rr.store.sel");
+      } else if (IsExpandingLeft) {
         SelectI = SelectInst::Create(MA.getDivergentCondition(), OldData, NewData, "rr.store.sel", SI);
-      }
-      else {
+      } else {
         SelectI = SelectInst::Create(MA.getDivergentCondition(), NewData, OldData, "rr.store.sel", SI);
       }
       // give right value to store
@@ -397,8 +374,10 @@ void RegionReplicator::concretizeBranchConditions(BasicBlock *ExpandedBlock,
   // expanded block is always executed
   BasicBlock *Entry = ReplicatedRegion->getEntry();
   SmallVector<BasicBlock *, 32> WorkList;
+  SmallPtrSet<BasicBlock *, 32> Visited;
 
   WorkList.push_back(ExpandedBlock);
+  Visited.insert(ExpandedBlock);
   Value *TrueV = ConstantInt::getTrue(
       Type::getInt1Ty(MA.getParentFunction()->getContext()));
   Value *FalseV = ConstantInt::getFalse(
@@ -411,16 +390,18 @@ void RegionReplicator::concretizeBranchConditions(BasicBlock *ExpandedBlock,
 
     for (auto PredIt = pred_begin(Curr); PredIt != pred_end(Curr); ++PredIt) {
       BasicBlock *Pred = *PredIt;
+      if (!ReplicatedRegion->contains(Pred))
+        continue;
       assert(isa<BranchInst>(Pred->getTerminator()) &&
              "basic block without a branch instruction inside the replicated "
              "region!");
       BranchInst *BI = cast<BranchInst>(Pred->getTerminator());
       if (BI->isConditional()) {
-
         Value *Cond = (BI->getSuccessor(0) == Curr) ? TrueV : FalseV;
         BI->setCondition(Cond);
       }
-      WorkList.push_back(Pred);
+      if (Visited.insert(Pred).second)
+        WorkList.push_back(Pred);
     }
   }
 }

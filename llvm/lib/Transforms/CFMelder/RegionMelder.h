@@ -47,9 +47,12 @@ private:
   AAResults *AA = nullptr;
   const LoopInfo *LI = nullptr;
 
-  // Select CSE cache, commutative operand-swap map, branch-flip set, and
-  // expanded-reachable B2R blocks (DDG)
-  DenseMap<std::pair<Value *, Value *>, Value *> SelectCache;
+  // Select CSE cache (keyed by (MergedBB, Cond, TrueV, FalseV)), commutative
+  // operand-swap map, branch-flip set, and expanded-reachable B2R blocks (DDG)
+  using RegionSelectKey =
+      std::pair<BasicBlock *,
+                std::pair<Value *, std::pair<Value *, Value *>>>;
+  DenseMap<RegionSelectKey, Value *> SelectCache;
   DenseMap<Instruction *, bool> SwapRightOperandsMap;
   DenseSet<BasicBlock *> FlippedLeftBranches;
   SmallPtrSet<BasicBlock *, 16> ActiveReplicatedOrigBBs;
@@ -76,7 +79,7 @@ private:
   // merged instructions
   SmallVector<Instruction *, 0> MergedInstructions;
   SmallVector<BasicBlock *, 0> MergedBBs;
-  SmallVector<Instruction *, 8> DeadUnwrappedConds;
+  SmallVector<WeakTrackingVH, 8> DeadUnwrappedConds;
 
   // un-predication
   struct InstrRange {
