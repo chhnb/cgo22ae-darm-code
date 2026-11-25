@@ -725,6 +725,17 @@ bool RegionMelder::merge(unsigned Index) {
   // (runs BEFORE any CFG / RegionReplicator mutation!).
   if (B2BMeldingMode == CFMelderB2BMode::DDG) {
     auto ExitBlocks = MA.getRegionMatchExitBlocks(Index);
+    auto EntryBlocks = MA.getRegionMatchEntryBlocks(Index);
+    // Soundness guard: DivergentBB must dominate both matched entry blocks so
+    // MA.getDivergentCondition() dominates UnifyBB and the merged region (prevents
+    // broken SSA dominance and duplicate UnifyBB PHI entries when an entry block
+    // has an outside predecessor bypassing DivergentBB, e.g. HeCBench aobench).
+    if (!MA.getDT()->dominates(MA.getDivergentBlock(), EntryBlocks.first) ||
+        !MA.getDT()->dominates(MA.getDivergentBlock(), EntryBlocks.second)) {
+      INFO << "DDG-CFMelder skipped: DivergentBB does not dominate both "
+              "matched entry blocks\n";
+      return false;
+    }
     DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
 
     if (!MA.requireRegionReplication() && !ExitBlocks.first &&
