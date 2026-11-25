@@ -33,9 +33,12 @@ struct B2BCostBreakdown {
   double SelectCost = 0.0;      // Cost of v_cndmask / select instructions added
   double SplitCostDelta = 0.0;  // Net CFG split cost vs original 1x 2-way split
   double SpecCost = 0.0;        // Resource cost of speculated pure I-G insts
-  double RegPressureCost = 0.0; // Penalty for peak VGPR live-range increase
-  int PeakVGPROrig = 0;
-  int PeakVGPRNew = 0;
+  double RegPressureCost = 0.0; // Penalty for peak VGPR live-range + occupancy drop
+  int LiveAcrossVGPR = 0;       // Function-wide divergent VGPRs live across merge
+  int PeakVGPROrig = 0;         // Block-local peak VGPR before merge
+  int PeakVGPRNew = 0;          // Block-local peak VGPR after merge
+  unsigned WavesOrig = 10;      // Estimated AMDGPU waves/SIMD before merge
+  unsigned WavesNew = 10;       // Estimated AMDGPU waves/SIMD after merge
   unsigned NumMerged = 0;
   unsigned NumSpecL = 0;
   unsigned NumSpecR = 0;
@@ -99,7 +102,39 @@ struct B2BPlan {
 class DDGB2BMelder {
 public:
   DDGB2BMelder(const TargetTransformInfo *TTI,
-               const GPUDivergenceAnalysis *GPUDA, AAResults *AA);
+               const GPUDivergenceAnalysis *GPUDA, AAResults *AA,
+               const DominatorTree *DT = nullptr,
+               const LoopInfo *LI = nullptr);
+
+  /// Exact AMDGPU GCN/gfx906 occupancy tier function: waves/SIMD achievable
+  /// for a given VGPR count (256 VGPRs/SIMD, 4-VGPR allocation granularity).
+  static unsigned estimateAMDGPUWavesPerSIMD(int VGPRs);
+
+  /// Estimate divergent 32-bit VGPR slots live across DivergentBB (defined
+  /// dominating DivergentBB and still needed after or inside the merge).
+  static int estimateLiveAcrossVGPR(BasicBlock *DivergentBB, BasicBlock *LeftBB,
+                                    BasicBlock *RightBB,
+                                    const DominatorTree *DT,
+                                    const GPUDivergenceAnalysis *GPUDA,
+                                    const LoopInfo *LI = nullptr);
+
+  /// Estimate peak divergent VGPR usage across all hot-loop blocks in F.
+  static int estimateHotLoopPeakVGPR(Function &F, const DominatorTree *DT,
+                                     const LoopInfo *LI,
+                                     const GPUDivergenceAnalysis *GPUDA);
+
+  /// Returns true if F contains at least one loop and BB is outside all loops
+  /// (cold prologue/epilogue whose VGPR inflation would hurt hot-loop occupancy).
+  static bool isColdPathInHotLoopKernel(BasicBlock *BB, const LoopInfo *LI);
+
+  /// Returns true if transforming a cold (LoopDepth==0) block BB in a hot-loop
+  /// kernel with an estimated VGPR increase would risk lowering the kernel's
+  /// occupancy below the hot loop's occupancy tier.
+  static bool shouldProtectColdPathOccupancy(BasicBlock *BB, int LocalPeakNew,
+                                             int LocalPeakOrig,
+                                             const DominatorTree *DT,
+                                             const LoopInfo *LI,
+                                             const GPUDivergenceAnalysis *GPUDA);
 
   /// Strict GPU-safe instruction compatibility check (GEP struct indices,
   /// address spaces, intrinsic immarg, convergent ops, etc.).
@@ -140,6 +175,14 @@ public:
   /// can stay in the shared block (speculated) instead of splitting CFG.
   bool shouldSpeculateUnmatched(Instruction *I) const;
 
+  /// Register a freshly synthesized divergent block (e.g., created by
+  /// MultiWayMelder between rounds) so stale GPUDivergenceAnalysis does not
+  /// misclassify its new instructions as uniform.
+  void markFreshDivergentBlock(const BasicBlock *BB) {
+    if (BB)
+      FreshDivergentBBs.insert(BB);
+  }
+
   /// Query the normalized AMDGPU divergence-saving benefit of an instruction.
   double getInstructionBenefit(const Instruction *I) const;
 
@@ -158,7 +201,14 @@ private:
   const TargetTransformInfo *TTI;
   const GPUDivergenceAnalysis *GPUDA;
   AAResults *AA;
+  const DominatorTree *DT;
+  const LoopInfo *LI;
+  SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;
+  mutable DenseMap<const BasicBlock *, int> CachedLiveAcrossBB;
+  mutable int CachedHotLoopPeakVGPR = -1;
+  mutable const Function *CachedHotLoopFunc = nullptr;
 
+  int getCachedHotLoopPeakVGPR(Function &F) const;
   double getCoalescingBonus(const Instruction *L, const Instruction *R) const;
   bool canSafelySpeculate(const Instruction *I) const;
 };

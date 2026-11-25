@@ -64,7 +64,7 @@ STATISTIC(InstrAlignTime, "Time spent in instruction alignment in microseconds")
 AlignedSeq<Value *> RegionMelder::getAlignmentOfBlocks(BasicBlock *LeftBb,
                                                        BasicBlock *RightBb) {
   if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-    DDGB2BMelder Melder(TTI, GPUDA, AA);
+    DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
     B2BPlan Plan = Melder.planBlockPair(LeftBb, RightBb, MA.getDivergentBlock(),
                                         MA.getDivergentCondition());
     for (const auto &Seg : Plan.Segments) {
@@ -655,23 +655,29 @@ void RegionMelder::runPostMergeCleanup() {
 Region* RegionMelder::getRegionToReplicate(BasicBlock * MatchedBlock, BasicBlock* PathEntry) {
   BasicBlock* Curr = MatchedBlock;
   Region* R = nullptr;
+  SmallPtrSet<BasicBlock *, 32> Visited;
   do {
+    if (!Curr || !Visited.insert(Curr).second)
+      return nullptr;
     Region* Candidate = MA.getRI()->getRegionFor(Curr);
+    if (!Candidate)
+      return nullptr;
     BasicBlock* Entry = Candidate->getEntry();
-    if (MA.getPDT()->dominates(Entry, PathEntry)){
+    if (MA.getPDT()->dominates(Entry, PathEntry)) {
       R = Candidate;
-    }
-    else {
-      for(auto* Pred : make_range(pred_begin(Entry), pred_end(Entry))) {
-        if (!Candidate->contains(Pred)){
-          Curr = Pred;
+    } else {
+      BasicBlock *NextCurr = nullptr;
+      for (auto *Pred : make_range(pred_begin(Entry), pred_end(Entry))) {
+        if (!Candidate->contains(Pred) && !Visited.count(Pred)) {
+          NextCurr = Pred;
           break;
         }
       }
+      if (!NextCurr)
+        return nullptr;
+      Curr = NextCurr;
     }
-
   } while (!R);
-  assert(R != nullptr && "can not find region to replicate!"); 
   return R;
 }
 
@@ -684,7 +690,7 @@ bool RegionMelder::merge(unsigned Index) {
   // (runs BEFORE any CFG / RegionReplicator mutation!).
   if (B2BMeldingMode == CFMelderB2BMode::DDG) {
     auto ExitBlocks = MA.getRegionMatchExitBlocks(Index);
-    DDGB2BMelder Melder(TTI, GPUDA, AA);
+    DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
 
     if (!MA.requireRegionReplication() && !ExitBlocks.first &&
         !ExitBlocks.second) {
@@ -766,6 +772,10 @@ bool RegionMelder::merge(unsigned Index) {
         MatchedBlock = Left;
         RToRep = getRegionToReplicate(MatchedBlock, LeftPathEntry);
       }
+      if (!RToRep) {
+        INFO << "DDG-B2R skipped: could not locate valid region to replicate\n";
+        return false;
+      }
 
       B2BPlan Plan = Melder.planBlockPair(Left, Right, MA.getDivergentBlock(),
                                           MA.getDivergentCondition());
@@ -799,15 +809,23 @@ bool RegionMelder::merge(unsigned Index) {
                        0.5 * SafeRMWStores + 0.5 * ExtraCondBr;
       double LoopW = 1.0 + (LI ? 2.0 * LI->getLoopDepth(MatchedBlock) : 0.0);
       double B2RNetGain = LoopW * (Plan.Cost.getNetGain() + 7.0 - RepCost);
-      if (Plan.Cost.NumMerged == 0 || B2RNetGain < 1.0) {
+      unsigned TotalSplits = Plan.Cost.NumBranch1Way + Plan.Cost.NumBranch2Way;
+      bool HighPressureSplitCliff =
+          ((Plan.Cost.WavesNew <= 1 || Plan.Cost.LiveAcrossVGPR >= 100) &&
+           TotalSplits > 2);
+      if (Plan.Cost.NumMerged == 0 || HighPressureSplitCliff ||
+          B2RNetGain < 1.0) {
         INFO << "DDG-B2R rejected unprofitable replication merge (B2RNetGain="
              << B2RNetGain << ", merged=" << Plan.Cost.NumMerged
+             << ", splits=" << TotalSplits
+             << ", waves=" << Plan.Cost.WavesOrig << "->" << Plan.Cost.WavesNew
              << ", repCost=" << RepCost << ")\n";
         return false;
       }
       INFO << "DDG-B2R accepted replication merge (B2RNetGain=" << B2RNetGain
-           << ", merged=" << Plan.Cost.NumMerged << ", repCost=" << RepCost
-           << ")\n";
+           << ", merged=" << Plan.Cost.NumMerged << ", splits=" << TotalSplits
+           << ", waves=" << Plan.Cost.WavesOrig << "->" << Plan.Cost.WavesNew
+           << ", repCost=" << RepCost << ")\n";
     }
   }
 
@@ -839,6 +857,8 @@ bool RegionMelder::merge(unsigned Index) {
       MatchedBlock = Left;
       RToReplicate = getRegionToReplicate(MatchedBlock, LeftPathEntry);
     }
+    if (!RToReplicate)
+      return false;
 
     // simplify the replicated region
     BasicBlock *ExitToReplicate = RToReplicate->getExit();

@@ -507,6 +507,8 @@ static BasicBlock *emitBalancedMonotonicDispatch(
 /// Process a single recognized MultiWayPattern using the selected ordering mode.
 static bool meldMultiWayPattern(MultiWayPattern &Pat,
                                 DDGB2BMelder &Melder,
+                                const DominatorTree &DT,
+                                const LoopInfo &LI,
                                 const GPUDivergenceAnalysis *GPUDA,
                                 bool ForceMerging) {
   // Skip uniform multi-way branches (no SIMT divergence to save)
@@ -525,6 +527,35 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
   unsigned N = Pat.Arms.size();
   Function *F = Pat.EntryBB->getParent();
   LLVMContext &Ctx = F->getContext();
+
+  // Protect hot-loop occupancy from cold-prologue multi-way hoisting/merging.
+  // Multi-way hoisting extends dispatch conditions and arm live ranges across
+  // Pat.EntryBB; skip cold (LoopDepth==0) patterns when that threatens the
+  // kernel's hot-loop occupancy tier.
+  if (!ForceMerging &&
+      DDGB2BMelder::isColdPathInHotLoopKernel(Pat.EntryBB, &LI)) {
+    const DataLayout &DL = F->getParent()->getDataLayout();
+    int EstExtraVGPR = static_cast<int>(Pat.DispatchBBs.size());
+    for (const auto &Arm : Pat.Arms) {
+      if (!Arm.LeafBB)
+        continue;
+      int ArmVGPR = 0;
+      for (const Instruction &Inst : *Arm.LeafBB) {
+        if (Inst.isTerminator() || Inst.getType()->isVoidTy())
+          continue;
+        if (GPUDA && GPUDA->isUniform(Inst))
+          continue;
+        ArmVGPR += DDGB2BMelder::getVGPRSlots(Inst.getType(), DL);
+      }
+      EstExtraVGPR = std::max(EstExtraVGPR, ArmVGPR);
+    }
+    if (DDGB2BMelder::shouldProtectColdPathOccupancy(
+            Pat.EntryBB, EstExtraVGPR, 0, &DT, &LI, GPUDA)) {
+      INFO << "MultiWayMelder: skipping cold-path pattern at %"
+           << Pat.EntryBB->getName() << " to protect hot-loop occupancy\n";
+      return false;
+    }
+  }
 
   // Read-only Plan-then-Commit pre-check: ensure at least ONE pair of arms is
   // profitable before mutating any IR (hoisting dispatch blocks / stubs).
@@ -545,7 +576,15 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
           continue;
         }
         if (!Pat.Arms[I].LeafBB || !Pat.Arms[J].LeafBB) {
-          // One empty arm + one pure lightweight arm can also be profitable.
+          // One empty arm + one pure lightweight arm can only be profitable
+          // if JoinBB PHI select cost doesn't outweigh eliminating one branch.
+          unsigned NumPhis = 0;
+          for (PHINode &PN : Pat.JoinBB->phis()) {
+            (void)PN;
+            ++NumPhis;
+          }
+          if (NumPhis > 6)
+            continue;
           BasicBlock *NonEmpty =
               Pat.Arms[I].LeafBB ? Pat.Arms[I].LeafBB : Pat.Arms[J].LeafBB;
           unsigned PureCount = 0;
@@ -559,7 +598,7 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
             }
             ++PureCount;
           }
-          if (AllPure && PureCount <= 8)
+          if (AllPure && PureCount <= 6)
             return true;
           continue;
         }
@@ -744,6 +783,8 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
     if (!Melder.emitMergedClusterPair(Plan, Cond, Pat.JoinBB, NewEntry,
                                       NewExit))
       return false;
+    Melder.markFreshDivergentBlock(NewEntry);
+    Melder.markFreshDivergentBlock(NewExit);
 
     BlocksToEraseLater.push_back(A.EntryBB);
     BlocksToEraseLater.push_back(B.EntryBB);
@@ -1059,7 +1100,7 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     if (TTI.hasBranchDivergence())
       GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
 
-    DDGB2BMelder Melder(&TTI, GPUDA.get(), AA);
+    DDGB2BMelder Melder(&TTI, GPUDA.get(), AA, &DT, &LI);
 
     // Collect post-order snapshot so inner multi-way patterns fold before outer
     SmallVector<BasicBlock *, 64> WorkBBs;
@@ -1076,7 +1117,7 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         continue;
 
       VisitedEntries.insert(BB);
-      if (meldMultiWayPattern(Pat, Melder, GPUDA.get(), ForceMerging)) {
+      if (meldMultiWayPattern(Pat, Melder, DT, LI, GPUDA.get(), ForceMerging)) {
         AnyChanged = true;
         LocalChanged = true;
         DT.recalculate(F);

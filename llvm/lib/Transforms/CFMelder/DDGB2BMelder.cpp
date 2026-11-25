@@ -114,7 +114,21 @@ static cl::opt<int> SpecVGPRCap(
 
 static cl::opt<int> MaxBlockVGPRPeak(
     "darm-max-block-vgpr-peak", cl::init(64), cl::Hidden,
-    cl::desc("AMDGPU VGPR occupancy cliff threshold for steep NetGain penalty"));
+    cl::desc("AMDGPU VGPR occupancy cliff threshold for legacy fallback"));
+
+static cl::opt<bool> EnableOccupancyAwareCost(
+    "darm-enable-occupancy-cost", cl::init(true), cl::Hidden,
+    cl::desc("Enable function-wide live-in VGPR + AMDGPU occupancy-tier drop "
+             "penalty in DDG NetGain model"));
+
+static cl::opt<double> OccDropWeight(
+    "darm-occ-drop-weight", cl::init(80.0), cl::Hidden,
+    cl::desc("Penalty multiplier for fractional AMDGPU waves/SIMD occupancy drop"));
+
+static cl::opt<bool> ProtectHotLoopColdPath(
+    "darm-protect-hot-loop-cold-path", cl::init(true), cl::Hidden,
+    cl::desc("Guard cold LoopDepth==0 merges in kernels containing hot loops "
+             "from inflating global VGPR allocation and hurting loop occupancy"));
 
 static cl::opt<unsigned> MaxBranchSplitsPerBlock(
     "darm-max-branch-splits", cl::init(16), cl::Hidden,
@@ -139,7 +153,9 @@ void B2BCostBreakdown::print(raw_ostream &OS) const {
   OS << "    SpecCost        : -" << format("%.2f", SpecCost)
      << " (specL=" << NumSpecL << ", specR=" << NumSpecR << ")\n";
   OS << "    RegPressureCost : -" << format("%.2f", RegPressureCost)
-     << " (VGPR peak: " << PeakVGPROrig << " -> " << PeakVGPRNew << ")\n";
+     << " (VGPR: liveIn=" << LiveAcrossVGPR << " + local " << PeakVGPROrig
+     << " -> " << PeakVGPRNew << ", waves/SIMD: " << WavesOrig << " -> "
+     << WavesNew << ")\n";
   OS << "    MergedPairs     : " << NumMerged << "\n";
   OS << "    => TotalNetGain : " << format("%.2f", getNetGain())
      << " (threshold=" << format("%.2f", (double)MinNetGainThreshold) << ")\n";
@@ -381,8 +397,180 @@ static int estimateSingleBBPeakVGPR(const BlockDDG &DDG, const DataLayout &DL,
 //===----------------------------------------------------------------------===//
 
 DDGB2BMelder::DDGB2BMelder(const TargetTransformInfo *TTI,
-                           const GPUDivergenceAnalysis *GPUDA, AAResults *AA)
-    : TTI(TTI), GPUDA(GPUDA), AA(AA) {}
+                           const GPUDivergenceAnalysis *GPUDA, AAResults *AA,
+                           const DominatorTree *DT, const LoopInfo *LI)
+    : TTI(TTI), GPUDA(GPUDA), AA(AA), DT(DT), LI(LI) {}
+
+unsigned DDGB2BMelder::estimateAMDGPUWavesPerSIMD(int VGPRs) {
+  if (VGPRs <= 0)
+    return 10;
+  // gfx906 / GCN: 256 VGPRs per SIMD, allocated in 4-VGPR granularity,
+  // capped at 10 waves/SIMD (1 wave if > 128 VGPRs).
+  int Alloc = ((VGPRs + 3) / 4) * 4;
+  if (Alloc > 256)
+    return 1;
+  return std::min(10u, static_cast<unsigned>(256 / Alloc));
+}
+
+int DDGB2BMelder::estimateLiveAcrossVGPR(BasicBlock *DivergentBB,
+                                         BasicBlock *LeftBB,
+                                         BasicBlock *RightBB,
+                                         const DominatorTree *DT,
+                                         const GPUDivergenceAnalysis *GPUDA,
+                                         const LoopInfo *LI) {
+  if (!DivergentBB || !DT)
+    return 0;
+  Function *F = DivergentBB->getParent();
+  if (!F)
+    return 0;
+  const DataLayout &DL = F->getParent()->getDataLayout();
+  const Loop *DivLoop = LI ? LI->getLoopFor(DivergentBB) : nullptr;
+
+  int LiveThrough = 0;
+  int LiveInArmsOnly = 0;
+
+  // Walk the dominator chain from DivergentBB up to EntryBB (O(DomDepth)).
+  for (DomTreeNode *Node = DT->getNode(DivergentBB); Node;
+       Node = Node->getIDom()) {
+    BasicBlock *BB = Node->getBlock();
+    if (!BB || BB == LeftBB || BB == RightBB)
+      continue;
+    bool DefOutsideDivLoop = DivLoop && !DivLoop->contains(BB);
+    for (Instruction &I : *BB) {
+      if (I.isTerminator() || I.getType()->isVoidTy())
+        continue;
+      // Zero-cost SSA casts and address-calculation GEPs (which fold into
+      // VMEM/LDS offsets or rematerialize cheaply on AMDGPU) do not occupy
+      // distinct persistent physical VGPRs across branches.
+      if (isa<BitCastInst>(&I) || isa<AddrSpaceCastInst>(&I) ||
+          isa<PtrToIntInst>(&I) || isa<IntToPtrInst>(&I) ||
+          isa<GetElementPtrInst>(&I))
+        continue;
+      int Slots = getVGPRSlots(I.getType(), DL);
+      if (Slots <= 0)
+        continue;
+      if (GPUDA && GPUDA->isUniform(I))
+        continue;
+
+      bool UsedOutside = false;
+      bool UsedInArms = false;
+      for (const User *U : I.users()) {
+        auto *UI = dyn_cast<Instruction>(U);
+        if (!UI)
+          continue;
+        const BasicBlock *UseBB = UI->getParent();
+        // A loop-invariant value used anywhere inside DivLoop remains live
+        // across every block of DivLoop (needed on subsequent iterations).
+        if (DefOutsideDivLoop && DivLoop->contains(UseBB)) {
+          UsedOutside = true;
+          break;
+        }
+        if (UseBB == LeftBB || UseBB == RightBB) {
+          UsedInArms = true;
+          continue;
+        }
+        if (UseBB == DivergentBB)
+          continue;
+        if (auto *PN = dyn_cast<PHINode>(UI)) {
+          for (unsigned K = 0; K < PN->getNumIncomingValues(); ++K) {
+            if (PN->getIncomingValue(K) == &I) {
+              const BasicBlock *IncBB = PN->getIncomingBlock(K);
+              if (IncBB == LeftBB || IncBB == RightBB) {
+                UsedInArms = true;
+              } else if (IncBB != DivergentBB &&
+                         !DT->dominates(IncBB, DivergentBB)) {
+                UsedOutside = true;
+              }
+            }
+          }
+          continue;
+        }
+        if (!DT->dominates(UseBB, DivergentBB))
+          UsedOutside = true;
+      }
+
+      if (UsedOutside)
+        LiveThrough += Slots;
+      else if (UsedInArms)
+        LiveInArmsOnly += Slots;
+    }
+  }
+
+  // Values used after the merge remain live throughout LeftBB/RightBB;
+  // values consumed inside the arms contribute ~half their slots on average.
+  return LiveThrough + (LiveInArmsOnly / 2);
+}
+
+int DDGB2BMelder::estimateHotLoopPeakVGPR(Function &F, const DominatorTree *DT,
+                                          const LoopInfo *LI,
+                                          const GPUDivergenceAnalysis *GPUDA) {
+  if (!DT || !LI || LI->empty())
+    return 0;
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  int MaxLoopVGPR = 0;
+  for (BasicBlock &BB : F) {
+    if (LI->getLoopDepth(&BB) == 0)
+      continue;
+    int LiveIn = estimateLiveAcrossVGPR(&BB, nullptr, nullptr, DT, GPUDA, LI);
+    int LocalDefs = 0;
+    for (Instruction &I : BB) {
+      if (I.isTerminator() || I.getType()->isVoidTy())
+        continue;
+      if (GPUDA && GPUDA->isUniform(I))
+        continue;
+      LocalDefs += getVGPRSlots(I.getType(), DL);
+    }
+    // Conservative estimate of peak concurrent VGPRs in loop block
+    int Est = LiveIn + std::min(LocalDefs, 16);
+    MaxLoopVGPR = std::max(MaxLoopVGPR, Est);
+  }
+  return MaxLoopVGPR;
+}
+
+int DDGB2BMelder::getCachedHotLoopPeakVGPR(Function &F) const {
+  if (CachedHotLoopFunc == &F && CachedHotLoopPeakVGPR >= 0)
+    return CachedHotLoopPeakVGPR;
+  CachedHotLoopFunc = &F;
+  CachedHotLoopPeakVGPR = estimateHotLoopPeakVGPR(F, DT, LI, GPUDA);
+  return CachedHotLoopPeakVGPR;
+}
+
+bool DDGB2BMelder::isColdPathInHotLoopKernel(BasicBlock *BB,
+                                             const LoopInfo *LI) {
+  if (!BB || !LI || LI->empty())
+    return false;
+  return LI->getLoopDepth(BB) == 0;
+}
+
+bool DDGB2BMelder::shouldProtectColdPathOccupancy(
+    BasicBlock *BB, int LocalPeakNew, int LocalPeakOrig,
+    const DominatorTree *DT, const LoopInfo *LI,
+    const GPUDivergenceAnalysis *GPUDA) {
+  if (!ProtectHotLoopColdPath || !EnableOccupancyAwareCost || !DT || !LI)
+    return false;
+  if (!isColdPathInHotLoopKernel(BB, LI))
+    return false;
+  if (LocalPeakNew <= LocalPeakOrig)
+    return false;
+
+  Function *F = BB->getParent();
+  int LiveIn = estimateLiveAcrossVGPR(BB, nullptr, nullptr, DT, GPUDA, LI);
+  int TotalOrig = LiveIn + LocalPeakOrig;
+  int TotalNew = LiveIn + LocalPeakNew;
+  int HotPeak = estimateHotLoopPeakVGPR(*F, DT, LI, GPUDA);
+  unsigned WavesOrig = estimateAMDGPUWavesPerSIMD(TotalOrig);
+  unsigned WavesNew = estimateAMDGPUWavesPerSIMD(TotalNew);
+  unsigned HotWaves = estimateAMDGPUWavesPerSIMD(HotPeak);
+
+  // Protect the hot loop's occupancy tier: reject cold-path VGPR growth that
+  // drops below the cold block's own tier when near/above HotPeak, or drops
+  // below the hot loop's occupancy tier.
+  if (HotPeak > 0 && WavesNew < HotWaves)
+    return true;
+  if (WavesNew < WavesOrig && (HotPeak <= 0 || TotalNew + 4 >= HotPeak))
+    return true;
+  return false;
+}
 
 int DDGB2BMelder::getVGPRSlots(Type *Ty, const DataLayout &DL) {
   if (!Ty || Ty->isVoidTy() || Ty->isLabelTy() || Ty->isMetadataTy() ||
@@ -583,7 +771,9 @@ double DDGB2BMelder::getInstructionBenefit(const Instruction *I) const {
         W = 1.0;
         break;
       default:
-        W = 4.0;
+        // Target memory intrinsics (e.g., AMDGPU image.sample / buffer.load /
+        // ds_*) execute on VMEM/TMEM/LDS units with full memory latency.
+        W = II->mayReadOrWriteMemory() ? 10.0 : 4.0;
         break;
       }
     } else {
@@ -622,7 +812,8 @@ double DDGB2BMelder::getInstructionBenefit(const Instruction *I) const {
   }
 
   // Uniform instructions execute on SALU/SMEM without SIMT serialization.
-  if (GPUDA && GPUDA->isUniform(*I))
+  if (GPUDA && !FreshDivergentBBs.count(I->getParent()) &&
+      GPUDA->isUniform(*I))
     W *= 0.2;
 
   return W;
@@ -776,13 +967,18 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     }
   }
 
-  // Seed source B: High-value instructions (Store, Load, Call, Div, Atomic)
+  // Seed source B: High-value instructions (Store, Load, Call, Div, Atomic,
+  // and wide >=64-bit FP<->Int casts which lower to multi-op sequences on GPU)
   auto isHighValueSeed = [&](const Instruction *I) -> bool {
-    return isa<StoreInst>(I) || isa<LoadInst>(I) || isa<CallInst>(I) ||
-           isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I) ||
-           I->getOpcode() == Instruction::FDiv ||
-           I->getOpcode() == Instruction::SDiv ||
-           I->getOpcode() == Instruction::UDiv;
+    if (isa<StoreInst>(I) || isa<LoadInst>(I) || isa<CallInst>(I) ||
+        isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I) ||
+        I->getOpcode() == Instruction::FDiv ||
+        I->getOpcode() == Instruction::SDiv ||
+        I->getOpcode() == Instruction::UDiv)
+      return true;
+    if (isa<FPToUIInst>(I) || isa<FPToSIInst>(I))
+      return getVGPRSlots(I->getType(), DL) >= 2;
+    return false;
   };
 
   for (unsigned IL = 0; IL < NL; ++IL) {
@@ -878,12 +1074,26 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
             OpIR->getParent() == RightBB) {
           unsigned NextL = DDGL.InstToIdx[OpIL];
           unsigned NextR = DDGR.InstToIdx[OpIR];
-          // Do not grow a chain into two SelectInsts with different conditions:
-          // merging two selects costs up to 3 selects (cond/T/F), whereas
-          // keeping them separate and selecting their outputs costs only 1!
-          bool MismatchedSelect =
-              isa<SelectInst>(OpIL) && isa<SelectInst>(OpIR) &&
-              OpIL->getOperand(0) != OpIR->getOperand(0);
+          // If (NextL, NextR) is ALREADY paired in an earlier profitable chain,
+          // it produces a single merged value at ZERO boundary select cost!
+          if (PreferredPairs.count({NextL, NextR}))
+            continue;
+          // Do not grow a chain into two SelectInsts with mismatched external
+          // conditions (or across chained SelectInst trees in giant unrolled
+          // blocks): merging them costs up to 3 selects and locks up the
+          // sliding ready window. Allow matching internal-condition selects on
+          // normal-sized blocks (e.g., identical texture-coord clamps).
+          bool MismatchedSelect = false;
+          if (isa<SelectInst>(OpIL) && isa<SelectInst>(OpIR) &&
+              OpIL->getOperand(0) != OpIR->getOperand(0)) {
+            auto *CondL = dyn_cast<Instruction>(OpIL->getOperand(0));
+            auto *CondR = dyn_cast<Instruction>(OpIR->getOperand(0));
+            bool LargeBlk = (std::max(NL, NR) > LargeBlockThreshold);
+            if (LargeBlk || !CondL || !CondR || CondL->getParent() != LeftBB ||
+                CondR->getParent() != RightBB ||
+                !canMatchInstructions(CondL, CondR))
+              MismatchedSelect = true;
+          }
           if (!MismatchedSelect && !ClaimedL[NextL] && !ClaimedR[NextR] &&
               canMatchInstructions(OpIL, OpIR)) {
             ClaimedL[NextL] = true;
@@ -1716,22 +1926,91 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     Plan.Cost.SplitCostDelta = NewSplitCost;
   }
 
-  // VGPR peak delta penalty (piecewise linear + AMDGPU occupancy cliff penalty)
+  // VGPR peak delta penalty (piecewise linear + function-wide AMDGPU
+  // occupancy-tier cliff model + hot-loop cold-path protection)
   Plan.Cost.PeakVGPRNew = PeakVGPRNew;
   int VGPRDelta = std::max(0, PeakVGPRNew - Plan.Cost.PeakVGPROrig);
+  // When the explicit AMDGPU occupancy-tier cliff model is active, use a
+  // moderate 2x tail slope for incremental VGPRs (avoiding double-penalizing
+  // unrolled hot-loop blocks that stay at >=2 waves/SIMD), while charging
+  // steep cliff penalties at the 128-VGPR (2->1 wave) boundary.
+  double TailSlope =
+      (EnableOccupancyAwareCost && DT && DivergentBB) ? 2.0 : 3.0;
   if (VGPRDelta <= RegDeltaThreshold) {
     Plan.Cost.RegPressureCost = VGPRDelta * CostRegWeight;
   } else {
     Plan.Cost.RegPressureCost =
         RegDeltaThreshold * CostRegWeight +
-        (VGPRDelta - RegDeltaThreshold) * (CostRegWeight * 3.0);
+        (VGPRDelta - RegDeltaThreshold) * (CostRegWeight * TailSlope);
   }
-  // Steep occupancy-cliff penalty if merging pushes a block's VGPR peak past
-  // AMDGPU's 64-VGPR cliff when the original block was safely below it.
-  if (PeakVGPRNew > MaxBlockVGPRPeak &&
-      Plan.Cost.PeakVGPROrig <= MaxBlockVGPRPeak) {
-    Plan.Cost.RegPressureCost +=
-        (PeakVGPRNew - MaxBlockVGPRPeak) * (CostRegWeight * 8.0);
+
+  if (EnableOccupancyAwareCost && DT && DivergentBB) {
+    int LiveIn = 0;
+    auto ItLive = CachedLiveAcrossBB.find(DivergentBB);
+    if (ItLive != CachedLiveAcrossBB.end()) {
+      LiveIn = ItLive->second;
+    } else {
+      LiveIn = estimateLiveAcrossVGPR(DivergentBB, LeftBB, RightBB, DT, GPUDA,
+                                      LI);
+      CachedLiveAcrossBB[DivergentBB] = LiveIn;
+    }
+    // Avoid double-counting live-in operands already reflected in local peak,
+    // and apply a 0.75x RA coalescing factor to SSA peak delta so estimated
+    // VGPRs track AMDGPU physical allocation accurately.
+    int TotalOrig = std::max(LiveIn, Plan.Cost.PeakVGPROrig);
+    int TotalNew = TotalOrig + (VGPRDelta * 3 + 3) / 4;
+    unsigned WavesOrig = estimateAMDGPUWavesPerSIMD(TotalOrig);
+    unsigned WavesNew = estimateAMDGPUWavesPerSIMD(TotalNew);
+
+    Plan.Cost.LiveAcrossVGPR = LiveIn;
+    Plan.Cost.WavesOrig = WavesOrig;
+    Plan.Cost.WavesNew = WavesNew;
+
+    if (TotalNew > TotalOrig && WavesNew < WavesOrig) {
+      double OccLoss =
+          static_cast<double>(WavesOrig - WavesNew) / static_cast<double>(WavesOrig);
+      // Crossing into 1 wave/SIMD (>128 VGPRs) eliminates all multi-wave
+      // latency hiding and is catastrophic; gentler penalty for >=2 waves/SIMD
+      // so high-value inner-loop divergence elimination can still win.
+      double OccPenalty = (WavesNew <= 1) ? (OccDropWeight * 1.5 * OccLoss)
+                                          : (OccDropWeight * 0.20 * OccLoss);
+      Plan.Cost.RegPressureCost += OccPenalty;
+    }
+    if (TotalNew > TotalOrig && TotalOrig >= 100) {
+      // Already in the 128-VGPR cliff danger zone before merging: penalize
+      // every incremental VGPR steeply to keep the kernel at >=2 waves/SIMD.
+      Plan.Cost.RegPressureCost += VGPRDelta * (CostRegWeight * 4.0);
+    }
+
+    // Hot-loop cold-path protection: in a kernel with a hot loop, a cold
+    // (LoopDepth == 0) merge that pushes kernel-wide VGPR pressure past the
+    // hot loop's occupancy tier permanently degrades the hot loop's throughput.
+    if (ProtectHotLoopColdPath &&
+        isColdPathInHotLoopKernel(DivergentBB, LI) && TotalNew > TotalOrig) {
+      Function *F = DivergentBB->getParent();
+      int HotPeak = getCachedHotLoopPeakVGPR(*F);
+      unsigned HotWaves = estimateAMDGPUWavesPerSIMD(HotPeak);
+      bool CrossesHotTier = (HotPeak > 0 && WavesNew < HotWaves);
+      bool CrossesOwnNearHot =
+          (WavesNew < WavesOrig && (HotPeak <= 0 || TotalNew + 4 >= HotPeak));
+      if (CrossesHotTier || CrossesOwnNearHot) {
+        double Loss =
+            (WavesOrig > WavesNew)
+                ? static_cast<double>(WavesOrig - WavesNew) /
+                      static_cast<double>(WavesOrig)
+                : static_cast<double>(HotWaves - WavesNew) /
+                      static_cast<double>(std::max(1u, HotWaves));
+        Plan.Cost.RegPressureCost +=
+            4.0 * OccDropWeight * std::max(0.20, Loss);
+      }
+    }
+  } else {
+    // Fallback when DominatorTree is unavailable: legacy 64-VGPR block cliff.
+    if (PeakVGPRNew > MaxBlockVGPRPeak &&
+        Plan.Cost.PeakVGPROrig <= MaxBlockVGPRPeak) {
+      Plan.Cost.RegPressureCost +=
+          (PeakVGPRNew - MaxBlockVGPRPeak) * (CostRegWeight * 8.0);
+    }
   }
 
   if (DumpB2BPlan)
@@ -2552,6 +2831,16 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
       double NetGain = PureFlatBranchBenefit - SelectCost - SpecExtraCost;
       if (NetGain <= 0.0)
         continue;
+
+      // Protect hot-loop occupancy from cold prologue/epilogue VGPR inflation.
+      int FlatExtraVGPR = static_cast<int>(NumSelects + std::min(InstsT, InstsF));
+      if (shouldProtectColdPathOccupancy(H, FlatExtraVGPR, 0, &DT, &LI,
+                                         GPUDA.get())) {
+        INFO << "DDG-B2B skipping cold-path pure-diamond flatten at BB ";
+        H->printAsOperand(errs(), false);
+        errs() << " to protect hot-loop occupancy\n";
+        continue;
+      }
 
       INFO << "DDG-B2B pure-diamond flatten at BB ";
       H->printAsOperand(errs(), false);
