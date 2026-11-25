@@ -14,6 +14,7 @@
 #include "CFMelderUtils.h"
 #include "DDGB2BMelder.h"
 #include "RegionMelder.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AliasAnalysis.h"
@@ -69,6 +70,12 @@ static cl::opt<bool>
 static cl::opt<bool>
     RunMeldingOnce("run-cfmelding-once", cl::init(false), cl::Hidden,
                  cl::desc("Perform one melding and exit"));
+
+static cl::opt<bool>
+    UseBottomUpOrderInDDG(
+        "darm-bottom-up", cl::init(true), cl::Hidden,
+        cl::desc("Traverse CFG bottom-up (post-order) in DDG mode so inner "
+                 "diamonds/regions meld before outer R2R/B2R"));
 
 
     
@@ -209,7 +216,17 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
     }
 
-    for (auto &BB : F) {
+    SmallVector<BasicBlock *, 64> WorkBBs;
+    if (B2BMeldingMode == CFMelderB2BMode::DDG && UseBottomUpOrderInDDG) {
+      for (BasicBlock *BBPtr : post_order(&F))
+        WorkBBs.push_back(BBPtr);
+    } else {
+      for (auto &BBRef : F)
+        WorkBBs.push_back(&BBRef);
+    }
+
+    for (BasicBlock *BBPtr : WorkBBs) {
+      BasicBlock &BB = *BBPtr;
       if (RejectedBBs.count(&BB))
         continue;
 

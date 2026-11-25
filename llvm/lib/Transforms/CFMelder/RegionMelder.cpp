@@ -30,6 +30,11 @@ static cl::opt<bool>
     DumpSeqAlignStats("dump-seq-align-stats", cl::init(false), cl::Hidden,
                       cl::desc("Dump information on sequence alignment"));
 
+static cl::opt<bool> CoalesceRegionSplitsInDDG(
+    "darm-coalesce-region-splits", cl::init(true), cl::Hidden,
+    cl::desc("Coalesce same-side and adjacent 2-way predication splits in "
+             "RegionMelder when running in DDG mode"));
+
 STATISTIC(NumMeldings, "Number of profitable meldings performed");
 STATISTIC(BBToBBMeldings, "Number of profitable basic block to basic block meldings");
 STATISTIC(BBToRegionMeldings, "Number of profitable basic block to region meldings");
@@ -855,8 +860,141 @@ Instruction *RegionMelder::cloneInstruction(Instruction *OrigI,
 
 void RegionMelder::runUnpredicationPass() {
 
-  for (auto &Range : SplitRanges) {
+  // In DDG mode, coalesce fragmented predication splits before mutating CFG:
+  // 1) Merge consecutive same-side ranges separated only by same-side-only
+  //    instructions (e.g., speculated GEPs feeding loads/stores on the same
+  //    branch side) so a single EXEC-mask guard covers the whole block.
+  // 2) Emit directly adjacent opposite-side ranges as a single 2-way if-else
+  //    instead of two sequential 1-way branches on the same condition.
+  if (B2BMeldingMode == CFMelderB2BMode::DDG && CoalesceRegionSplitsInDDG &&
+      SplitRanges.size() > 1) {
+    auto isSameSideOnly = [&](Instruction *I, bool Dir) -> bool {
+      if (isa<PHINode>(I) || I->isTerminator())
+        return false;
+      if (Dir) {
+        // True side (Left): must not come from Right or be a merged select
+        if (MergedValuesToRightValues.count(I))
+          return false;
+        return MergedValuesToLeftValues.count(I) > 0;
+      } else {
+        // False side (Right): must not come from Left or be a merged select
+        if (MergedValuesToLeftValues.count(I))
+          return false;
+        return MergedValuesToRightValues.count(I) > 0;
+      }
+    };
+
+    SmallVector<InstrRange, 16> Coalesced;
+    for (const auto &R : SplitRanges) {
+      if (!Coalesced.empty()) {
+        auto &Prev = Coalesced.back();
+        if (Prev.splitToTrue() == R.splitToTrue() &&
+            Prev.getEnd()->getParent() == R.getStart()->getParent()) {
+          bool CanAbsorb = true;
+          Instruction *Cur = Prev.getEnd()->getNextNode();
+          while (Cur && Cur != R.getStart()) {
+            if (!isSameSideOnly(Cur, Prev.splitToTrue())) {
+              CanAbsorb = false;
+              break;
+            }
+            Cur = Cur->getNextNode();
+          }
+          if (CanAbsorb && Cur == R.getStart()) {
+            Prev = InstrRange(Prev.getStart(), R.getEnd(), Prev.splitToTrue());
+            continue;
+          }
+        }
+      }
+      Coalesced.push_back(R);
+    }
+    SplitRanges.assign(Coalesced.begin(), Coalesced.end());
+  }
+
+  for (size_t Idx = 0; Idx < SplitRanges.size(); ++Idx) {
+    auto &Range = SplitRanges[Idx];
     BasicBlock *BB = Range.getStart()->getParent();
+
+    // Check if the next range is directly adjacent in the same BB on the
+    // opposite side and has no data dependence on Range -> emit 1x 2-way split!
+    if (B2BMeldingMode == CFMelderB2BMode::DDG && CoalesceRegionSplitsInDDG &&
+        Idx + 1 < SplitRanges.size()) {
+      auto &NextR = SplitRanges[Idx + 1];
+      if (NextR.splitToTrue() != Range.splitToTrue() &&
+          NextR.getStart()->getParent() == BB &&
+          Range.getEnd()->getNextNode() == NextR.getStart()) {
+        SmallPtrSet<Instruction *, 16> R1Set;
+        for (Instruction *I = Range.getStart(); I; I = I->getNextNode()) {
+          R1Set.insert(I);
+          if (I == Range.getEnd())
+            break;
+        }
+        bool Indep = true;
+        for (Instruction *I = NextR.getStart(); I; I = I->getNextNode()) {
+          for (Use &Op : I->operands()) {
+            if (auto *OpI = dyn_cast<Instruction>(Op.get())) {
+              if (R1Set.count(OpI)) {
+                Indep = false;
+                break;
+              }
+            }
+          }
+          if (!Indep || I == NextR.getEnd())
+            break;
+        }
+        if (Indep) {
+          BasicBlock *Split1 = SplitBlock(BB, Range.getStart(), nullptr,
+                                          nullptr, nullptr,
+                                          "predication.split.1");
+          BasicBlock *Split2 = SplitBlock(Split1, NextR.getStart(), nullptr,
+                                          nullptr, nullptr,
+                                          "predication.split.2");
+          BasicBlock *TailBlock =
+              SplitBlock(Split2, NextR.getEnd()->getNextNode(), nullptr,
+                         nullptr, nullptr, "predication.tail");
+
+          Instruction *OldBr = BB->getTerminator();
+          BasicBlock *TrueT = Range.splitToTrue() ? Split1 : Split2;
+          BasicBlock *FalseT = Range.splitToTrue() ? Split2 : Split1;
+          BranchInst *NewBr = BranchInst::Create(
+              TrueT, FalseT, MA.getDivergentCondition(), BB);
+          OldBr->replaceAllUsesWith(NewBr);
+          OldBr->eraseFromParent();
+
+          // Bypass Split2 from Split1 directly to TailBlock
+          cast<BranchInst>(Split1->getTerminator())->setSuccessor(0, TailBlock);
+
+          auto materializeSplitPhis = [&](BasicBlock *DefBB,
+                                          BasicBlock *OtherPred) {
+            for (auto &I : *DefBB) {
+              if (I.isTerminator())
+                continue;
+              SmallVector<Instruction *, 16> Users;
+              for (User *U : I.users()) {
+                if (auto *UI = dyn_cast<Instruction>(U)) {
+                  if (UI->getParent() != DefBB)
+                    Users.push_back(UI);
+                }
+              }
+              if (!Users.empty()) {
+                PHINode *NewPhi = PHINode::Create(
+                    I.getType(), 2, "", TailBlock->getFirstNonPHI());
+                NewPhi->addIncoming(&I, DefBB);
+                NewPhi->addIncoming(UndefValue::get(NewPhi->getType()),
+                                    OtherPred);
+                for (Instruction *UI : Users)
+                  UI->replaceUsesOfWith(&I, NewPhi);
+              }
+            }
+          };
+          materializeSplitPhis(Split1, Split2);
+          materializeSplitPhis(Split2, Split1);
+
+          ++Idx; // consumed NextR
+          continue;
+        }
+      }
+    }
+
     BasicBlock *SplitBb = SplitBlock(BB, Range.getStart(), nullptr, nullptr,
                                      nullptr, "predication.split");
     BasicBlock *TailBlock =
