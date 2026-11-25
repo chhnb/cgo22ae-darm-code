@@ -45,10 +45,15 @@ private:
   const TargetTransformInfo *TTI = nullptr;
   const GPUDivergenceAnalysis *GPUDA = nullptr;
   AAResults *AA = nullptr;
+  const LoopInfo *LI = nullptr;
 
-  // Select CSE cache and commutative operand-swap map used in DDG mode
+  // Select CSE cache, commutative operand-swap map, branch-flip set, and
+  // expanded-reachable B2R blocks (DDG)
   DenseMap<std::pair<Value *, Value *>, Value *> SelectCache;
   DenseMap<Instruction *, bool> SwapRightOperandsMap;
+  DenseSet<BasicBlock *> FlippedLeftBranches;
+  SmallPtrSet<BasicBlock *, 16> ActiveReplicatedOrigBBs;
+  SmallPtrSet<const StoreInst *, 16> PredicatedRMWStores;
 
   // entry and exits of currently merging regions
   // if single BB, exit is null
@@ -143,8 +148,8 @@ private:
 public:
   RegionMelder(RegionAnalyzer &MA, const TargetTransformInfo *TTI = nullptr,
                const GPUDivergenceAnalysis *GPUDA = nullptr,
-               AAResults *AA = nullptr)
-      : MA(MA), TTI(TTI), GPUDA(GPUDA), AA(AA) {}
+               AAResults *AA = nullptr, const LoopInfo *LI = nullptr)
+      : MA(MA), TTI(TTI), GPUDA(GPUDA), AA(AA), LI(LI) {}
   // meld I'th region pair; returns true if IR was modified
   bool merge(unsigned Index);
 

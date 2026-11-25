@@ -11,6 +11,8 @@ private:
   bool IsExpandingLeft;
   // mapping from orig to replicated basic blocks
   DenseMap<BasicBlock *, BasicBlock *> Mapping;
+  // stores converted into branchless predicated RMW by fullPredicateStores
+  SmallPtrSet<const StoreInst *, 16> PredicatedStores;
 
   BasicBlock *replicateCFG(BasicBlock *ExpandedBlock, BasicBlock *MatchedBlock,
                            Region *RegionToReplicate);
@@ -29,6 +31,24 @@ public:
                     Region *RegionToReplicate);
   void getBasicBlockMapping(DenseMap<BasicBlock *, BasicBlock *> &Map,
                             bool IsExpandingLeft);
+  const SmallPtrSet<const StoreInst *, 16> &getPredicatedStores() const {
+    return PredicatedStores;
+  }
+
+  /// Returns true iff SI can be safely converted into a branchless
+  /// load-select-store RMW inside a replicated region (non-volatile,
+  /// non-atomic, LDS/Private address space, and provably dereferenceable or
+  /// already loaded by a dominating instruction).
+  static bool isSafeForPredicatedRMW(const StoreInst *SI,
+                                     const DominatorTree *DT);
+
+  /// Compute the subset of blocks in RToReplicate (excluding MatchedBlock)
+  /// that ExpandedBlock threads can actually traverse (ancestors U descendants
+  /// of MatchedBlock inside RToReplicate). Sibling blocks off the path are
+  /// unreachable for ExpandedBlock threads and need zero store predication.
+  static SmallPtrSet<BasicBlock *, 16>
+  computeExpandedReachableBlocks(Region *RToReplicate,
+                                 BasicBlock *MatchedBlock);
 };
 
 } // namespace llvm

@@ -3,6 +3,7 @@
 
 #include "CFMelderUtils.h"
 #include "SeqAlignmentUtils.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Analysis/DominanceFrontier.h"
 #include "llvm/Analysis/RegionInfo.h"
 #include "llvm/IR/BasicBlock.h"
@@ -16,13 +17,18 @@ private:
   const Region *R1;
   const Region *R2;
   DenseMap<BasicBlock *, BasicBlock *> Mapping;
+  DenseSet<BasicBlock *> FlippedLeftBranches;
 
 public:
   RegionComparator(const Region *R1, const Region *R2) : R1(R1), R2(R2) {}
-  // compare two regions, return true if they have equal control flow
+  // compare two regions, return true if they have equal (or branch-flipped
+  // isomorphic in DDG mode) control flow
   bool compare();
   // get the region mapping if exists
   void getMapping(DenseMap<BasicBlock *, BasicBlock *> &Result);
+  void getFlippedBranches(DenseSet<BasicBlock *> &Result) const {
+    Result = FlippedLeftBranches;
+  }
 };
 
 class MergeableRegionPair {
@@ -32,6 +38,7 @@ private:
   BasicBlock* REntry = nullptr, *RExit = nullptr;
   double SimilarityScore{0.0};
   DenseMap<BasicBlock *, BasicBlock *> Mapping;
+  DenseSet<BasicBlock *> FlippedLeftBranches;
 
   // void CalculateSimilarityScore();
 
@@ -39,6 +46,9 @@ public:
   MergeableRegionPair(Region &R1, Region &R2, RegionComparator &Comparator);
 
   double getSimilarityScore() const { return SimilarityScore; }
+  const DenseSet<BasicBlock *> &getFlippedBranches() const {
+    return FlippedLeftBranches;
+  }
 
   bool operator<(const MergeableRegionPair &RegionPair) {
     return this->SimilarityScore < RegionPair.getSimilarityScore();
@@ -124,7 +134,7 @@ private:
   double BestBbMatchSimilarityScore = 0.0;
 
   void findMergeableRegions(BasicBlock &BB);
-  BasicBlock *findMostSimilarBb(BasicBlock *BB,
+  BasicBlock *findMostSimilarBb(BasicBlock *BB, BasicBlock *PathEntry,
                                 SmallVectorImpl<BasicBlock *> &Candidates);
   // find mergeable BBs such that no additional divergence is introduced
   // i.e. any BB such that BB post domintes 'From' but not equal to 'To'
@@ -143,6 +153,7 @@ public:
 
   // region analyzer's result
   DenseMap<BasicBlock *, BasicBlock *> getRegionMatch(unsigned Index);
+  DenseSet<BasicBlock *> getFlippedBranches(unsigned Index) const;
   std::pair<BasicBlock *, BasicBlock *> getRegionMatchEntryBlocks(unsigned Index);
   std::pair<BasicBlock *, BasicBlock *> getRegionMatchExitBlocks(unsigned Index);
   // bool isInsideRegionMatch(BasicBlock *BB, unsigned Index);

@@ -265,7 +265,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             // skip unprofitable melding (unless DDG B2B will evaluate NetGain)
             if (!TryDDGB2B && !MA.isRegionMatchProfitable(I))
               continue;
-            RegionMelder RM(MA, &TTI, GPUDA.get(), AA);
+            RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI);
             if (RM.merge(I)) {
               LocalChange = true;
               MA.recomputeControlFlowAnalyses();

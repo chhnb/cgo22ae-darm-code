@@ -35,6 +35,26 @@ static cl::opt<bool> CoalesceRegionSplitsInDDG(
     cl::desc("Coalesce same-side and adjacent 2-way predication splits in "
              "RegionMelder when running in DDG mode"));
 
+static cl::opt<bool> EnableRegionNetGainGate(
+    "darm-enable-region-netgain", cl::init(true), cl::Hidden,
+    cl::desc("Gate R2R and B2R merges with GPU Plan-then-Commit RegionNetGain "
+             "in DDG mode"));
+
+static bool isUnpredicatedSideEffect(const Instruction *I) {
+  if (!I || !I->mayHaveSideEffects())
+    return false;
+  if (auto *SI = dyn_cast<StoreInst>(I)) {
+    // Already safely converted into branchless load-select-store by
+    // RegionReplicator::fullPredicateStores.
+    if (auto *Sel = dyn_cast<SelectInst>(SI->getValueOperand())) {
+      if (Sel->getName().startswith("rr.store.sel"))
+        return false;
+    }
+    return true;
+  }
+  return true;
+}
+
 STATISTIC(NumMeldings, "Number of profitable meldings performed");
 STATISTIC(BBToBBMeldings, "Number of profitable basic block to basic block meldings");
 STATISTIC(BBToRegionMeldings, "Number of profitable basic block to region meldings");
@@ -217,6 +237,13 @@ void RegionMelder::cloneInstructions() {
           } else {
             updateSplitRangeMap(true, NewI);
           }
+        } else if (B2BMeldingMode == CFMelderB2BMode::DDG &&
+                   ActiveReplicatedOrigBBs.count(LeftI->getParent()) &&
+                   isUnpredicatedSideEffect(LeftI) &&
+                   !PredicatedRMWStores.count(dyn_cast<StoreInst>(LeftI))) {
+          // Safe B2R store/side-effect guard when paired with an empty
+          // replicated block on a path reachable by ExpandedBlock threads.
+          updateSplitRangeMap(true, NewI);
         }
       }
 
@@ -245,6 +272,11 @@ void RegionMelder::cloneInstructions() {
           } else {
             updateSplitRangeMap(false, NewI);
           }
+        } else if (B2BMeldingMode == CFMelderB2BMode::DDG &&
+                   ActiveReplicatedOrigBBs.count(RightI->getParent()) &&
+                   isUnpredicatedSideEffect(RightI) &&
+                   !PredicatedRMWStores.count(dyn_cast<StoreInst>(RightI))) {
+          updateSplitRangeMap(false, NewI);
         }
       }
     }
@@ -376,6 +408,15 @@ void RegionMelder::setOperendsForBr(BranchInst *LeftBr, BranchInst *RightBr,
         LeftCond = OrigToMergedValues[LeftCond];
       if (OrigToMergedValues.find(RightCond) != OrigToMergedValues.end())
         RightCond = OrigToMergedValues[RightCond];
+
+      // P2: If RegionComparator matched this branch with flipped True/False
+      // successors, invert RightCond before selecting so Right takes the
+      // aligned successor edges.
+      if (B2BMeldingMode == CFMelderB2BMode::DDG &&
+          FlippedLeftBranches.count(LeftBr->getParent())) {
+        IRBuilder<> FlipB(MergedBr);
+        RightCond = FlipB.CreateNot(RightCond, "r2r.flip.cond");
+      }
 
       MergedCond = LeftCond;
       // create a select if left and right conditions are not same
@@ -639,14 +680,18 @@ bool RegionMelder::merge(unsigned Index) {
 
   bool RegionAlreadySimplified = false;
 
-  // Plan-then-Commit fast path for B2B in DDG mode (before any CFG mutation!)
-  if (B2BMeldingMode == CFMelderB2BMode::DDG && !MA.requireRegionReplication()) {
+  // Plan-then-Commit GPU NetGain gate for B2B, R2R, and B2R in DDG mode
+  // (runs BEFORE any CFG / RegionReplicator mutation!).
+  if (B2BMeldingMode == CFMelderB2BMode::DDG) {
     auto ExitBlocks = MA.getRegionMatchExitBlocks(Index);
-    if (!ExitBlocks.first && !ExitBlocks.second) {
+    DDGB2BMelder Melder(TTI, GPUDA, AA);
+
+    if (!MA.requireRegionReplication() && !ExitBlocks.first &&
+        !ExitBlocks.second) {
+      // Single-BB (B2B) fast path
       EntryBlockL = MA.getRegionMatchEntryBlocks(Index).first;
       EntryBlockR = MA.getRegionMatchEntryBlocks(Index).second;
 
-      DDGB2BMelder Melder(TTI, GPUDA, AA);
       B2BPlan Plan = Melder.planBlockPair(
           EntryBlockL, EntryBlockR, MA.getDivergentBlock(),
           MA.getDivergentCondition());
@@ -666,6 +711,103 @@ bool RegionMelder::merge(unsigned Index) {
           return true;
         }
       }
+    } else if (EnableRegionNetGainGate && !MA.requireRegionReplication() &&
+               ExitBlocks.first && ExitBlocks.second) {
+      // Region-to-Region (R2R) GPU RegionNetGain gate
+      auto MatchMap = MA.getRegionMatch(Index);
+      double RegionNetGain = 7.0; // Outer divergent branch elimination credit
+      unsigned TotalMerged = 0;
+      unsigned TotalSplits = 0;
+      for (auto &KV : MatchMap) {
+        BasicBlock *BL = KV.first;
+        BasicBlock *BR = KV.second;
+        if (BL == ExitBlocks.first && BR == ExitBlocks.second)
+          continue;
+        if (BL->size() <= 1 && BR->size() <= 1)
+          continue;
+        B2BPlan SubPlan = Melder.planBlockPair(
+            BL, BR, MA.getDivergentBlock(), MA.getDivergentCondition());
+        double LoopW = 1.0 + (LI ? 2.0 * LI->getLoopDepth(BL) : 0.0);
+        RegionNetGain += LoopW * SubPlan.Cost.getNetGain();
+        TotalMerged += SubPlan.Cost.NumMerged;
+        TotalSplits += SubPlan.Cost.NumBranch1Way + SubPlan.Cost.NumBranch2Way;
+      }
+      // Account for exit branch divergence split if exit terminators differ
+      if (ExitBlocks.first->getTerminator()->getNumSuccessors() > 1 ||
+          ExitBlocks.second->getTerminator()->getNumSuccessors() > 1 ||
+          ExitBlocks.first->getUniqueSuccessor() !=
+              ExitBlocks.second->getUniqueSuccessor()) {
+        RegionNetGain -= 3.0;
+      }
+      if (TotalMerged == 0 || RegionNetGain < 1.0) {
+        INFO << "DDG-R2R rejected unprofitable region merge (RegionNetGain="
+             << RegionNetGain << ", merged=" << TotalMerged
+             << ", splits=" << TotalSplits << ")\n";
+        return false;
+      }
+      INFO << "DDG-R2R accepted region merge (RegionNetGain=" << RegionNetGain
+           << ", merged=" << TotalMerged << ", splits=" << TotalSplits << ")\n";
+    } else if (EnableRegionNetGainGate && MA.requireRegionReplication()) {
+      // BB-to-Region (B2R) GPU NetGain gate with explicit replication cost
+      auto Mapping = MA.getRegionMatch(Index);
+      BasicBlock *Left = Mapping.begin()->first;
+      BasicBlock *Right = Mapping.begin()->second;
+      BasicBlock *LeftPathEntry =
+          MA.getDivergentBlock()->getTerminator()->getSuccessor(0);
+      BasicBlock *RightPathEntry =
+          MA.getDivergentBlock()->getTerminator()->getSuccessor(1);
+
+      BasicBlock *MatchedBlock = nullptr;
+      Region *RToRep = nullptr;
+      if (MA.getPDT()->dominates(Left, LeftPathEntry)) {
+        MatchedBlock = Right;
+        RToRep = getRegionToReplicate(MatchedBlock, RightPathEntry);
+      } else {
+        MatchedBlock = Left;
+        RToRep = getRegionToReplicate(MatchedBlock, LeftPathEntry);
+      }
+
+      B2BPlan Plan = Melder.planBlockPair(Left, Right, MA.getDivergentBlock(),
+                                          MA.getDivergentCondition());
+      auto ActiveBlocks =
+          RegionReplicator::computeExpandedReachableBlocks(RToRep, MatchedBlock);
+      unsigned ExtraBlocks = 0, GuardedBBs = 0, SafeRMWStores = 0,
+               ExtraCondBr = 0;
+      for (BasicBlock *BB : ActiveBlocks) {
+        ++ExtraBlocks;
+        if (auto *BI = dyn_cast<BranchInst>(BB->getTerminator()))
+          if (BI->isConditional())
+            ++ExtraCondBr;
+        bool HasGuardedSideEffect = false;
+        for (Instruction &I : *BB) {
+          if (auto *SI = dyn_cast<StoreInst>(&I)) {
+            if (RegionReplicator::isSafeForPredicatedRMW(SI, MA.getDT()))
+              ++SafeRMWStores;
+            else
+              HasGuardedSideEffect = true;
+          } else if (I.mayHaveSideEffects()) {
+            HasGuardedSideEffect = true;
+          }
+        }
+        if (HasGuardedSideEffect)
+          ++GuardedBBs;
+      }
+      // Match DDGB2BMelder's CostSplit2Way (7.0) for eliminating the outer
+      // 2-way divergent branch, and CostSplit1Way (4.0) per active replicated
+      // BB that needs a coalesced 1-way side-effect guard.
+      double RepCost = 0.5 * ExtraBlocks + 4.0 * GuardedBBs +
+                       0.5 * SafeRMWStores + 0.5 * ExtraCondBr;
+      double LoopW = 1.0 + (LI ? 2.0 * LI->getLoopDepth(MatchedBlock) : 0.0);
+      double B2RNetGain = LoopW * (Plan.Cost.getNetGain() + 7.0 - RepCost);
+      if (Plan.Cost.NumMerged == 0 || B2RNetGain < 1.0) {
+        INFO << "DDG-B2R rejected unprofitable replication merge (B2RNetGain="
+             << B2RNetGain << ", merged=" << Plan.Cost.NumMerged
+             << ", repCost=" << RepCost << ")\n";
+        return false;
+      }
+      INFO << "DDG-B2R accepted replication merge (B2RNetGain=" << B2RNetGain
+           << ", merged=" << Plan.Cost.NumMerged << ", repCost=" << RepCost
+           << ")\n";
     }
   }
 
@@ -721,10 +863,19 @@ bool RegionMelder::merge(unsigned Index) {
       RegionAlreadySimplified = true;
     }
 
+    // Record which original blocks inside RToReplicate are actually reachable
+    // by ExpandedBlock threads so cloneInstructions only guards side effects
+    // in those blocks (sibling blocks stay un-guarded and zero-overhead!).
+    if (B2BMeldingMode == CFMelderB2BMode::DDG)
+      ActiveReplicatedOrigBBs =
+          RegionReplicator::computeExpandedReachableBlocks(RToReplicate,
+                                                           MatchedBlock);
+
     // replicate the region
     RegionReplicator RR(MA, ExpandingLeft);
     Region *ReplicatedR =
         RR.replicate(ExpandedBlock, MatchedBlock, RToReplicate);
+    PredicatedRMWStores = RR.getPredicatedStores();
 
     // prepare for melding
     if (ExpandingLeft) {
@@ -769,6 +920,7 @@ bool RegionMelder::merge(unsigned Index) {
     }
 
     CurrMapping = MA.getRegionMatch(Index);
+    FlippedLeftBranches = MA.getFlippedBranches(Index);
   }
 
   INFO << "Melding entry blocks ";

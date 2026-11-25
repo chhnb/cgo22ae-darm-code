@@ -1,4 +1,5 @@
 #include "RegionAnalyzer.h"
+#include "DDGB2BMelder.h"
 #include "SmithWaterman.h"
 #include "llvm/Analysis/RegionInfo.h"
 #include "llvm/CodeGen/DIE.h"
@@ -29,65 +30,223 @@ static cl::opt<bool>
     RunBranchFusionOnly("run-branch-fusion-only", cl::init(false), cl::Hidden,
                         cl::desc("Run branch fusion only, no region-melding"));
 
+static cl::opt<bool> EnableBranchFlipR2R(
+    "darm-enable-branch-flip-r2r", cl::init(true), cl::Hidden,
+    cl::desc("Allow branch-inversion-aware isomorphism in RegionComparator "
+             "when running in DDG mode"));
+
 bool RegionComparator::compare() {
-  DenseMap<BasicBlock *, int> LabelMapR1;
-  DenseMap<BasicBlock *, int> LabelMapR2;
-  SmallVector<BasicBlock *, 0> StackR1;
-  SmallVector<BasicBlock *, 0> StackR2;
+  Mapping.clear();
+  FlippedLeftBranches.clear();
 
-  StackR1.push_back(R1->getEntry());
-  StackR2.push_back(R2->getEntry());
-  // do a parallel DFS traversal
-  while (!StackR1.empty()) {
-    BasicBlock *CurrBlockR1 = StackR1.pop_back_val();
-    BasicBlock *CurrBlockR2 = StackR2.pop_back_val();
-    // num of successors must match
-    if (CurrBlockR1->getTerminator()->getNumSuccessors() !=
-        CurrBlockR2->getTerminator()->getNumSuccessors())
-      return false;
-    // add to map
-    LabelMapR1.insert(
-        std::pair<BasicBlock *, int>(CurrBlockR1, LabelMapR1.size()));
-    LabelMapR2.insert(
-        std::pair<BasicBlock *, int>(CurrBlockR2, LabelMapR2.size()));
-    // update the mapping
-    Mapping.insert(
-        std::pair<BasicBlock *, BasicBlock *>(CurrBlockR1, CurrBlockR2));
+  // Preserve exact original ordered DFS in SW mode or when branch-flip disabled
+  if (B2BMeldingMode != CFMelderB2BMode::DDG || !EnableBranchFlipR2R) {
+    DenseMap<BasicBlock *, int> LabelMapR1;
+    DenseMap<BasicBlock *, int> LabelMapR2;
+    SmallVector<BasicBlock *, 0> StackR1;
+    SmallVector<BasicBlock *, 0> StackR2;
 
-    // iterate over all successors
-    for (unsigned I = 0; I < CurrBlockR1->getTerminator()->getNumSuccessors();
-         I++) {
-      BasicBlock *SuccR1 = CurrBlockR1->getTerminator()->getSuccessor(I);
-      BasicBlock *SuccR2 = CurrBlockR2->getTerminator()->getSuccessor(I);
-      // check if we already visited this successor
-      auto ItR1 = LabelMapR1.find(SuccR1);
-      auto ItR2 = LabelMapR2.find(SuccR2);
-
-      int SuccLabelR1 = -1, SuccLabelR2 = -1;
-
-      if (ItR1 != LabelMapR1.end())
-        SuccLabelR1 = ItR1->second;
-
-      if (ItR2 != LabelMapR2.end())
-        SuccLabelR2 = ItR2->second;
-
-      if (SuccLabelR1 != SuccLabelR2)
+    StackR1.push_back(R1->getEntry());
+    StackR2.push_back(R2->getEntry());
+    while (!StackR1.empty()) {
+      BasicBlock *CurrBlockR1 = StackR1.pop_back_val();
+      BasicBlock *CurrBlockR2 = StackR2.pop_back_val();
+      if (CurrBlockR1->getTerminator()->getNumSuccessors() !=
+          CurrBlockR2->getTerminator()->getNumSuccessors())
         return false;
+      LabelMapR1.insert(
+          std::pair<BasicBlock *, int>(CurrBlockR1, LabelMapR1.size()));
+      LabelMapR2.insert(
+          std::pair<BasicBlock *, int>(CurrBlockR2, LabelMapR2.size()));
+      Mapping.insert(
+          std::pair<BasicBlock *, BasicBlock *>(CurrBlockR1, CurrBlockR2));
 
-      // check if exit block is consisitent
-      if ((SuccR1 == R1->getExit() && SuccR2 != R2->getExit()) ||
-          (SuccR1 != R1->getExit() && SuccR2 == R2->getExit()))
-        return false;
+      for (unsigned I = 0; I < CurrBlockR1->getTerminator()->getNumSuccessors();
+           I++) {
+        BasicBlock *SuccR1 = CurrBlockR1->getTerminator()->getSuccessor(I);
+        BasicBlock *SuccR2 = CurrBlockR2->getTerminator()->getSuccessor(I);
+        auto ItR1 = LabelMapR1.find(SuccR1);
+        auto ItR2 = LabelMapR2.find(SuccR2);
 
-      // add succ to stack only if successor is not the exit block and
-      // it is not visited before
-      if (SuccR1 != R1->getExit() && SuccLabelR1 == -1 &&
-          SuccR2 != R2->getExit() && SuccLabelR2 == -1) {
-        StackR1.push_back(SuccR1);
-        StackR2.push_back(SuccR2);
+        int SuccLabelR1 = (ItR1 != LabelMapR1.end()) ? ItR1->second : -1;
+        int SuccLabelR2 = (ItR2 != LabelMapR2.end()) ? ItR2->second : -1;
+        if (SuccLabelR1 != SuccLabelR2)
+          return false;
+        if ((SuccR1 == R1->getExit() && SuccR2 != R2->getExit()) ||
+            (SuccR1 != R1->getExit() && SuccR2 == R2->getExit()))
+          return false;
+
+        if (SuccR1 != R1->getExit() && SuccLabelR1 == -1 &&
+            SuccR2 != R2->getExit() && SuccLabelR2 == -1) {
+          StackR1.push_back(SuccR1);
+          StackR2.push_back(SuccR2);
+        }
       }
     }
+    return true;
   }
+
+  // DDG mode: branch-inversion-aware recursive isomorphism with bounded
+  // backtracking, selecting the orientation with highest BB similarity.
+  DenseMap<BasicBlock *, BasicBlock *> BestMap;
+  DenseSet<BasicBlock *> BestFlips;
+  double BestScore = -1.0;
+  unsigned Budget = 64;
+
+  using StackTy = SmallVector<std::pair<BasicBlock *, BasicBlock *>, 16>;
+
+  std::function<void(StackTy, DenseMap<BasicBlock *, int>,
+                     DenseMap<BasicBlock *, int>,
+                     DenseMap<BasicBlock *, BasicBlock *>,
+                     DenseSet<BasicBlock *>)>
+      matchDFS = [&](StackTy Stack, DenseMap<BasicBlock *, int> Lab1,
+                     DenseMap<BasicBlock *, int> Lab2,
+                     DenseMap<BasicBlock *, BasicBlock *> CurMap,
+                     DenseSet<BasicBlock *> CurFlips) {
+        if (Budget == 0)
+          return;
+        while (!Stack.empty()) {
+          auto Pair = Stack.pop_back_val();
+          BasicBlock *B1 = Pair.first;
+          BasicBlock *B2 = Pair.second;
+
+          auto It1 = Lab1.find(B1);
+          auto It2 = Lab2.find(B2);
+          if (It1 != Lab1.end() || It2 != Lab2.end()) {
+            if (It1 == Lab1.end() || It2 == Lab2.end() ||
+                It1->second != It2->second)
+              return;
+            continue;
+          }
+
+          Instruction *T1 = B1->getTerminator();
+          Instruction *T2 = B2->getTerminator();
+          unsigned NumSuccs = T1->getNumSuccessors();
+          if (NumSuccs != T2->getNumSuccessors())
+            return;
+
+          int Id = static_cast<int>(Lab1.size());
+          Lab1[B1] = Id;
+          Lab2[B2] = Id;
+          CurMap[B1] = B2;
+
+          bool CanFlip =
+              (NumSuccs == 2 && isa<BranchInst>(T1) && isa<BranchInst>(T2) &&
+               (T1->getSuccessor(0) != T1->getSuccessor(1) ||
+                T2->getSuccessor(0) != T2->getSuccessor(1)));
+
+          auto tryOrientation = [&](bool Flip, StackTy &OutStack) -> bool {
+            OutStack = Stack;
+            for (unsigned I = 0; I < NumSuccs; ++I) {
+              unsigned J = (Flip && NumSuccs == 2) ? (1 - I) : I;
+              BasicBlock *S1 = T1->getSuccessor(I);
+              BasicBlock *S2 = T2->getSuccessor(J);
+
+              bool IsExit1 = (S1 == R1->getExit());
+              bool IsExit2 = (S2 == R2->getExit());
+              if (IsExit1 != IsExit2)
+                return false;
+              if (IsExit1)
+                continue;
+
+              auto SIt1 = Lab1.find(S1);
+              auto SIt2 = Lab2.find(S2);
+              int L1 = (SIt1 != Lab1.end()) ? SIt1->second : -1;
+              int L2 = (SIt2 != Lab2.end()) ? SIt2->second : -1;
+              if (L1 != L2)
+                return false;
+              if (L1 == -1)
+                OutStack.push_back({S1, S2});
+            }
+            return true;
+          };
+
+          if (!CanFlip) {
+            StackTy NextStack;
+            if (!tryOrientation(false, NextStack))
+              return;
+            Stack = std::move(NextStack);
+            continue;
+          }
+
+          // Two-way conditional branch: check both normal and flipped orders,
+          // trying the higher-local-similarity orientation first.
+          StackTy NormStack, FlipStack;
+          bool NormOk = tryOrientation(false, NormStack);
+          bool FlipOk = tryOrientation(true, FlipStack);
+          if (!NormOk && !FlipOk)
+            return;
+          if (NormOk && !FlipOk) {
+            Stack = std::move(NormStack);
+            continue;
+          }
+          if (!NormOk && FlipOk) {
+            CurFlips.insert(B1);
+            Stack = std::move(FlipStack);
+            continue;
+          }
+
+          // Both orientations are locally valid: order by immediate BB
+          // similarity so the best match is explored within budget.
+          BasicBlock *S1_0 = T1->getSuccessor(0), *S1_1 = T1->getSuccessor(1);
+          BasicBlock *S2_0 = T2->getSuccessor(0), *S2_1 = T2->getSuccessor(1);
+          double NormSim =
+              (S1_0 != R1->getExit() ? Utils::computeBBSimilarty(S1_0, S2_0) : 0.0) +
+              (S1_1 != R1->getExit() ? Utils::computeBBSimilarty(S1_1, S2_1) : 0.0);
+          double FlipSim =
+              (S1_0 != R1->getExit() ? Utils::computeBBSimilarty(S1_0, S2_1) : 0.0) +
+              (S1_1 != R1->getExit() ? Utils::computeBBSimilarty(S1_1, S2_0) : 0.0);
+
+          if (FlipSim > NormSim + 1e-6) {
+            if (Budget > 0) {
+              --Budget;
+              DenseSet<BasicBlock *> FlipsCopy = CurFlips;
+              FlipsCopy.insert(B1);
+              matchDFS(std::move(FlipStack), Lab1, Lab2, CurMap,
+                       std::move(FlipsCopy));
+            }
+            if (Budget > 0) {
+              --Budget;
+              matchDFS(std::move(NormStack), std::move(Lab1), std::move(Lab2),
+                       std::move(CurMap), std::move(CurFlips));
+            }
+          } else {
+            if (Budget > 0) {
+              --Budget;
+              matchDFS(std::move(NormStack), Lab1, Lab2, CurMap, CurFlips);
+            }
+            if (Budget > 0) {
+              --Budget;
+              DenseSet<BasicBlock *> FlipsCopy = std::move(CurFlips);
+              FlipsCopy.insert(B1);
+              matchDFS(std::move(FlipStack), std::move(Lab1), std::move(Lab2),
+                       std::move(CurMap), std::move(FlipsCopy));
+            }
+          }
+          return;
+        }
+
+        // Complete isomorphism found: evaluate similarity (tiny tie-breaker
+        // against unnecessary branch flips).
+        double Sim = Utils::computeRegionSimilarity(CurMap, R1->getExit()) -
+                     0.001 * static_cast<double>(CurFlips.size());
+        if (Sim > BestScore) {
+          BestScore = Sim;
+          BestMap = std::move(CurMap);
+          BestFlips = std::move(CurFlips);
+        }
+      };
+
+  StackTy InitStack;
+  InitStack.push_back({R1->getEntry(), R2->getEntry()});
+  matchDFS(std::move(InitStack), DenseMap<BasicBlock *, int>(),
+           DenseMap<BasicBlock *, int>(), DenseMap<BasicBlock *, BasicBlock *>(),
+           DenseSet<BasicBlock *>());
+
+  if (BestMap.empty())
+    return false;
+  Mapping = std::move(BestMap);
+  FlippedLeftBranches = std::move(BestFlips);
   return true;
 }
 
@@ -104,6 +263,7 @@ MergeableRegionPair::MergeableRegionPair(Region &R1, Region &R2,
   REntry = R2.getEntry();
   RExit = R2.getExit();
   Comparator.getMapping(this->Mapping);
+  Comparator.getFlippedBranches(this->FlippedLeftBranches);
   // CalculateSimilarityScore();
   SimilarityScore = Utils::computeRegionSimilarity(Mapping, LExit);
   // errs() << "Similarity score : " << similarityScore << "\n";
@@ -282,7 +442,7 @@ void RegionAnalyzer::computeRegionMatch() {
       findMergeableBBsInPath(LeftEntry, IPDom, MergeableBlocks);
       if (MergeableBlocks.size()) {
         BestBbMatch.first =
-            findMostSimilarBb(BestBbMatch.second, MergeableBlocks);
+            findMostSimilarBb(BestBbMatch.second, LeftEntry, MergeableBlocks);
       }
     }
 
@@ -292,7 +452,7 @@ void RegionAnalyzer::computeRegionMatch() {
       findMergeableBBsInPath(RightEntry, IPDom, MergeableBlocks);
       if (MergeableBlocks.size()) {
         BestBbMatch.second =
-            findMostSimilarBb(BestBbMatch.first, MergeableBlocks);
+            findMostSimilarBb(BestBbMatch.first, RightEntry, MergeableBlocks);
       }
     }
 
@@ -346,14 +506,25 @@ void RegionAnalyzer::computeRegionMatch() {
 // }
 
 BasicBlock *
-RegionAnalyzer::findMostSimilarBb(BasicBlock *BB,
+RegionAnalyzer::findMostSimilarBb(BasicBlock *BB, BasicBlock *PathEntry,
                                   SmallVectorImpl<BasicBlock *> &Candidates) {
   assert(Candidates.size() > 0 && "empty basicblock candidate list!");
+  auto scoreCand = [&](BasicBlock *Cand) -> double {
+    double S = Utils::computeBBSimilarty(BB, Cand);
+    // In DDG mode, prefer post-dominating B2R targets (zero region replication)
+    // when similarity already meets threshold and terminator arity matches
+    // (avoiding matching an unconditional BB with a branching region header).
+    if (B2BMeldingMode == CFMelderB2BMode::DDG && PathEntry &&
+        S >= SimilarityThreshold && PDT.dominates(Cand, PathEntry) &&
+        Cand->getTerminator()->getNumSuccessors() ==
+            BB->getTerminator()->getNumSuccessors())
+      S += 0.05;
+    return S;
+  };
   BasicBlock *MostSimilar = Candidates[0];
-  double BestScore = Utils::computeBBSimilarty(BB, MostSimilar);
-  // MergeableRegionPair::ComputeBBSimilarity(BB, candidates[0]);
+  double BestScore = scoreCand(MostSimilar);
   for (BasicBlock *Candidate : Candidates) {
-    double Score = Utils::computeBBSimilarty(BB, Candidate);
+    double Score = scoreCand(Candidate);
     if (Score > BestScore) {
       MostSimilar = Candidate;
       BestScore = Score;
@@ -560,6 +731,13 @@ RegionAnalyzer::getRegionMatch(unsigned I) {
   return BbMap;
 }
 
+DenseSet<BasicBlock *>
+RegionAnalyzer::getFlippedBranches(unsigned Index) const {
+  if (HasBbMatch || Index >= BestRegionMatch.size())
+    return {};
+  return BestRegionMatch[Index]->getFlippedBranches();
+}
+
 // if the region's exit has predecessors from outside the region
 // region needs a simplification
 bool RegionAnalyzer::requireRegionSimplification(Region *R) {
@@ -631,6 +809,13 @@ bool RegionAnalyzer::hasAnyProfitableMatch() {
   }
 
   if (BestRegionMatch.size() > 0) {
+    if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+      for (const auto &RP : BestRegionMatch) {
+        if (RP->getSimilarityScore() >= SimilarityThreshold)
+          return true;
+      }
+      return false;
+    }
     return BestRegionMatch[0]->getSimilarityScore() >= SimilarityThreshold;
   }
 

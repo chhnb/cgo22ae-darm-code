@@ -1,5 +1,8 @@
 #include "RegionReplicator.h"
+#include "DDGB2BMelder.h"
 #include "llvm/ADT/iterator_range.h"
+#include "llvm/Analysis/Loads.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
@@ -156,11 +159,127 @@ BasicBlock *RegionReplicator::replicateCFG(BasicBlock *ExpandedBlock,
   return ReplicatedEntry;
 }
 
+static bool isThreadIdIntrinsic(const Value *V) {
+  while (auto *CI = dyn_cast<CastInst>(V))
+    V = CI->getOperand(0);
+  auto *Call = dyn_cast<CallBase>(V);
+  if (!Call || !Call->getCalledFunction())
+    return false;
+  StringRef Name = Call->getCalledFunction()->getName();
+  return Name == "llvm.amdgcn.workitem.id.x" ||
+         Name == "llvm.amdgcn.workitem.id.y" ||
+         Name == "llvm.amdgcn.workitem.id.z" ||
+         Name == "llvm.nvvm.read.ptx.sreg.tid.x" ||
+         Name == "llvm.nvvm.read.ptx.sreg.tid.y" ||
+         Name == "llvm.nvvm.read.ptx.sreg.tid.z";
+}
+
+bool RegionReplicator::isSafeForPredicatedRMW(const StoreInst *SI,
+                                              const DominatorTree *DT) {
+  if (!SI || SI->isVolatile() || SI->isAtomic())
+    return false;
+  unsigned AS = SI->getPointerAddressSpace();
+  // Only allow branchless RMW on thread/workgroup-local memory (LDS=3, Priv=5),
+  // never on arbitrary global memory where inactive lanes can fault or race.
+  if (AS != 3 && AS != 5)
+    return false;
+  const Value *Addr = SI->getPointerOperand();
+  const DataLayout &DL = SI->getModule()->getDataLayout();
+  if (isDereferenceablePointer(Addr, SI->getValueOperand()->getType(), DL, SI,
+                               DT))
+    return true;
+
+  // Check underlying object for provably fault-free, race-free local memory:
+  const Value *Base = getUnderlyingObject(Addr);
+  if (AS == 5 && isa<AllocaInst>(Base)) {
+    if (Addr == Base)
+      return true;
+    if (auto *GEP = dyn_cast<GEPOperator>(Addr))
+      if (GEP->isInBounds())
+        return true;
+  }
+  if (AS == 3 && isa<GlobalVariable>(Base)) {
+    // Static LDS array slice indexed by workitem.id (e.g., arr[tid][i]):
+    // provably per-thread disjoint (zero cross-lane data race) and inbounds
+    // inside hardware LDS (zero page-fault risk).
+    if (auto *GEP = dyn_cast<GEPOperator>(Addr)) {
+      if (GEP->isInBounds()) {
+        for (auto It = GEP->idx_begin(); It != GEP->idx_end(); ++It) {
+          if (isThreadIdIntrinsic(It->get()))
+            return true;
+        }
+      }
+    }
+  }
+
+  if (DT) {
+    for (const User *U : Addr->users()) {
+      if (auto *LI = dyn_cast<LoadInst>(U)) {
+        if (LI->getPointerOperand() == Addr && DT->dominates(LI, SI))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
+SmallPtrSet<BasicBlock *, 16>
+RegionReplicator::computeExpandedReachableBlocks(Region *RToReplicate,
+                                                 BasicBlock *MatchedBlock) {
+  SmallPtrSet<BasicBlock *, 16> Reachable;
+  if (!RToReplicate || !MatchedBlock)
+    return Reachable;
+  BasicBlock *Entry = RToReplicate->getEntry();
+  BasicBlock *Exit = RToReplicate->getExit();
+
+  // Backward BFS from MatchedBlock to Entry (ancestors inside RToReplicate)
+  SmallVector<BasicBlock *, 16> Work;
+  SmallPtrSet<BasicBlock *, 16> VisitedBack;
+  Work.push_back(MatchedBlock);
+  VisitedBack.insert(MatchedBlock);
+  while (!Work.empty()) {
+    BasicBlock *Curr = Work.pop_back_val();
+    if (Curr == Entry)
+      continue;
+    for (BasicBlock *Pred : predecessors(Curr)) {
+      if (RToReplicate->contains(Pred) && VisitedBack.insert(Pred).second) {
+        Reachable.insert(Pred);
+        Work.push_back(Pred);
+      }
+    }
+  }
+
+  // Forward BFS from MatchedBlock to Exit (descendants inside RToReplicate)
+  SmallPtrSet<BasicBlock *, 16> VisitedFwd;
+  Work.push_back(MatchedBlock);
+  VisitedFwd.insert(MatchedBlock);
+  while (!Work.empty()) {
+    BasicBlock *Curr = Work.pop_back_val();
+    for (BasicBlock *Succ : successors(Curr)) {
+      if (Succ != Exit && RToReplicate->contains(Succ) &&
+          VisitedFwd.insert(Succ).second) {
+        Reachable.insert(Succ);
+        Work.push_back(Succ);
+      }
+    }
+  }
+
+  Reachable.erase(MatchedBlock);
+  return Reachable;
+}
+
 void RegionReplicator::fullPredicateStores(
     Region *RToReplicate, BasicBlock *MatchedBlock) {
-  
+  SmallPtrSet<BasicBlock *, 16> ActiveForExpanded;
+  if (B2BMeldingMode == CFMelderB2BMode::DDG)
+    ActiveForExpanded =
+        computeExpandedReachableBlocks(RToReplicate, MatchedBlock);
+
   for(BasicBlock* BB : RToReplicate->blocks()) {
     if (BB == MatchedBlock) { continue;}
+    // In DDG mode, skip sibling blocks unreachable by ExpandedBlock threads!
+    if (B2BMeldingMode == CFMelderB2BMode::DDG && !ActiveForExpanded.count(BB))
+      continue;
     SmallVector<StoreInst*, 32> Stores;
     for(Instruction & I : make_range(BB->begin(), BB->end())) {
       if (isa<StoreInst>(&I)) {
@@ -171,6 +290,12 @@ void RegionReplicator::fullPredicateStores(
     IRBuilder<> Builder(BB);
     // process the stores
     for(StoreInst* SI : Stores) {
+      // In DDG mode, never emit unsound rr.redun.load on global/unverified
+      // stores; leave them for RegionMelder's safe conditional guard branch.
+      if (B2BMeldingMode == CFMelderB2BMode::DDG &&
+          !isSafeForPredicatedRMW(SI, MA.getDT()))
+        continue;
+
       Value* NewData = SI->getValueOperand();
       Value* Addr = SI->getPointerOperand();
       // add a load instruction 
@@ -186,7 +311,8 @@ void RegionReplicator::fullPredicateStores(
       }
       // give right value to store
       SI->setOperand(0, SelectI);
-      SI->setOperand(1, Addr); 
+      SI->setOperand(1, Addr);
+      PredicatedStores.insert(SI);
 
     }
 
