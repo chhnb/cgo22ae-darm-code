@@ -112,12 +112,25 @@ public:
                                  BasicBlock *RightBB, BasicBlock *&OutMergeBB);
 
   /// Plan a B2B merge without mutating any IR (Plan-then-Commit).
+  /// When ExplicitMergeBB is provided (used by MultiWayMelder), MergeBB PHIs
+  /// are accounted for and one eliminated divergent branch is credited even
+  /// when DivergentBB is part of a multi-way dispatch tree.
   B2BPlan planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
-                        BasicBlock *DivergentBB, Value *DivergentCond);
+                        BasicBlock *DivergentBB, Value *DivergentCond,
+                        BasicBlock *ExplicitMergeBB = nullptr);
 
   /// Emit ultra-clean 3-state IR directly for a canonical diamond plan.
   /// Returns true if IR was transformed.
   bool emitCanonicalDiamond(const B2BPlan &Plan);
+
+  /// Emit ultra-clean 3-state IR for merging two single-successor leaf blocks
+  /// (Plan.LeftBB and Plan.RightBB) that both jump to JoinBB under Cond
+  /// (true -> LeftBB, false -> RightBB). Updates JoinBB PHIs, erases old leaf
+  /// blocks, and returns the created (OutEntryBB, OutExitBB) pair without
+  /// touching DivergentBB.
+  bool emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
+                             BasicBlock *JoinBB, BasicBlock *&OutEntryBB,
+                             BasicBlock *&OutExitBB);
 
   /// Convert a DDG plan into an AlignedSeq<Value *> so RegionMelder can also
   /// leverage DDG alignment for basic blocks inside multi-block regions.

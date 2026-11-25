@@ -39,8 +39,44 @@ static bool matchIntrinsicCalls(Intrinsic::ID ID, const CallInst *CI1,
   }
   case Intrinsic::ctlz: // llvm.ctlz
   case Intrinsic::cttz: // llvm.cttz
-    // is_zero_undef argument of bit counting intrinsics must be a constant int
+  case Intrinsic::abs:
+    // immarg flag (is_zero_undef / is_int_min_poison) must match
     return CI1->getArgOperand(1) == CI2->getArgOperand(1);
+  case Intrinsic::copysign:
+  case Intrinsic::fabs:
+  case Intrinsic::fma:
+  case Intrinsic::fmuladd:
+  case Intrinsic::minnum:
+  case Intrinsic::maxnum:
+  case Intrinsic::minimum:
+  case Intrinsic::maximum:
+  case Intrinsic::sqrt:
+  case Intrinsic::sin:
+  case Intrinsic::cos:
+  case Intrinsic::exp:
+  case Intrinsic::exp2:
+  case Intrinsic::log:
+  case Intrinsic::log10:
+  case Intrinsic::log2:
+  case Intrinsic::pow:
+  case Intrinsic::powi:
+  case Intrinsic::floor:
+  case Intrinsic::ceil:
+  case Intrinsic::rint:
+  case Intrinsic::nearbyint:
+  case Intrinsic::trunc:
+  case Intrinsic::round:
+  case Intrinsic::smax:
+  case Intrinsic::smin:
+  case Intrinsic::umax:
+  case Intrinsic::umin:
+  case Intrinsic::ctpop:
+  case Intrinsic::bswap:
+  case Intrinsic::bitreverse:
+  case Intrinsic::fshl:
+  case Intrinsic::fshr:
+    return CI1->getType() == CI2->getType() &&
+           CI1->getNumArgOperands() == CI2->getNumArgOperands();
   case Intrinsic::experimental_constrained_fadd:
   case Intrinsic::experimental_constrained_fsub:
   case Intrinsic::experimental_constrained_fmul:

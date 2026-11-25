@@ -577,6 +577,7 @@ double DDGB2BMelder::getInstructionBenefit(const Instruction *I) const {
         W = 6.0;
         break;
       case Intrinsic::fabs:
+      case Intrinsic::copysign:
       case Intrinsic::minnum:
       case Intrinsic::maxnum:
         W = 1.0;
@@ -687,14 +688,20 @@ bool DDGB2BMelder::shouldSpeculateUnmatched(Instruction *I) const {
 
 B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                                     BasicBlock *DivergentBB,
-                                    Value *DivergentCond) {
+                                    Value *DivergentCond,
+                                    BasicBlock *ExplicitMergeBB) {
   B2BPlan Plan;
   Plan.LeftBB = LeftBB;
   Plan.RightBB = RightBB;
   Plan.DivergentBB = DivergentBB;
   Plan.DivergentCond = DivergentCond;
-  Plan.IsCanonicalDiamond =
-      isCanonicalDiamond(DivergentBB, LeftBB, RightBB, Plan.MergeBB);
+  if (ExplicitMergeBB) {
+    Plan.MergeBB = ExplicitMergeBB;
+    Plan.IsCanonicalDiamond = true;
+  } else {
+    Plan.IsCanonicalDiamond =
+        isCanonicalDiamond(DivergentBB, LeftBB, RightBB, Plan.MergeBB);
+  }
 
   const DataLayout &DL = LeftBB->getModule()->getDataLayout();
 
@@ -711,8 +718,27 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   int PeakR = estimateSingleBBPeakVGPR(DDGR, DL, GPUDA);
   Plan.Cost.PeakVGPROrig = std::max(PeakL, PeakR);
 
-  if (NL == 0 && NR == 0)
+  if (NL == 0 && NR == 0) {
+    if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
+      DenseSet<std::pair<const Value *, const Value *>> SeenSel;
+      for (PHINode &PN : Plan.MergeBB->phis()) {
+        int IdxL = PN.getBasicBlockIndex(LeftBB);
+        int IdxR = PN.getBasicBlockIndex(RightBB);
+        if (IdxL >= 0 && IdxR >= 0) {
+          const Value *VL = PN.getIncomingValue(IdxL);
+          const Value *VR = PN.getIncomingValue(IdxR);
+          if (VL != VR && !isa<UndefValue>(VL) && !isa<UndefValue>(VR) &&
+              SeenSel.insert({VL, VR}).second) {
+            Plan.Cost.NumSelects++;
+            Plan.Cost.SelectCost +=
+                CostSelectUnit * getVGPRSlots(PN.getType(), DL);
+          }
+        }
+      }
+      Plan.Cost.SplitCostDelta = -CostSplit2Way;
+    }
     return Plan;
+  }
 
   // 2. Step 2A: Backward Seed-and-Grow to discover operand-consistent chains
   using PairKey = std::pair<unsigned, unsigned>;
@@ -726,6 +752,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     unsigned IdxL;
     unsigned IdxR;
     double Priority;
+    bool FromMergePhi;
   };
   SmallVector<SeedCandidate, 16> Seeds;
 
@@ -744,7 +771,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         unsigned IR = DDGR.InstToIdx[InstR];
         double Prio =
             getInstructionBenefit(InstL) + getCoalescingBonus(InstL, InstR) + 4.0;
-        Seeds.push_back({IL, IR, Prio});
+        Seeds.push_back({IL, IR, Prio, true});
       }
     }
   }
@@ -771,7 +798,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       // Slight tie-breaker favoring similar relative positions in block
       double PosDiff = std::abs(static_cast<double>(IL) / std::max(1u, NL) -
                                 static_cast<double>(IR) / std::max(1u, NR));
-      Seeds.push_back({IL, IR, Prio - PosDiff});
+      Seeds.push_back({IL, IR, Prio - PosDiff, false});
     }
   }
 
@@ -793,6 +820,12 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     ClaimedR[Seed.IdxR] = true;
 
     double ChainBenefit = 0.0;
+    if (Seed.FromMergePhi) {
+      // Merging a MergeBB PHI pair eliminates the exit select for that PHI!
+      int Slots =
+          std::max(1, getVGPRSlots(DDGL.Insts[Seed.IdxL]->getType(), DL));
+      ChainBenefit += CostSelectUnit * Slots;
+    }
     double ChainBoundarySelect = 0.0;
 
     while (!Worklist.empty()) {
@@ -845,7 +878,13 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
             OpIR->getParent() == RightBB) {
           unsigned NextL = DDGL.InstToIdx[OpIL];
           unsigned NextR = DDGR.InstToIdx[OpIR];
-          if (!ClaimedL[NextL] && !ClaimedR[NextR] &&
+          // Do not grow a chain into two SelectInsts with different conditions:
+          // merging two selects costs up to 3 selects (cond/T/F), whereas
+          // keeping them separate and selecting their outputs costs only 1!
+          bool MismatchedSelect =
+              isa<SelectInst>(OpIL) && isa<SelectInst>(OpIR) &&
+              OpIL->getOperand(0) != OpIR->getOperand(0);
+          if (!MismatchedSelect && !ClaimedL[NextL] && !ClaimedR[NextR] &&
               canMatchInstructions(OpIL, OpIR)) {
             ClaimedL[NextL] = true;
             ClaimedR[NextR] = true;
@@ -1945,6 +1984,212 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
   assert(!verifyFunction(*F, &errs()) &&
          "DDGB2BMelder generated invalid LLVM IR!");
 
+  return true;
+}
+
+bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
+                                         BasicBlock *JoinBB,
+                                         BasicBlock *&OutEntryBB,
+                                         BasicBlock *&OutExitBB) {
+  if (!JoinBB || !Cond || !Plan.LeftBB || !Plan.RightBB)
+    return false;
+
+  BasicBlock *LeftBB = Plan.LeftBB;
+  BasicBlock *RightBB = Plan.RightBB;
+  Function *F = JoinBB->getParent();
+  LLVMContext &Ctx = F->getContext();
+
+  BasicBlock *CurBB = BasicBlock::Create(Ctx, "mw.shared", F, JoinBB);
+  OutEntryBB = CurBB;
+
+  DenseMap<Value *, Value *> MapL;
+  DenseMap<Value *, Value *> MapR;
+
+  auto resolveVal = [](Value *V, const DenseMap<Value *, Value *> &Map) -> Value * {
+    auto It = Map.find(V);
+    return (It != Map.end()) ? It->second : V;
+  };
+
+  DenseMap<std::pair<Value *, Value *>, Value *> SelectCache;
+  auto getOrCreateSelect = [&](Value *VL, Value *VR,
+                               IRBuilder<> &Builder) -> Value * {
+    if (VL == VR)
+      return VL;
+    if (isa<UndefValue>(VL))
+      return VR;
+    if (isa<UndefValue>(VR))
+      return VL;
+    auto It = SelectCache.find({VL, VR});
+    if (It != SelectCache.end())
+      return It->second;
+    Value *Sel = Builder.CreateSelect(Cond, VL, VR, "mw.sel");
+    SelectCache[{VL, VR}] = Sel;
+    return Sel;
+  };
+
+  auto isUsedOutsideSet =
+      [&](Instruction *OrigI,
+          const SmallPtrSetImpl<const Instruction *> &LocalSet) -> bool {
+    for (User *Usr : OrigI->users()) {
+      auto *UI = dyn_cast<Instruction>(Usr);
+      if (!UI || !LocalSet.count(UI))
+        return true;
+    }
+    return false;
+  };
+
+  for (const auto &Seg : Plan.Segments) {
+    if (!Seg.IsBranch) {
+      IRBuilder<> Builder(CurBB);
+      for (const auto &St : Seg.SharedSteps) {
+        if (St.StepKind == B2BStep::MERGE) {
+          Instruction *U = St.LeftI;
+          Instruction *V = St.RightI;
+          Instruction *NewI = U->clone();
+          NewI->andIRFlags(V);
+          if (auto *NewLI = dyn_cast<LoadInst>(NewI)) {
+            NewLI->setAlignment(
+                std::min(cast<LoadInst>(U)->getAlign(),
+                         cast<LoadInst>(V)->getAlign()));
+            combineMetadataForCSE(NewLI, V, /*DoesKMove=*/true);
+          } else if (auto *NewSI = dyn_cast<StoreInst>(NewI)) {
+            NewSI->setAlignment(
+                std::min(cast<StoreInst>(U)->getAlign(),
+                         cast<StoreInst>(V)->getAlign()));
+            combineMetadataForCSE(NewSI, V, /*DoesKMove=*/true);
+          }
+          NewI->setName(U->hasName() ? U->getName() + ".mw" : "");
+
+          unsigned NumOps = U->getNumOperands();
+          for (unsigned K = 0; K < NumOps; ++K) {
+            Value *OpL = resolveVal(U->getOperand(K), MapL);
+            Value *OpR = resolveVal(
+                V->getOperand((St.SwapRightOperands && NumOps == 2) ? (1 - K)
+                                                                    : K),
+                MapR);
+            NewI->setOperand(K, getOrCreateSelect(OpL, OpR, Builder));
+          }
+          Builder.Insert(NewI);
+          MapL[U] = NewI;
+          MapR[V] = NewI;
+        } else if (St.StepKind == B2BStep::SPECULATE_L) {
+          Instruction *U = St.LeftI;
+          Instruction *NewI = U->clone();
+          NewI->dropPoisonGeneratingFlags();
+          for (unsigned K = 0; K < U->getNumOperands(); ++K)
+            NewI->setOperand(K, resolveVal(U->getOperand(K), MapL));
+          Builder.Insert(NewI);
+          MapL[U] = NewI;
+        } else if (St.StepKind == B2BStep::SPECULATE_R) {
+          Instruction *V = St.RightI;
+          Instruction *NewI = V->clone();
+          NewI->dropPoisonGeneratingFlags();
+          for (unsigned K = 0; K < V->getNumOperands(); ++K)
+            NewI->setOperand(K, resolveVal(V->getOperand(K), MapR));
+          Builder.Insert(NewI);
+          MapR[V] = NewI;
+        }
+      }
+    } else {
+      bool HasL = !Seg.BranchLeftInsts.empty();
+      bool HasR = !Seg.BranchRightInsts.empty();
+      if (!HasL && !HasR)
+        continue;
+
+      BasicBlock *SegJoin = BasicBlock::Create(Ctx, "mw.join", F, JoinBB);
+      BasicBlock *ThenBB =
+          HasL ? BasicBlock::Create(Ctx, "mw.then", F, SegJoin) : SegJoin;
+      BasicBlock *ElseBB =
+          HasR ? BasicBlock::Create(Ctx, "mw.else", F, SegJoin) : SegJoin;
+
+      BranchInst::Create(ThenBB, ElseBB, Cond, CurBB);
+
+      if (HasL) {
+        IRBuilder<> BL(ThenBB);
+        SmallPtrSet<const Instruction *, 16> LocalSet(
+            Seg.BranchLeftInsts.begin(), Seg.BranchLeftInsts.end());
+        for (Instruction *U : Seg.BranchLeftInsts) {
+          Instruction *NewU = U->clone();
+          for (unsigned K = 0; K < U->getNumOperands(); ++K)
+            NewU->setOperand(K, resolveVal(U->getOperand(K), MapL));
+          BL.Insert(NewU);
+          MapL[U] = NewU;
+        }
+        BL.CreateBr(SegJoin);
+
+        IRBuilder<> BJ(SegJoin);
+        BasicBlock *OtherPred = HasR ? ElseBB : CurBB;
+        for (Instruction *U : Seg.BranchLeftInsts) {
+          if (!U->getType()->isVoidTy() && isUsedOutsideSet(U, LocalSet)) {
+            PHINode *PN = BJ.CreatePHI(U->getType(), 2, "mw.join.l");
+            PN->addIncoming(MapL[U], ThenBB);
+            PN->addIncoming(UndefValue::get(U->getType()), OtherPred);
+            MapL[U] = PN;
+          }
+        }
+      }
+
+      if (HasR) {
+        IRBuilder<> BR(ElseBB);
+        SmallPtrSet<const Instruction *, 16> LocalSet(
+            Seg.BranchRightInsts.begin(), Seg.BranchRightInsts.end());
+        for (Instruction *V : Seg.BranchRightInsts) {
+          Instruction *NewV = V->clone();
+          for (unsigned K = 0; K < V->getNumOperands(); ++K)
+            NewV->setOperand(K, resolveVal(V->getOperand(K), MapR));
+          BR.Insert(NewV);
+          MapR[V] = NewV;
+        }
+        BR.CreateBr(SegJoin);
+
+        IRBuilder<> BJ(SegJoin);
+        BasicBlock *OtherPred = HasL ? ThenBB : CurBB;
+        for (Instruction *V : Seg.BranchRightInsts) {
+          if (!V->getType()->isVoidTy() && isUsedOutsideSet(V, LocalSet)) {
+            PHINode *PN = BJ.CreatePHI(V->getType(), 2, "mw.join.r");
+            PN->addIncoming(MapR[V], ElseBB);
+            PN->addIncoming(UndefValue::get(V->getType()), OtherPred);
+            MapR[V] = PN;
+          }
+        }
+      }
+
+      CurBB = SegJoin;
+    }
+  }
+
+  IRBuilder<> EndBuilder(CurBB);
+  for (PHINode &PN : JoinBB->phis()) {
+    int IdxL = PN.getBasicBlockIndex(LeftBB);
+    int IdxR = PN.getBasicBlockIndex(RightBB);
+    if (IdxL < 0 && IdxR < 0)
+      continue;
+
+    Value *ResL = (IdxL >= 0) ? resolveVal(PN.getIncomingValue(IdxL), MapL)
+                              : UndefValue::get(PN.getType());
+    Value *ResR = (IdxR >= 0) ? resolveVal(PN.getIncomingValue(IdxR), MapR)
+                              : UndefValue::get(PN.getType());
+
+    Value *MergedVal = getOrCreateSelect(ResL, ResR, EndBuilder);
+
+    if (IdxL >= 0 && IdxR >= 0) {
+      if (IdxL > IdxR) {
+        PN.removeIncomingValue(IdxL, /*DeletePHIIfEmpty=*/false);
+        PN.removeIncomingValue(IdxR, /*DeletePHIIfEmpty=*/false);
+      } else {
+        PN.removeIncomingValue(IdxR, /*DeletePHIIfEmpty=*/false);
+        PN.removeIncomingValue(IdxL, /*DeletePHIIfEmpty=*/false);
+      }
+    } else if (IdxL >= 0) {
+      PN.removeIncomingValue(IdxL, /*DeletePHIIfEmpty=*/false);
+    } else if (IdxR >= 0) {
+      PN.removeIncomingValue(IdxR, /*DeletePHIIfEmpty=*/false);
+    }
+    PN.addIncoming(MergedVal, CurBB);
+  }
+
+  EndBuilder.CreateBr(JoinBB);
+  OutExitBB = CurBB;
   return true;
 }
 
