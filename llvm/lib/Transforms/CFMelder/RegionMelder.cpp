@@ -414,16 +414,35 @@ void RegionMelder::setOperendsForBr(BranchInst *LeftBr, BranchInst *RightBr,
       // aligned successor edges.
       if (B2BMeldingMode == CFMelderB2BMode::DDG &&
           FlippedLeftBranches.count(LeftBr->getParent())) {
-        IRBuilder<> FlipB(MergedBr);
-        RightCond = FlipB.CreateNot(RightCond, "r2r.flip.cond");
+        Value *OrigRightCond = RightCond;
+        if (DDGB2BMelder::stripNotCondition(RightCond)) {
+          if (auto *OrigI = dyn_cast_or_null<Instruction>(OrigRightCond))
+            DeadUnwrappedConds.push_back(OrigI);
+        } else {
+          IRBuilder<> FlipB(MergedBr);
+          RightCond = FlipB.CreateNot(RightCond, "r2r.flip.cond");
+        }
       }
 
       MergedCond = LeftCond;
       // create a select if left and right conditions are not same
       if (LeftCond != RightCond) {
         IRBuilder<> Builder(MergedBr);
-        MergedCond = Builder.CreateSelect(MA.getDivergentCondition(), LeftCond,
-                                          RightCond);
+        if (B2BMeldingMode == CFMelderB2BMode::DDG)
+          MergedCond = DDGB2BMelder::createCleanSelect(
+              MA.getDivergentCondition(), LeftCond, RightCond, Builder,
+              "r2r.cond.sel");
+        else
+          MergedCond = Builder.CreateSelect(MA.getDivergentCondition(),
+                                            LeftCond, RightCond);
+      }
+      if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+        Value *OrigMergedCond = MergedCond;
+        if (DDGB2BMelder::stripNotCondition(MergedCond)) {
+          MergedBr->swapSuccessors();
+          if (auto *OrigI = dyn_cast_or_null<Instruction>(OrigMergedCond))
+            DeadUnwrappedConds.push_back(OrigI);
+        }
       }
       MergedBr->setCondition(MergedCond);
     }
@@ -502,7 +521,10 @@ void RegionMelder::setOprendsForNonMatchingStore(StoreInst *SI, bool IsLeft) {
     ValueR = Val;
   }
   Value *ValToStore =
-      Builder.CreateSelect(MA.getDivergentCondition(), ValueL, ValueR);
+      (B2BMeldingMode == CFMelderB2BMode::DDG)
+          ? DDGB2BMelder::createCleanSelect(MA.getDivergentCondition(), ValueL,
+                                            ValueR, Builder, "r2r.store.sel")
+          : Builder.CreateSelect(MA.getDivergentCondition(), ValueL, ValueR);
 
   // set the value
   SI->setOperand(0, ValToStore);
@@ -533,7 +555,12 @@ void RegionMelder::setOperends(Instruction *LeftI, Instruction *RightI,
     Value *NewOp = LeftOp ? LeftOp : RightOp;
     if (LeftOp && RightOp && LeftOp != RightOp) {
       if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-        auto It = SelectCache.find({LeftOp, RightOp});
+        Value *CanonCond = MA.getDivergentCondition();
+        Value *CanonL = LeftOp;
+        Value *CanonR = RightOp;
+        if (DDGB2BMelder::stripNotCondition(CanonCond))
+          std::swap(CanonL, CanonR);
+        auto It = SelectCache.find({CanonL, CanonR});
         if (It != SelectCache.end()) {
           if (auto *CachedI = dyn_cast<Instruction>(It->second)) {
             if (CachedI->getParent() == MergedI->getParent()) {
@@ -543,13 +570,18 @@ void RegionMelder::setOperends(Instruction *LeftI, Instruction *RightI,
             }
           }
         }
+        IRBuilder<> SelB(MergedI);
+        NewOp = DDGB2BMelder::createCleanSelect(
+            CanonCond, CanonL, CanonR, SelB, "merged.select");
+        if (auto *SelI = dyn_cast<Instruction>(NewOp))
+          if (SelI->getParent() == MergedI->getParent())
+            SelectCache[{CanonL, CanonR}] = NewOp;
+      } else {
+        SelectInst *Select =
+            SelectInst::Create(MA.getDivergentCondition(), LeftOp, RightOp,
+                               "merged.select", MergedI);
+        NewOp = dyn_cast<Value>(Select);
       }
-      SelectInst *Select =
-          SelectInst::Create(MA.getDivergentCondition(), LeftOp, RightOp,
-                             "merged.select", MergedI);
-      if (B2BMeldingMode == CFMelderB2BMode::DDG)
-        SelectCache[{LeftOp, RightOp}] = Select;
-      NewOp = dyn_cast<Value>(Select);
     }
 
     // set the new operenf
@@ -643,13 +675,21 @@ void RegionMelder::runPostMergeCleanup() {
     for (PHINode &PN : BB.phis()) {
       for (auto It = pred_begin(&BB); It != pred_end(&BB); ++It) {
         if (PN.getBasicBlockIndex(*It) < 0) {
-          // PN.print(errs());  errs() << "\n";
-          // (*it)->print(errs());
           PN.addIncoming(UndefValue::get(PN.getType()), *It);
         }
       }
     }
   }
+
+  // Erase any unwrapped `xor i1 %c, true` conditions that became dead after
+  // RAUW and original-block cleanup.
+  SmallPtrSet<Instruction *, 8> SeenDead;
+  for (Instruction *DeadI : DeadUnwrappedConds) {
+    if (DeadI && DeadI->getParent() && SeenDead.insert(DeadI).second &&
+        DeadI->use_empty())
+      DeadI->eraseFromParent();
+  }
+  DeadUnwrappedConds.clear();
 }
 
 Region* RegionMelder::getRegionToReplicate(BasicBlock * MatchedBlock, BasicBlock* PathEntry) {

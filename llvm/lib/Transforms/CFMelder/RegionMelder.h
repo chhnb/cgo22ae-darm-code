@@ -76,6 +76,7 @@ private:
   // merged instructions
   SmallVector<Instruction *, 0> MergedInstructions;
   SmallVector<BasicBlock *, 0> MergedBBs;
+  SmallVector<Instruction *, 8> DeadUnwrappedConds;
 
   // un-predication
   struct InstrRange {

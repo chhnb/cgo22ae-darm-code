@@ -500,7 +500,8 @@ static BasicBlock *emitBalancedMonotonicDispatch(
       Clusters, TakeLeftConds, Mid + 1, Hi, InsertBefore, F, nullptr);
 
   Value *PivotCond = TakeLeftConds[Clusters[Mid].MaxArmIdx];
-  BranchInst::Create(LeftTarget, RightTarget, PivotCond, NodeBB);
+  DDGB2BMelder::createCleanCondBranch(PivotCond, LeftTarget, RightTarget,
+                                      NodeBB);
   return NodeBB;
 }
 
@@ -635,6 +636,16 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
     }
   }
 
+  // Track every predicate instruction we synthesize in EntryBB so any unused
+  // ones (e.g., mw.not unwrapped by createCleanSelect/createCleanCondBranch)
+  // are cleanly erased at the end.
+  SmallVector<Instruction *, 32> SynthesizedPredInsts;
+  auto trackPred = [&](Value *V) -> Value * {
+    if (auto *I = dyn_cast_or_null<Instruction>(V))
+      SynthesizedPredInsts.push_back(I);
+    return V;
+  };
+
   // 2. Materialize normalized TakeLeftConds[0..N-2] inside EntryBB for ladders.
   IRBuilder<> EntryBuilder(EntryTerm);
   SmallVector<Value *, 16> TakeLeftConds;
@@ -642,10 +653,15 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
     TakeLeftConds.resize(Pat.TakeLeftRawCond.size());
     for (unsigned I = 0; I < Pat.TakeLeftRawCond.size(); ++I) {
       Value *Raw = Pat.TakeLeftRawCond[I];
-      if (Pat.TakeLeftOnTrue[I])
+      if (Pat.TakeLeftOnTrue[I]) {
         TakeLeftConds[I] = Raw;
-      else
-        TakeLeftConds[I] = EntryBuilder.CreateNot(Raw, "mw.not");
+      } else {
+        Value *Unwrapped = Raw;
+        if (DDGB2BMelder::stripNotCondition(Unwrapped))
+          TakeLeftConds[I] = Unwrapped;
+        else
+          TakeLeftConds[I] = trackPred(EntryBuilder.CreateNot(Raw, "mw.not"));
+      }
     }
   }
 
@@ -656,8 +672,34 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       B.SetInsertPoint(Pat.EntryBB);
   };
 
+  // Memoized prefix-OR predicates for ladders:
+  //   PrefixOr[k] = c_0 | c_1 | ... | c_k  (exact predicate for arms [0..k])
+  // Avoids synthesizing redundant NOT/AND chains for contiguous prefix clusters
+  // (e.g., TIGRE's 3-axis prefix {0,1,2} needs only 2 ORs, 0 NOTs, 0 ANDs).
+  SmallVector<Value *, 16> PrefixOr;
+  auto getPrefixOr = [&](unsigned K) -> Value * {
+    assert(!Pat.IsSwitch && K < TakeLeftConds.size());
+    if (PrefixOr.empty())
+      PrefixOr.assign(TakeLeftConds.size(), nullptr);
+    if (PrefixOr[K])
+      return PrefixOr[K];
+    IRBuilder<> B(Ctx);
+    setEntryInsertPoint(B);
+    for (unsigned I = 0; I <= K; ++I) {
+      if (PrefixOr[I])
+        continue;
+      if (I == 0) {
+        PrefixOr[I] = TakeLeftConds[0];
+      } else {
+        PrefixOr[I] =
+            trackPred(B.CreateOr(PrefixOr[I - 1], TakeLeftConds[I], "mw.pref"));
+      }
+    }
+    return PrefixOr[K];
+  };
+
   // Lazy synthesis of exact disjoint per-arm predicates P_0..P_{N-1} in EntryBB
-  // (only emitted if needed for non-monotonic / non-contiguous / switch merges).
+  // (only emitted if needed for non-prefix / non-contiguous / switch merges).
   SmallVector<Value *, 16> ArmPreds;
   auto ensureArmPreds = [&]() {
     if (!ArmPreds.empty())
@@ -675,20 +717,22 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
         }
         Value *P = nullptr;
         for (ConstantInt *C : Pat.Arms[I].SwitchCases) {
-          Value *Eq = B.CreateICmpEQ(Pat.SwitchKey, C, "mw.case");
-          P = P ? B.CreateOr(P, Eq, "mw.case.or") : Eq;
+          Value *Eq = trackPred(B.CreateICmpEQ(Pat.SwitchKey, C, "mw.case"));
+          P = P ? trackPred(B.CreateOr(P, Eq, "mw.case.or")) : Eq;
         }
         ArmPreds[I] = P;
         AnyNonDefault =
-            AnyNonDefault ? B.CreateOr(AnyNonDefault, P, "mw.any") : P;
+            AnyNonDefault ? trackPred(B.CreateOr(AnyNonDefault, P, "mw.any"))
+                          : P;
       }
       if (DefaultArmIdx >= 0) {
-        Value *DefP = AnyNonDefault ? B.CreateNot(AnyNonDefault, "mw.def")
-                                    : ConstantInt::getTrue(Type::getInt1Ty(Ctx));
+        Value *DefP =
+            AnyNonDefault ? trackPred(B.CreateNot(AnyNonDefault, "mw.def"))
+                          : ConstantInt::getTrue(Type::getInt1Ty(Ctx));
         if (!Pat.Arms[DefaultArmIdx].SwitchCases.empty()) {
           for (ConstantInt *C : Pat.Arms[DefaultArmIdx].SwitchCases) {
-            Value *Eq = B.CreateICmpEQ(Pat.SwitchKey, C, "mw.case");
-            DefP = B.CreateOr(DefP, Eq, "mw.def.or");
+            Value *Eq = trackPred(B.CreateICmpEQ(Pat.SwitchKey, C, "mw.case"));
+            DefP = trackPred(B.CreateOr(DefP, Eq, "mw.def.or"));
           }
         }
         ArmPreds[DefaultArmIdx] = DefP;
@@ -697,10 +741,14 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       Value *Fallthrough = ConstantInt::getTrue(Type::getInt1Ty(Ctx));
       for (unsigned I = 0; I < N - 1; ++I) {
         Value *TL = TakeLeftConds[I];
-        ArmPreds[I] = (I == 0) ? TL : B.CreateAnd(Fallthrough, TL, "mw.arm");
-        Value *NotTL = B.CreateNot(TL, "mw.fall");
+        ArmPreds[I] =
+            (I == 0) ? TL : trackPred(B.CreateAnd(Fallthrough, TL, "mw.arm"));
+        Value *NotTL = TL;
+        if (!DDGB2BMelder::stripNotCondition(NotTL))
+          NotTL = trackPred(B.CreateNot(TL, "mw.fall"));
         Fallthrough =
-            (I == 0) ? NotTL : B.CreateAnd(Fallthrough, NotTL, "mw.ft");
+            (I == 0) ? NotTL
+                     : trackPred(B.CreateAnd(Fallthrough, NotTL, "mw.ft"));
       }
       ArmPreds[N - 1] = Fallthrough;
     }
@@ -745,12 +793,19 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
   auto getClusterPred = [&](Cluster &C) -> Value * {
     if (C.Pred)
       return C.Pred;
+    if (!Pat.IsSwitch && C.IsContiguous && C.MinArmIdx == 0) {
+      C.Pred = (C.MaxArmIdx + 1 < N)
+                   ? getPrefixOr(C.MaxArmIdx)
+                   : ConstantInt::getTrue(Type::getInt1Ty(Ctx));
+      return C.Pred;
+    }
     ensureArmPreds();
     IRBuilder<> B(Ctx);
     setEntryInsertPoint(B);
     Value *P = nullptr;
     for (unsigned Idx : C.ArmIndices) {
-      P = P ? B.CreateOr(P, ArmPreds[Idx], "mw.cl.or") : ArmPreds[Idx];
+      P = P ? trackPred(B.CreateOr(P, ArmPreds[Idx], "mw.cl.or"))
+            : ArmPreds[Idx];
     }
     C.Pred = P;
     return P;
@@ -758,9 +813,10 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
 
   // Helper to determine the exact branchless select condition for merging
   // cluster A (left/true) and cluster B (right/false).
-  // When Pat.IsMonotonicLadder and A, B are contiguous adjacent intervals
-  // (A.MaxArmIdx + 1 == B.MinArmIdx), we use TakeLeftConds[A.MaxArmIdx] with
-  // ZERO extra instructions!
+  // 1. Monotonic contiguous adjacent intervals: TakeLeftConds[pivot] (0 extra ops).
+  // 2. General ladder where one side is a prefix [0..k] and all arms of the
+  //    other side have index > k: PrefixOr[k] (0 NOTs, 0 ANDs).
+  // 3. General case: exact disjoint cluster predicate.
   auto getMergeCondition = [&](Cluster &A, Cluster &B,
                                bool &SwapAB) -> Value * {
     SwapAB = false;
@@ -770,6 +826,14 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       if (B.MaxArmIdx + 1 == A.MinArmIdx) {
         SwapAB = true;
         return TakeLeftConds[B.MaxArmIdx];
+      }
+    }
+    if (!Pat.IsSwitch) {
+      if (A.IsContiguous && A.MinArmIdx == 0 && A.MaxArmIdx < B.MinArmIdx)
+        return getPrefixOr(A.MaxArmIdx);
+      if (B.IsContiguous && B.MinArmIdx == 0 && B.MaxArmIdx < A.MinArmIdx) {
+        SwapAB = true;
+        return getPrefixOr(B.MaxArmIdx);
       }
     }
     return getClusterPred(A);
@@ -804,10 +868,14 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
     OutC.SwitchCases.append(A.SwitchCases.begin(), A.SwitchCases.end());
     OutC.SwitchCases.append(B.SwitchCases.begin(), B.SwitchCases.end());
     OutC.HasSwitchDefault = A.HasSwitchDefault || B.HasSwitchDefault;
-    if (A.Pred && B.Pred) {
+    if (!Pat.IsSwitch && OutC.IsContiguous && OutC.MinArmIdx == 0) {
+      OutC.Pred = (OutC.MaxArmIdx + 1 < N)
+                      ? getPrefixOr(OutC.MaxArmIdx)
+                      : ConstantInt::getTrue(Type::getInt1Ty(Ctx));
+    } else if (A.Pred && B.Pred) {
       IRBuilder<> Bld(Ctx);
       setEntryInsertPoint(Bld);
-      OutC.Pred = Bld.CreateOr(A.Pred, B.Pred, "mw.cl.or");
+      OutC.Pred = trackPred(Bld.CreateOr(A.Pred, B.Pred, "mw.cl.or"));
     }
     return true;
   };
@@ -1039,7 +1107,8 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
             (M + 2 == K)
                 ? Clusters[M + 1].EntryBB
                 : BasicBlock::Create(Ctx, "mw.disp", F, Pat.JoinBB);
-        BranchInst::Create(Clusters[M].EntryBB, NextDisp, Pred, CurDisp);
+        DDGB2BMelder::createCleanCondBranch(Pred, Clusters[M].EntryBB, NextDisp,
+                                            CurDisp);
         CurDisp = NextDisp;
       }
     }
@@ -1071,6 +1140,24 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       I.eraseFromParent();
     }
     DeadBB->eraseFromParent();
+  }
+
+  // Dead-predicate DCE: erase any synthesized EntryBB predicate instructions
+  // (e.g., mw.not / mw.fall / mw.ft) whose uses were unwrapped or eliminated.
+  bool ErasedPred = true;
+  while (ErasedPred) {
+    ErasedPred = false;
+    for (int I = static_cast<int>(SynthesizedPredInsts.size()) - 1; I >= 0;
+         --I) {
+      Instruction *PI = SynthesizedPredInsts[I];
+      if (!PI || !PI->getParent())
+        continue;
+      if (PI->use_empty()) {
+        PI->eraseFromParent();
+        SynthesizedPredInsts[I] = nullptr;
+        ErasedPred = true;
+      }
+    }
   }
 
   INFO << "MultiWayMelder: completed " << TotalMerges << " merges (" << N

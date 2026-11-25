@@ -11,6 +11,7 @@
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
@@ -188,6 +189,25 @@ public:
 
   /// Estimate 32-bit VGPR slots consumed by a value type (0 for void/i1).
   static int getVGPRSlots(Type *Ty, const DataLayout &DL);
+
+  /// Unwrap any `xor i1 %c, true` (logical NOT) chain on Cond.
+  /// Returns true if an odd number of negations were stripped (caller must
+  /// swap True/False operands or branch targets).
+  static bool stripNotCondition(Value *&Cond);
+
+  /// Emit a canonicalized select: unwraps negated conditions (swapping arms so
+  /// `select (xor c, true), a, b` becomes `select c, b, a`), folds constants,
+  /// identities, undefs, redundant nested selects, and trivial i1 selects.
+  static Value *createCleanSelect(
+      Value *Cond, Value *TrueV, Value *FalseV, IRBuilder<> &Builder,
+      const Twine &Name = "b2b.sel",
+      DenseMap<std::pair<Value *, Value *>, Value *> *SelectCache = nullptr);
+
+  /// Emit a canonicalized conditional branch: unwraps negated conditions
+  /// (swapping TrueBB/FalseBB) and folds constant conditions.
+  static BranchInst *createCleanCondBranch(Value *Cond, BasicBlock *TrueBB,
+                                           BasicBlock *FalseBB,
+                                           BasicBlock *InsertAtEnd);
 
   /// Bottom-up GPU cost-modeled flattening of divergent side-effect-free
   /// diamonds, triangles, and multi-way if/else-if ladders (e.g., shared-memory

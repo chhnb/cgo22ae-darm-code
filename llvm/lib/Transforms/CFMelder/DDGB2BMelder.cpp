@@ -2020,6 +2020,116 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
 }
 
 //===----------------------------------------------------------------------===//
+// Canonical Clean IR CodeGen Helpers (select / branch / not simplification)
+//===----------------------------------------------------------------------===//
+
+bool DDGB2BMelder::stripNotCondition(Value *&Cond) {
+  bool Flipped = false;
+  while (auto *BO = dyn_cast_or_null<BinaryOperator>(Cond)) {
+    if (BO->getOpcode() != Instruction::Xor || !BO->getType()->isIntegerTy(1))
+      break;
+    Value *Op0 = BO->getOperand(0);
+    Value *Op1 = BO->getOperand(1);
+    if (auto *C1 = dyn_cast<ConstantInt>(Op1)) {
+      if (C1->isOne()) {
+        Cond = Op0;
+        Flipped = !Flipped;
+        continue;
+      }
+    }
+    if (auto *C0 = dyn_cast<ConstantInt>(Op0)) {
+      if (C0->isOne()) {
+        Cond = Op1;
+        Flipped = !Flipped;
+        continue;
+      }
+    }
+    break;
+  }
+  return Flipped;
+}
+
+Value *DDGB2BMelder::createCleanSelect(
+    Value *Cond, Value *TrueV, Value *FalseV, IRBuilder<> &Builder,
+    const Twine &Name,
+    DenseMap<std::pair<Value *, Value *>, Value *> *SelectCache) {
+  if (stripNotCondition(Cond))
+    std::swap(TrueV, FalseV);
+
+  if (auto *CI = dyn_cast<ConstantInt>(Cond))
+    return CI->isOne() ? TrueV : FalseV;
+  if (TrueV == FalseV)
+    return TrueV;
+  if (isa<UndefValue>(TrueV))
+    return FalseV;
+  if (isa<UndefValue>(FalseV))
+    return TrueV;
+
+  // Collapse redundant nested selects with the same condition:
+  //   select c, (select c, a, b), d -> select c, a, d
+  //   select c, a, (select c, b, d) -> select c, a, d
+  if (auto *SI = dyn_cast<SelectInst>(TrueV)) {
+    Value *InnerC = SI->getCondition();
+    Value *InnerT = SI->getTrueValue();
+    Value *InnerF = SI->getFalseValue();
+    if (stripNotCondition(InnerC))
+      std::swap(InnerT, InnerF);
+    if (InnerC == Cond)
+      TrueV = InnerT;
+  }
+  if (auto *SI = dyn_cast<SelectInst>(FalseV)) {
+    Value *InnerC = SI->getCondition();
+    Value *InnerT = SI->getTrueValue();
+    Value *InnerF = SI->getFalseValue();
+    if (stripNotCondition(InnerC))
+      std::swap(InnerT, InnerF);
+    if (InnerC == Cond)
+      FalseV = InnerF;
+  }
+  if (TrueV == FalseV)
+    return TrueV;
+
+  // Canonical i1 select simplifications (cheaper SALU/VCC ops on AMDGPU):
+  if (TrueV->getType()->isIntegerTy(1)) {
+    auto *CT = dyn_cast<ConstantInt>(TrueV);
+    auto *CF = dyn_cast<ConstantInt>(FalseV);
+    if (CT && CF) {
+      if (CT->isOne() && CF->isZero())
+        return Cond;
+      if (CT->isZero() && CF->isOne())
+        return Builder.CreateNot(Cond, Name + ".not");
+    }
+    if ((CT && CT->isOne()) || TrueV == Cond)
+      return Builder.CreateOr(Cond, FalseV, Name + ".or");
+    if ((CF && CF->isZero()) || FalseV == Cond)
+      return Builder.CreateAnd(Cond, TrueV, Name + ".and");
+  }
+
+  if (SelectCache) {
+    auto It = SelectCache->find({TrueV, FalseV});
+    if (It != SelectCache->end())
+      return It->second;
+  }
+
+  Value *Sel = Builder.CreateSelect(Cond, TrueV, FalseV, Name);
+  if (SelectCache)
+    (*SelectCache)[{TrueV, FalseV}] = Sel;
+  return Sel;
+}
+
+BranchInst *DDGB2BMelder::createCleanCondBranch(Value *Cond, BasicBlock *TrueBB,
+                                                BasicBlock *FalseBB,
+                                                BasicBlock *InsertAtEnd) {
+  if (stripNotCondition(Cond))
+    std::swap(TrueBB, FalseBB);
+  if (TrueBB == FalseBB)
+    return BranchInst::Create(TrueBB, InsertAtEnd);
+  if (auto *CI = dyn_cast<ConstantInt>(Cond))
+    return BranchInst::Create(CI->isOne() ? TrueBB : FalseBB, InsertAtEnd);
+  return BranchInst::Create(TrueBB, FalseBB, Cond, InsertAtEnd);
+}
+
+//===----------------------------------------------------------------------===//
 // Ultra-Clean 3-State IR CodeGen for Canonical Diamond B2B
 //===----------------------------------------------------------------------===//
 
@@ -2060,18 +2170,7 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
 
   auto getOrCreateSelect = [&](Value *VL, Value *VR,
                                IRBuilder<> &Builder) -> Value * {
-    if (VL == VR)
-      return VL;
-    if (isa<UndefValue>(VL))
-      return VR;
-    if (isa<UndefValue>(VR))
-      return VL;
-    auto It = SelectCache.find({VL, VR});
-    if (It != SelectCache.end())
-      return It->second;
-    Value *Sel = Builder.CreateSelect(Cond, VL, VR, "b2b.sel");
-    SelectCache[{VL, VR}] = Sel;
-    return Sel;
+    return createCleanSelect(Cond, VL, VR, Builder, "b2b.sel", &SelectCache);
   };
 
   // Precompute which instructions in LeftBB/RightBB are used OUTSIDE their
@@ -2154,7 +2253,7 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
       BasicBlock *ElseBB =
           HasR ? BasicBlock::Create(Ctx, "b2b.else", F, JoinBB) : JoinBB;
 
-      BranchInst::Create(ThenBB, ElseBB, Cond, CurBB);
+      createCleanCondBranch(Cond, ThenBB, ElseBB, CurBB);
 
       if (HasL) {
         IRBuilder<> BL(ThenBB);
@@ -2260,6 +2359,14 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
   LeftBB->eraseFromParent();
   RightBB->eraseFromParent();
 
+  // If Cond was an `xor i1 %c, true` that became dead after unwrapping in
+  // createCleanSelect / createCleanCondBranch, erase it cleanly.
+  if (auto *CondBO = dyn_cast_or_null<BinaryOperator>(Cond)) {
+    Value *Tmp = CondBO;
+    if (stripNotCondition(Tmp) && CondBO->use_empty())
+      CondBO->eraseFromParent();
+  }
+
   assert(!verifyFunction(*F, &errs()) &&
          "DDGB2BMelder generated invalid LLVM IR!");
 
@@ -2292,18 +2399,7 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
   DenseMap<std::pair<Value *, Value *>, Value *> SelectCache;
   auto getOrCreateSelect = [&](Value *VL, Value *VR,
                                IRBuilder<> &Builder) -> Value * {
-    if (VL == VR)
-      return VL;
-    if (isa<UndefValue>(VL))
-      return VR;
-    if (isa<UndefValue>(VR))
-      return VL;
-    auto It = SelectCache.find({VL, VR});
-    if (It != SelectCache.end())
-      return It->second;
-    Value *Sel = Builder.CreateSelect(Cond, VL, VR, "mw.sel");
-    SelectCache[{VL, VR}] = Sel;
-    return Sel;
+    return createCleanSelect(Cond, VL, VR, Builder, "mw.sel", &SelectCache);
   };
 
   auto isUsedOutsideSet =
@@ -2381,7 +2477,7 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
       BasicBlock *ElseBB =
           HasR ? BasicBlock::Create(Ctx, "mw.else", F, SegJoin) : SegJoin;
 
-      BranchInst::Create(ThenBB, ElseBB, Cond, CurBB);
+      createCleanCondBranch(Cond, ThenBB, ElseBB, CurBB);
 
       if (HasL) {
         IRBuilder<> BL(ThenBB);
@@ -2861,13 +2957,14 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
       //    so PHIs whose arms become identical avoid emitting redundant selects.
       runLocalPureCSE(H);
 
-      // 3. Rewrite JoinBB's PHINodes using select i1 Cond, VT, VF.
+      // 3. Rewrite JoinBB's PHINodes using canonical clean selects.
+      IRBuilder<> FlatBuilder(BI);
+      DenseMap<std::pair<Value *, Value *>, Value *> FlatSelectCache;
       for (PHINode &PN : JoinBB->phis()) {
         Value *VT = PN.getIncomingValueForBlock(TEdge);
         Value *VF = PN.getIncomingValueForBlock(FEdge);
-        Value *MergedVal =
-            (VT == VF) ? VT
-                       : SelectInst::Create(Cond, VT, VF, "ddg.flat.sel", BI);
+        Value *MergedVal = createCleanSelect(Cond, VT, VF, FlatBuilder,
+                                             "ddg.flat.sel", &FlatSelectCache);
         if (Shape == ShapeKind::Diamond) {
           PN.removeIncomingValue(TBB, /*DeletePHIIfEmpty=*/false);
           PN.removeIncomingValue(FBB, /*DeletePHIIfEmpty=*/false);
@@ -2889,9 +2986,15 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
         TBB->eraseFromParent();
         ErasedBBs.insert(TBB);
       }
-      if (Shape == ShapeKind::Diamond || Shape == ShapeKind::TriangleF) {
+      if (Shape == ShapeKind::Diamond || ShapeKind::TriangleF == Shape) {
         FBB->eraseFromParent();
         ErasedBBs.insert(FBB);
+      }
+
+      if (auto *CondBO = dyn_cast_or_null<BinaryOperator>(Cond)) {
+        Value *Tmp = CondBO;
+        if (stripNotCondition(Tmp) && CondBO->use_empty())
+          CondBO->eraseFromParent();
       }
 
       FlattenedLadderBBs.insert(H);
