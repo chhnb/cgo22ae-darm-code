@@ -200,7 +200,16 @@ def eval_single_kernel(input_path, out_dir, mcpu="gfx906", extra_clang_flags=Non
         inv_errors = []
 
         if flags:
-            p = run_cmd([opt12] + flags + ["-verify", "-S", base_input_ll, "-o", after_ll])
+            p = run_cmd([opt12] + flags + ["-verify", "-S", base_input_ll, "-o", after_ll], check=False)
+            if p.returncode != 0:
+                results[mname] = {
+                    "error": f"opt rc={p.returncode}: {p.stderr[-400:].strip()}",
+                    "stats": stats,
+                    "isa": {"vgpr": 0, "sgpr": 0, "spill": 0, "waves": 0, "exec": 0, "mask": 0, "vmem": 0, "isa": 0},
+                    "inv_errors": [],
+                    "hsaco": None,
+                }
+                continue
             stats = parse_cfmelder_stats(p.stderr)
             if mname == "DDG-Ours":
                 ir_text = open(after_ll).read()
@@ -245,6 +254,9 @@ def print_table(case_name, results):
     print(hdr)
     print("-" * len(hdr))
     for mname, r in results.items():
+        if "error" in r:
+            print(f"{case_name:<26} {mname:<9} | CRASH ({r['error'].splitlines()[0][:70]})")
+            continue
         st = r["stats"]
         isa = r["isa"]
         inv = len(r["inv_errors"])

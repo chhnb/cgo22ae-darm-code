@@ -855,6 +855,10 @@ double DDGB2BMelder::getInstructionBenefit(const Instruction *I) const {
              isa<AddrSpaceCastInst>(I)) {
     // Address calculations / casts often fold into AMDGPU addressing modes.
     W = 0.5;
+  } else if (isa<SelectInst>(I)) {
+    // AMDGPU v_cndmask_b32 executes at full VALU rate (1 slot per 32-bit word),
+    // even for double/i64 values (2 x v_cndmask_b32, not quarter-rate FP64).
+    W = std::max(1.0, static_cast<double>(getVGPRSlots(I->getType(), DL)));
   } else if (I->getOpcode() == Instruction::FDiv ||
              I->getOpcode() == Instruction::UDiv ||
              I->getOpcode() == Instruction::SDiv ||
@@ -870,11 +874,12 @@ double DDGB2BMelder::getInstructionBenefit(const Instruction *I) const {
     }
     if (I->getType()->isDoubleTy())
       W = std::max(W, 4.0);
+    else if (I->getOpcode() == Instruction::Mul)
+      W = std::max(W, 1.5);
     else if (I->getOpcode() == Instruction::FMul ||
-             I->getOpcode() == Instruction::Mul ||
              I->getOpcode() == Instruction::FAdd ||
              I->getOpcode() == Instruction::FSub)
-      W = std::max(W, 1.5);
+      W = std::max(W, 1.0);
     else {
       int Slots = getVGPRSlots(I->getType(), DL);
       if (Slots > 1)
@@ -1882,6 +1887,33 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     return reinterpret_cast<intptr_t>(V);
   };
 
+  auto isAMDGPUInlineConstant = [](const Value *V) -> bool {
+    if (auto *CI = dyn_cast<ConstantInt>(V)) {
+      if (CI->getBitWidth() <= 64) {
+        int64_t SVal = CI->getSExtValue();
+        return SVal >= -16 && SVal <= 64;
+      }
+      return false;
+    }
+    if (auto *CFP = dyn_cast<ConstantFP>(V)) {
+      if (CFP->isZero())
+        return true;
+      const APFloat &APF = CFP->getValueAPF();
+      if (APF.isNaN() || APF.isInfinity())
+        return false;
+      double D = 0.0;
+      if (CFP->getType()->isFloatTy())
+        D = static_cast<double>(APF.convertToFloat());
+      else if (CFP->getType()->isDoubleTy())
+        D = APF.convertToDouble();
+      else
+        return false;
+      double A = std::abs(D);
+      return A == 0.5 || A == 1.0 || A == 2.0 || A == 4.0;
+    }
+    return isa<ConstantPointerNull>(V);
+  };
+
   auto chargeSelect = [&](const Value *OpL, const Value *OpR) {
     if (OpL == OpR || isa<UndefValue>(OpL) || isa<UndefValue>(OpR))
       return;
@@ -1896,7 +1928,15 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       Plan.Cost.SelectCost += CostSelectUnit * 0.5;
     else {
       int Slots = std::max(1, getVGPRSlots(OpL->getType(), DL));
-      Plan.Cost.SelectCost += CostSelectUnit * Slots;
+      double UnitCost = CostSelectUnit;
+      // On AMDGPU GCN/CDNA, v_cndmask_b32 accepts at most one 32-bit literal
+      // operand; selecting between two non-inline constants (e.g. differing
+      // Horner polynomial coefficients) forces an extra v_mov_b32 per 32-bit
+      // slot to materialize the second literal into a VGPR.
+      if (isa<Constant>(OpL) && isa<Constant>(OpR) &&
+          !isAMDGPUInlineConstant(OpL) && !isAMDGPUInlineConstant(OpR))
+        UnitCost += 0.75 * CostSelectUnit;
+      Plan.Cost.SelectCost += UnitCost * Slots;
     }
   };
 
@@ -2112,11 +2152,16 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     if (TotalNew > TotalOrig && WavesNew < WavesOrig) {
       double OccLoss =
           static_cast<double>(WavesOrig - WavesNew) / static_cast<double>(WavesOrig);
-      // Crossing into 1 wave/SIMD (>128 VGPRs) eliminates all multi-wave
-      // latency hiding and is catastrophic; gentler penalty for >=2 waves/SIMD
-      // so high-value inner-loop divergence elimination can still win.
-      double OccPenalty = (WavesNew <= 1) ? (OccDropWeight * 1.5 * OccLoss)
-                                          : (OccDropWeight * 0.20 * OccLoss);
+      // Smooth monotonic latency-hiding cliff curve on GCN/CDNA:
+      //  - WavesNew <= 1 (>128 VGPRs): eliminates all multi-wave latency hiding.
+      //  - WavesNew == 2 (3->2 waves, -33% occ): severe cliff on VMEM kernels.
+      //  - WavesNew <= 4 (5->4 / 4->3): noticeable latency-hiding loss.
+      //  - WavesNew >= 5: gentler penalty so high-value divergence wins.
+      double OccMult = (WavesNew <= 1) ? 1.50
+                       : (WavesNew == 2) ? 0.85
+                       : (WavesNew <= 4) ? 0.50
+                                         : 0.20;
+      double OccPenalty = OccDropWeight * OccMult * OccLoss;
       Plan.Cost.RegPressureCost += OccPenalty;
     }
     if (TotalNew > TotalOrig && TotalOrig >= 100) {

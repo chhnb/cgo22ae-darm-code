@@ -861,13 +861,23 @@ bool RegionMelder::merge(unsigned Index) {
           1.0 + (LI ? 2.0 * LI->getLoopDepth(MA.getDivergentBlock()) : 0.0);
       double MatchLoopW =
           1.0 + (LI ? 2.0 * LI->getLoopDepth(MatchedBlock) : 0.0);
-      double B2RNetGain =
-          MatchLoopW * Plan.Cost.getNetGain() + DivLoopW * (7.0 - RepCost);
       unsigned TotalSplits = Plan.Cost.NumBranch1Way + Plan.Cost.NumBranch2Way;
+      // Each internal predication split inside a B2R replication merge creates
+      // extra EXEC-mask save/restore transitions and live-across PHI joins on
+      // top of replicated CFG blocks. Charge an extra fragmentation penalty
+      // and require each split to amortize substantial merged divergence work.
+      double B2RNetGain = MatchLoopW * Plan.Cost.getNetGain() +
+                          DivLoopW * (7.0 - RepCost) - 4.0 * TotalSplits;
       bool HighPressureSplitCliff =
           ((Plan.Cost.WavesNew <= 1 || Plan.Cost.LiveAcrossVGPR >= 100) &&
            TotalSplits > 2);
+      bool SplitFragmentationReject =
+          (TotalSplits >= 2 && Plan.Cost.DivBenefit < 25.0 * TotalSplits);
+      bool MultiTierOccDropReject =
+          (Plan.Cost.WavesOrig > 0 &&
+           Plan.Cost.WavesNew + 2 <= Plan.Cost.WavesOrig);
       if (Plan.Cost.NumMerged == 0 || HighPressureSplitCliff ||
+          SplitFragmentationReject || MultiTierOccDropReject ||
           B2RNetGain < 1.0) {
         INFO << "DDG-B2R rejected unprofitable replication merge (B2RNetGain="
              << B2RNetGain << ", merged=" << Plan.Cost.NumMerged

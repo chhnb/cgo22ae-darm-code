@@ -1210,8 +1210,6 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
   INFO << "MultiWayMelder: completed " << TotalMerges << " merges (" << N
        << " arms -> " << K << " clusters)\n";
 
-  assert(!verifyFunction(*F, &errs()) &&
-         "MultiWayMelder generated invalid LLVM IR!");
   // IR was mutated (dispatch hoisting / stub creation / CFG rebuild), so always
   // report true so the caller recalculates DT/PDT/LI/GPUDA and re-snapshots BBs.
   return true;
@@ -1239,13 +1237,18 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     DDGB2BMelder Melder(&TTI, GPUDA.get(), AA, &DT, &LI);
     int RoundHotPeak = -1;
 
-    // Collect post-order snapshot so inner multi-way patterns fold before outer
+    // Collect post-order snapshot so inner multi-way patterns fold before outer.
+    // Batch all mutually-disjoint patterns within a single wave before
+    // recalculating DT/PDT/LI/GPUDA (avoids O(K * B^2) rebuild explosion on
+    // large kernels with hundreds of independent ladders).
     SmallVector<BasicBlock *, 64> WorkBBs;
     for (BasicBlock *BB : post_order(&F))
       WorkBBs.push_back(BB);
 
+    SmallPtrSet<BasicBlock *, 32> WaveTouchedBBs;
+
     for (BasicBlock *BB : WorkBBs) {
-      if (VisitedEntries.count(BB))
+      if (VisitedEntries.count(BB) || WaveTouchedBBs.count(BB))
         continue;
       MultiWayPattern Pat;
       bool Found = recognizeSwitch(BB, PDT, Pat) ||
@@ -1253,20 +1256,61 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       if (!Found)
         continue;
 
+      // Ensure this pattern's footprint is strictly disjoint from all patterns
+      // already mutated in the current wave so DT/PDT/LI/GPUDA queries remain
+      // sound until the end-of-wave recalculation.
+      bool OverlapsWave = WaveTouchedBBs.count(Pat.EntryBB) ||
+                          WaveTouchedBBs.count(Pat.JoinBB);
+      if (!OverlapsWave) {
+        for (BasicBlock *DB : Pat.DispatchBBs) {
+          if (WaveTouchedBBs.count(DB)) {
+            OverlapsWave = true;
+            break;
+          }
+        }
+      }
+      if (!OverlapsWave) {
+        for (const auto &Arm : Pat.Arms) {
+          if (Arm.LeafBB && WaveTouchedBBs.count(Arm.LeafBB)) {
+            OverlapsWave = true;
+            break;
+          }
+        }
+      }
+      if (OverlapsWave)
+        continue;
+
+      SmallVector<BasicBlock *, 16> PatFootprint;
+      PatFootprint.push_back(Pat.EntryBB);
+      PatFootprint.push_back(Pat.JoinBB);
+      for (BasicBlock *DB : Pat.DispatchBBs)
+        PatFootprint.push_back(DB);
+      for (const auto &Arm : Pat.Arms)
+        if (Arm.LeafBB)
+          PatFootprint.push_back(Arm.LeafBB);
+
       VisitedEntries.insert(BB);
       SmallPtrSet<BasicBlock *, 32> ErasedBBs;
       if (meldMultiWayPattern(Pat, Melder, DT, LI, GPUDA.get(), ForceMerging,
                               &RoundHotPeak, ErasedBBs)) {
-        for (BasicBlock *Dead : ErasedBBs)
+        for (BasicBlock *TB : PatFootprint)
+          WaveTouchedBBs.insert(TB);
+        for (BasicBlock *Dead : ErasedBBs) {
           VisitedEntries.erase(Dead);
+          WaveTouchedBBs.insert(Dead);
+        }
         AnyChanged = true;
         LocalChanged = true;
-        DT.recalculate(F);
-        PDT.recalculate(F);
-        LI.releaseMemory();
-        LI.analyze(DT);
-        break; // Re-snapshot post-order on updated CFG
       }
+    }
+
+    if (LocalChanged) {
+      DT.recalculate(F);
+      PDT.recalculate(F);
+      LI.releaseMemory();
+      LI.analyze(DT);
+      assert(!verifyFunction(F, &errs()) &&
+             "MultiWayMelder generated invalid LLVM IR!");
     }
   }
 

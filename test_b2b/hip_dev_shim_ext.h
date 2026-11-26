@@ -133,6 +133,18 @@ static constexpr __gridDim_t gridDim{};
 #ifndef INT32_C
 #define INT32_C(x) (x)
 #endif
+#ifndef FLT_MIN
+#define FLT_MIN 1.17549435e-38f
+#endif
+#ifndef FLT_MAX
+#define FLT_MAX 3.40282347e+38f
+#endif
+#ifndef DBL_MIN
+#define DBL_MIN 2.2250738585072014e-308
+#endif
+#ifndef DBL_MAX
+#define DBL_MAX 1.7976931348623157e+308
+#endif
 
 static __device__ inline void __syncthreads() {
   __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -152,7 +164,9 @@ static __host__ __device__ inline double floor(double x) { return __builtin_floo
 static __host__ __device__ inline float ceilf(float x) { return __builtin_ceilf(x); }
 static __host__ __device__ inline double ceil(double x) { return __builtin_ceil(x); }
 static __host__ __device__ inline float truncf(float x) { return __builtin_truncf(x); }
+static __host__ __device__ inline double trunc(double x) { return __builtin_trunc(x); }
 static __host__ __device__ inline float roundf(float x) { return __builtin_roundf(x); }
+static __host__ __device__ inline double round(double x) { return __builtin_round(x); }
 static __host__ __device__ inline float rintf(float x) { return __builtin_rintf(x); }
 static __host__ __device__ inline float fminf(float a, float b) { return __builtin_fminf(a, b); }
 static __host__ __device__ inline float fmaxf(float a, float b) { return __builtin_fmaxf(a, b); }

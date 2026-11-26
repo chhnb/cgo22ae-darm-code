@@ -679,27 +679,34 @@ void RegionAnalyzer::findMergeableRegions(BasicBlock &BB) {
 
     BasicBlock *EntryBb = SubR.getEntry();
 
-    // check if this region beglongs to left or right paths
-    if (DT.dominates(LeftEntry, EntryBb)) {
-
-      auto ItLR = LeftRegions.begin();
-      for (; ItLR != LeftRegions.end(); ItLR++) {
-        if (DT.dominates(EntryBb, (*ItLR)->getEntry()))
-          break;
+    // Insert region into dominance-ordered list only if comparable with all
+    // existing entries (unstructured/multi-exit CFGs can have sibling direct
+    // child regions under the same branch arm that do not dominate each other).
+    auto tryInsertDominanceOrdered = [&](SmallVectorImpl<Region *> &List,
+                                         Region *Cand) {
+      BasicBlock *CandEntry = Cand->getEntry();
+      auto InsertPos = List.end();
+      for (auto It = List.begin(); It != List.end(); ++It) {
+        BasicBlock *ExistingEntry = (*It)->getEntry();
+        if (DT.dominates(CandEntry, ExistingEntry)) {
+          if (InsertPos == List.end())
+            InsertPos = It;
+        } else if (!DT.dominates(ExistingEntry, CandEntry)) {
+          // Incomparable sibling sub-regions: cannot form a linear dominance
+          // chain; skip Cand so RegionAnalyzer falls back safely instead of
+          // triggering an assertion failure.
+          return;
+        }
       }
+      List.insert(InsertPos, Cand);
+    };
 
-      LeftRegions.insert(ItLR, &SubR);
-    }
+    // check if this region belongs to left or right paths
+    if (DT.dominates(LeftEntry, EntryBb))
+      tryInsertDominanceOrdered(LeftRegions, &SubR);
 
-    if (DT.dominates(RightEntry, EntryBb)) {
-      // add regions based on dominance order
-      auto ItRR = RightRegions.begin();
-      for (; ItRR != RightRegions.end(); ItRR++) {
-        if (DT.dominates(EntryBb, (*ItRR)->getEntry()))
-          break;
-      }
-      RightRegions.insert(ItRR, &SubR);
-    }
+    if (DT.dominates(RightEntry, EntryBb))
+      tryInsertDominanceOrdered(RightRegions, &SubR);
   }
 
   // verify dominance order
