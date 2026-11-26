@@ -1202,8 +1202,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
               OpIL->getOperand(0) != OpIR->getOperand(0)) {
             auto *CondL = dyn_cast<Instruction>(OpIL->getOperand(0));
             auto *CondR = dyn_cast<Instruction>(OpIR->getOperand(0));
-            bool LargeBlk = (std::max(NL, NR) > LargeBlockThreshold);
-            if (LargeBlk || !CondL || !CondR || CondL->getParent() != LeftBB ||
+            if (!CondL || !CondR || CondL->getParent() != LeftBB ||
                 CondR->getParent() != RightBB ||
                 !canMatchInstructions(CondL, CondR))
               MismatchedSelect = true;

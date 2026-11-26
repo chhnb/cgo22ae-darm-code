@@ -195,21 +195,11 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
 
   // In DDG mode, first collapse multi-way (N >= 3) divergent ladders and
   // switches via MultiWayMelder (balanced binary tree / cost-guided clustering
-  // with Early Stop), then flatten remaining 2-way pure diamonds/triangles.
+  // with Early Stop). Pure 2-way diamond flattening runs AFTER the main
+  // B2B/R2R/B2R loop so it never asymmetrically flattens one side of an
+  // isomorphic R2R region pair before RegionMelder can merge them.
   if (B2BMeldingMode == CFMelderB2BMode::DDG) {
     if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging)) {
-      Changed = true;
-      if (!NoSimplifyCFGAfterMelding) {
-        if (simplifyFunction(F, TTI)) {
-          DT.recalculate(F);
-          PDT.recalculate(F);
-          LI.releaseMemory();
-          LI.analyze(DT);
-        }
-      }
-    }
-    if (DDGB2BMelder::flattenDivergentPureDiamonds(F, DT, PDT, LI, TTI,
-                                                   ForceMerging)) {
       Changed = true;
       if (!NoSimplifyCFGAfterMelding) {
         if (simplifyFunction(F, TTI)) {
@@ -318,6 +308,21 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     Changed |= LocalChange;
 
   } while (LocalChange);
+
+  if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+    if (DDGB2BMelder::flattenDivergentPureDiamonds(F, DT, PDT, LI, TTI,
+                                                   ForceMerging)) {
+      Changed = true;
+      if (!NoSimplifyCFGAfterMelding) {
+        if (simplifyFunction(F, TTI)) {
+          DT.recalculate(F);
+          PDT.recalculate(F);
+          LI.releaseMemory();
+          LI.analyze(DT);
+        }
+      }
+    }
+  }
 
   return Changed;
 }

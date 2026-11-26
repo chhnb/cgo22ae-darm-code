@@ -867,7 +867,11 @@ bool RegionMelder::merge(unsigned Index) {
               ExitBlocks.second->getUniqueSuccessor()) {
         RegionNetGain -= 3.0;
       }
-      if (TotalMerged == 0 || RegionNetGain < 1.0) {
+      // Reject R2R merges that shatter control flow into many EXEC-mask splits
+      // with too few merged instructions per split (mirrors B2R fragmentation guard).
+      bool R2RSplitFragReject =
+          (TotalSplits >= 2 && TotalMerged < 10 * TotalSplits);
+      if (TotalMerged == 0 || R2RSplitFragReject || RegionNetGain < 1.0) {
         INFO << "DDG-R2R rejected unprofitable region merge (RegionNetGain="
              << RegionNetGain << ", merged=" << TotalMerged
              << ", splits=" << TotalSplits << ")\n";

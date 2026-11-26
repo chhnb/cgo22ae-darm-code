@@ -2013,6 +2013,16 @@ static bool tryMeldOpaqueTailElseIfPair(
         }
       }
 
+      // Reuse B0's existing branch condition directly as %isLeft (B0 strictly
+      // dominates DecisionGate & MergeGate), avoiding an extra i1 PHI copy.
+      Value *IsLeftCond = Br0->getCondition();
+      if (Arm0Idx == 1) {
+        if (!DDGB2BMelder::stripNotCondition(IsLeftCond)) {
+          IRBuilder<> B0Bld(Br0);
+          IsLeftCond = B0Bld.CreateNot(IsLeftCond, "mw.elseif.not0");
+        }
+      }
+
       BasicBlock *DecisionGate =
           BasicBlock::Create(Ctx, "mw.elseif.gate", F, TailBB);
       PHINode *TakePhi = PHINode::Create(Type::getInt1Ty(Ctx), 2,
@@ -2020,22 +2030,33 @@ static bool tryMeldOpaqueTailElseIfPair(
       TakePhi->addIncoming(ConstantInt::getTrue(Ctx), B0);
       TakePhi->addIncoming(TakeArm1Cond, B1);
 
-      PHINode *IsLeftPhi = PHINode::Create(Type::getInt1Ty(Ctx), 2,
-                                           "mw.elseif.isleft", DecisionGate);
-      IsLeftPhi->addIncoming(ConstantInt::getTrue(Ctx), B0);
-      IsLeftPhi->addIncoming(ConstantInt::getFalse(Ctx), B1);
-
       DenseMap<Value *, Value *> MapL, MapR;
       for (Instruction *DefI : B1OutsideDefs) {
+        bool UsedInArm1 = false;
+        for (User *U : DefI->users()) {
+          if (auto *UI = dyn_cast<Instruction>(U)) {
+            if (UI->getParent() == Arm1) {
+              UsedInArm1 = true;
+              break;
+            }
+          }
+        }
         PHINode *BridgePhi = PHINode::Create(DefI->getType(), 2,
                                              "mw.elseif.b1", DecisionGate);
-        Value *SafeDefault =
-            (DefI->getType()->isIntOrIntVectorTy() ||
-             DefI->getType()->isFPOrFPVectorTy() ||
-             DefI->getType()->isPointerTy())
-                ? static_cast<Value *>(Constant::getNullValue(DefI->getType()))
-                : static_cast<Value *>(UndefValue::get(DefI->getType()));
-        BridgePhi->addIncoming(SafeDefault, B0);
+        // Values used only in TailBB are never read by B0-path threads (which
+        // always take MergeGate via TakePhi=true), so undef avoids redundant
+        // zero-materialization moves on the hot B0 edge.
+        Value *B0Default =
+            (!UsedInArm1)
+                ? static_cast<Value *>(UndefValue::get(DefI->getType()))
+                : ((DefI->getType()->isIntOrIntVectorTy() ||
+                    DefI->getType()->isFPOrFPVectorTy() ||
+                    DefI->getType()->isPointerTy())
+                       ? static_cast<Value *>(
+                             Constant::getNullValue(DefI->getType()))
+                       : static_cast<Value *>(
+                             UndefValue::get(DefI->getType())));
+        BridgePhi->addIncoming(B0Default, B0);
         BridgePhi->addIncoming(DefI, B1);
 
         // Replace all outside-B1 uses (except TakePhi / BridgePhi) so
@@ -2063,9 +2084,9 @@ static bool tryMeldOpaqueTailElseIfPair(
       BranchInst::Create(DecisionGate, B1);
       TailBB->replacePhiUsesWith(B1, DecisionGate);
 
-      // Emit merged body of (Arm0, Arm1) into MergeGate under IsLeftPhi.
+      // Emit merged body of (Arm0, Arm1) into MergeGate under IsLeftCond.
       BasicBlock *ExitBB = nullptr;
-      bool Emitted = Melder.emitMergedBlockBody(Plan, IsLeftPhi, MergeGate,
+      bool Emitted = Melder.emitMergedBlockBody(Plan, IsLeftCond, MergeGate,
                                                 JoinBB, MapL, MapR, ExitBB);
       assert(Emitted && "emitMergedBlockBody failed for opaque-tail else-if!");
       (void)Emitted;
@@ -2085,7 +2106,7 @@ static bool tryMeldOpaqueTailElseIfPair(
         if (MapR.count(V1))
           V1 = MapR[V1];
         Value *MergedV = DDGB2BMelder::createCleanSelect(
-            IsLeftPhi, V0, V1, ExitBld, "mw.elseif.phi", &SelectCache);
+            IsLeftCond, V0, V1, ExitBld, "mw.elseif.phi", &SelectCache);
         PN.removeIncomingValue(Arm0, /*DeletePHIIfEmpty=*/false);
         PN.removeIncomingValue(Arm1, /*DeletePHIIfEmpty=*/false);
         PN.addIncoming(MergedV, ExitBB);
