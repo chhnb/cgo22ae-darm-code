@@ -843,31 +843,28 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
   Function *F = Pat.EntryBB->getParent();
   LLVMContext &Ctx = F->getContext();
 
-  // Protect hot-loop occupancy from cold-prologue multi-way hoisting/merging.
-  // Multi-way hoisting extends dispatch conditions and arm live ranges across
-  // Pat.EntryBB; skip cold (LoopDepth==0) patterns when that threatens the
-  // kernel's hot-loop occupancy tier.
-  if (!ForceMerging &&
+  // Protect hot-loop occupancy from cold-prologue multi-way dispatch hoisting.
+  // Per-pair arm merging is already guarded by DDGB2BMelder::planBlockPair's
+  // exact live-range occupancy model (PeakVGPRNew vs PeakVGPROrig). Here we
+  // only need to check the non-i1 divergent VGPRs introduced by hoisting
+  // multi-block ladder dispatch computations (DispatchBBs[1..]) into EntryBB;
+  // a single-block SwitchInst (DispatchBBs.size() == 1) hoists 0 VGPRs.
+  if (!ForceMerging && Pat.DispatchBBs.size() > 1 &&
       DDGB2BMelder::isColdPathInHotLoopKernel(Pat.EntryBB, &LI)) {
     const DataLayout &DL = F->getParent()->getDataLayout();
-    int EstExtraVGPR = static_cast<int>(Pat.DispatchBBs.size());
-    for (const auto &Arm : Pat.Arms) {
-      if (!Arm.LeafBB)
-        continue;
-      int ArmVGPR = 0;
-      for (BasicBlock *ArmBB : Arm.RegionBlocks) {
-        for (const Instruction &Inst : *ArmBB) {
-          if (Inst.isTerminator() || Inst.getType()->isVoidTy())
-            continue;
-          if (GPUDA && GPUDA->isUniform(Inst))
-            continue;
-          ArmVGPR += DDGB2BMelder::getVGPRSlots(Inst.getType(), DL);
-        }
+    int EstHoistVGPR = 0;
+    for (unsigned D = 1; D < Pat.DispatchBBs.size(); ++D) {
+      for (const Instruction &Inst : *Pat.DispatchBBs[D]) {
+        if (Inst.isTerminator() || Inst.getType()->isVoidTy())
+          continue;
+        if (GPUDA && GPUDA->isUniform(Inst))
+          continue;
+        EstHoistVGPR += DDGB2BMelder::getVGPRSlots(Inst.getType(), DL);
       }
-      EstExtraVGPR = std::max(EstExtraVGPR, ArmVGPR);
     }
-    if (DDGB2BMelder::shouldProtectColdPathOccupancy(
-            Pat.EntryBB, EstExtraVGPR, 0, &DT, &LI, GPUDA, CachedHotPeak)) {
+    if (EstHoistVGPR > 0 &&
+        DDGB2BMelder::shouldProtectColdPathOccupancy(
+            Pat.EntryBB, EstHoistVGPR, 0, &DT, &LI, GPUDA, CachedHotPeak)) {
       INFO << "MultiWayMelder: skipping cold-path pattern at %"
            << Pat.EntryBB->getName() << " to protect hot-loop occupancy\n";
       return false;

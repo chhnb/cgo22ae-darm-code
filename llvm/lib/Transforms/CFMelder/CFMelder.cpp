@@ -212,6 +212,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
   }
 
+  bool MainLoopChanged = false;
   do {
     LocalChange = false;
 
@@ -306,8 +307,27 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
 
     Changed |= LocalChange;
+    MainLoopChanged |= LocalChange;
 
   } while (LocalChange);
+
+  // If the main B2B/R2R/B2R loop transformed the CFG (e.g. R2R unified two
+  // outer SwitchInst regions), run a post-R2R MultiWayMelder sweep to fold any
+  // newly exposed or simplified multi-way patterns before pure-diamond
+  // flattening.
+  if (B2BMeldingMode == CFMelderB2BMode::DDG && MainLoopChanged) {
+    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging)) {
+      Changed = true;
+      if (!NoSimplifyCFGAfterMelding) {
+        if (simplifyFunction(F, TTI)) {
+          DT.recalculate(F);
+          PDT.recalculate(F);
+          LI.releaseMemory();
+          LI.analyze(DT);
+        }
+      }
+    }
+  }
 
   if (B2BMeldingMode == CFMelderB2BMode::DDG) {
     if (DDGB2BMelder::flattenDivergentPureDiamonds(F, DT, PDT, LI, TTI,
