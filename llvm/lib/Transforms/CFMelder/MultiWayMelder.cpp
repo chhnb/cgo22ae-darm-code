@@ -1869,6 +1869,255 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
   return true;
 }
 
+/// Recognize and meld two consecutive sibling `else-if` leaf arms sharing a
+/// common JoinBB when the remaining fallthrough (TailBB) is an arbitrary opaque
+/// region (e.g., a large downstream switch/loop/if-else chain).
+///
+///   B0: br c0 ? Arm0 : B1
+///   B1: <arbitrary test incl. loads> br c1 ? Arm1 : TailBB
+///   Arm0 -> JoinBB, Arm1 -> JoinBB
+///
+/// Transforms without hoisting B1's loads into:
+///   B0: br c0 ? MergeGate : B1
+///   B1: <unchanged> br c1 ? MergeGate : TailBB
+///   MergeGate: %isLeft = phi i1 [true, B0], [false, B1]
+///              <bridge PHIs for B1-defined values used in Arm1>
+///              <merged body of Arm0 & Arm1> -> JoinBB
+static bool tryMeldOpaqueTailElseIfPair(
+    BasicBlock *B0, DDGB2BMelder &Melder, const DominatorTree &DT,
+    const LoopInfo &LI, const GPUDivergenceAnalysis *GPUDA, bool ForceMerging,
+    SmallPtrSetImpl<BasicBlock *> &WaveTouchedBBs,
+    SmallPtrSetImpl<BasicBlock *> &VisitedEntries) {
+  auto *Br0 = dyn_cast<BranchInst>(B0->getTerminator());
+  if (!Br0 || !Br0->isConditional())
+    return false;
+  if (GPUDA && GPUDA->isUniform(*Br0))
+    return false;
+
+  Function *F = B0->getParent();
+  LLVMContext &Ctx = F->getContext();
+
+  auto checkLeafToJoin = [&](BasicBlock *Arm, BasicBlock *ExpectedPred,
+                             BasicBlock *&OutJoin) -> bool {
+    if (!Arm || Arm == ExpectedPred || Arm == B0)
+      return false;
+    if (Arm->getSinglePredecessor() != ExpectedPred)
+      return false;
+    if (!Arm->phis().empty())
+      return false;
+    auto *Term = dyn_cast<BranchInst>(Arm->getTerminator());
+    if (!Term || Term->isConditional())
+      return false;
+    if (Arm->size() <= 1)
+      return false; // trivial empty block
+    BasicBlock *Join = Term->getSuccessor(0);
+    if (!Join || Join == B0 || Join == ExpectedPred || Join == Arm)
+      return false;
+    // All outside uses of Arm defs must be PHINodes in Join.
+    for (Instruction &I : *Arm) {
+      for (User *U : I.users()) {
+        auto *UI = dyn_cast<Instruction>(U);
+        if (!UI)
+          return false;
+        if (UI->getParent() == Arm)
+          continue;
+        if (UI->getParent() != Join || !isa<PHINode>(UI))
+          return false;
+      }
+    }
+    OutJoin = Join;
+    return true;
+  };
+
+  for (unsigned Arm0Idx = 0; Arm0Idx < 2; ++Arm0Idx) {
+    BasicBlock *Arm0 = Br0->getSuccessor(Arm0Idx);
+    BasicBlock *B1 = Br0->getSuccessor(1 - Arm0Idx);
+    if (!Arm0 || !B1 || Arm0 == B1)
+      continue;
+    if (B1->getSinglePredecessor() != B0 || !B1->phis().empty())
+      continue;
+    auto *Br1 = dyn_cast<BranchInst>(B1->getTerminator());
+    if (!Br1 || !Br1->isConditional())
+      continue;
+
+    BasicBlock *Join0 = nullptr;
+    if (!checkLeafToJoin(Arm0, B0, Join0))
+      continue;
+
+    for (unsigned Arm1Idx = 0; Arm1Idx < 2; ++Arm1Idx) {
+      BasicBlock *Arm1 = Br1->getSuccessor(Arm1Idx);
+      BasicBlock *TailBB = Br1->getSuccessor(1 - Arm1Idx);
+      if (!Arm1 || !TailBB || Arm1 == TailBB || Arm1 == Arm0 ||
+          TailBB == Join0)
+        continue;
+
+      BasicBlock *Join1 = nullptr;
+      if (!checkLeafToJoin(Arm1, B1, Join1) || Join1 != Join0)
+        continue;
+      BasicBlock *JoinBB = Join0;
+
+      if (WaveTouchedBBs.count(B0) || WaveTouchedBBs.count(B1) ||
+          WaveTouchedBBs.count(Arm0) || WaveTouchedBBs.count(Arm1) ||
+          WaveTouchedBBs.count(JoinBB))
+        continue;
+
+      // Collect any B1-defined values used outside B1 (in Arm1, TailBB, or
+      // downstream) so they can be bridged cleanly via PHIs at DecisionGate.
+      SmallVector<Instruction *, 8> B1OutsideDefs;
+      unsigned B1Arm1Uses = 0;
+      for (Instruction &DefI : *B1) {
+        if (DefI.isTerminator() || DefI.getType()->isVoidTy())
+          continue;
+        bool UsedOutsideB1 = false;
+        bool UsedInArm1 = false;
+        for (User *U : DefI.users()) {
+          if (auto *UI = dyn_cast<Instruction>(U)) {
+            if (UI->getParent() != B1) {
+              UsedOutsideB1 = true;
+              if (UI->getParent() == Arm1)
+                UsedInArm1 = true;
+            }
+          }
+        }
+        if (UsedOutsideB1) {
+          B1OutsideDefs.push_back(&DefI);
+          if (UsedInArm1)
+            ++B1Arm1Uses;
+        }
+      }
+
+      // Plan-then-Commit GPU NetGain gate.
+      auto *DummyCond = ConstantInt::getTrue(Type::getInt1Ty(Ctx));
+      B2BPlan Plan = Melder.planBlockPair(Arm0, Arm1, B0, DummyCond);
+      double MinReqGain = 8.0 + static_cast<double>(B1Arm1Uses);
+      if (!ForceMerging &&
+          (!Plan.isProfitable() || Plan.Cost.NumMerged < 4 ||
+           Plan.Cost.getNetGain() < MinReqGain))
+        continue;
+
+      INFO << "MultiWayMelder: melding opaque-tail else-if pair (%"
+           << Arm0->getName() << ", %" << Arm1->getName()
+           << ") NetGain=" << Plan.Cost.getNetGain()
+           << ", merged=" << Plan.Cost.NumMerged << "\n";
+
+      // Emit a 100% structured SESE DecisionGate (zero cross-edges for AMDGPU
+      // StructurizeCFG):
+      //   B0 --(arm0)--> DecisionGate
+      //   B0 --(not0)--> B1 --(uncond)--> DecisionGate
+      //   DecisionGate: br i1 %take, label %MergeGate, label %TailBB
+      Value *TakeArm1Cond = Br1->getCondition();
+      if (Arm1Idx == 1) {
+        if (!DDGB2BMelder::stripNotCondition(TakeArm1Cond)) {
+          IRBuilder<> B1Bld(Br1);
+          TakeArm1Cond = B1Bld.CreateNot(TakeArm1Cond, "mw.elseif.not1");
+        }
+      }
+
+      BasicBlock *DecisionGate =
+          BasicBlock::Create(Ctx, "mw.elseif.gate", F, TailBB);
+      PHINode *TakePhi = PHINode::Create(Type::getInt1Ty(Ctx), 2,
+                                         "mw.elseif.take", DecisionGate);
+      TakePhi->addIncoming(ConstantInt::getTrue(Ctx), B0);
+      TakePhi->addIncoming(TakeArm1Cond, B1);
+
+      PHINode *IsLeftPhi = PHINode::Create(Type::getInt1Ty(Ctx), 2,
+                                           "mw.elseif.isleft", DecisionGate);
+      IsLeftPhi->addIncoming(ConstantInt::getTrue(Ctx), B0);
+      IsLeftPhi->addIncoming(ConstantInt::getFalse(Ctx), B1);
+
+      DenseMap<Value *, Value *> MapL, MapR;
+      for (Instruction *DefI : B1OutsideDefs) {
+        PHINode *BridgePhi = PHINode::Create(DefI->getType(), 2,
+                                             "mw.elseif.b1", DecisionGate);
+        Value *SafeDefault =
+            (DefI->getType()->isIntOrIntVectorTy() ||
+             DefI->getType()->isFPOrFPVectorTy() ||
+             DefI->getType()->isPointerTy())
+                ? static_cast<Value *>(Constant::getNullValue(DefI->getType()))
+                : static_cast<Value *>(UndefValue::get(DefI->getType()));
+        BridgePhi->addIncoming(SafeDefault, B0);
+        BridgePhi->addIncoming(DefI, B1);
+
+        // Replace all outside-B1 uses (except TakePhi / BridgePhi) so
+        // TailBB and downstream blocks use the dominating BridgePhi.
+        SmallVector<Use *, 16> UsesToRewrite;
+        for (Use &U : DefI->uses()) {
+          if (auto *UI = dyn_cast<Instruction>(U.getUser())) {
+            if (UI->getParent() != B1 && UI != TakePhi && UI != BridgePhi &&
+                UI->getParent() != Arm1)
+              UsesToRewrite.push_back(&U);
+          }
+        }
+        for (Use *U : UsesToRewrite)
+          U->set(BridgePhi);
+        MapR[DefI] = BridgePhi;
+      }
+
+      BasicBlock *MergeGate =
+          BasicBlock::Create(Ctx, "mw.elseif", F, JoinBB);
+      BranchInst::Create(MergeGate, TailBB, TakePhi, DecisionGate);
+
+      // Rewire B0 -> DecisionGate, B1 -> DecisionGate (uncond), and TailBB PHIs.
+      Br0->setSuccessor(Arm0Idx, DecisionGate);
+      Br1->eraseFromParent();
+      BranchInst::Create(DecisionGate, B1);
+      TailBB->replacePhiUsesWith(B1, DecisionGate);
+
+      // Emit merged body of (Arm0, Arm1) into MergeGate under IsLeftPhi.
+      BasicBlock *ExitBB = nullptr;
+      bool Emitted = Melder.emitMergedBlockBody(Plan, IsLeftPhi, MergeGate,
+                                                JoinBB, MapL, MapR, ExitBB);
+      assert(Emitted && "emitMergedBlockBody failed for opaque-tail else-if!");
+      (void)Emitted;
+
+      // Update JoinBB PHIs to select between Arm0 and Arm1 incoming values.
+      IRBuilder<> ExitBld(ExitBB);
+      DDGB2BMelder::CleanSelectCache SelectCache;
+      for (PHINode &PN : JoinBB->phis()) {
+        int Idx0 = PN.getBasicBlockIndex(Arm0);
+        int Idx1 = PN.getBasicBlockIndex(Arm1);
+        if (Idx0 < 0 || Idx1 < 0)
+          continue;
+        Value *V0 = PN.getIncomingValue(Idx0);
+        Value *V1 = PN.getIncomingValue(Idx1);
+        if (MapL.count(V0))
+          V0 = MapL[V0];
+        if (MapR.count(V1))
+          V1 = MapR[V1];
+        Value *MergedV = DDGB2BMelder::createCleanSelect(
+            IsLeftPhi, V0, V1, ExitBld, "mw.elseif.phi", &SelectCache);
+        PN.removeIncomingValue(Arm0, /*DeletePHIIfEmpty=*/false);
+        PN.removeIncomingValue(Arm1, /*DeletePHIIfEmpty=*/false);
+        PN.addIncoming(MergedV, ExitBB);
+      }
+      ExitBld.CreateBr(JoinBB);
+
+      // Erase old Arm0 and Arm1 blocks.
+      for (BasicBlock *DeadBB : {Arm0, Arm1}) {
+        if (DeadBB->getTerminator())
+          DeadBB->getTerminator()->eraseFromParent();
+        while (!DeadBB->empty()) {
+          Instruction &I = DeadBB->back();
+          if (!I.use_empty())
+            I.replaceAllUsesWith(UndefValue::get(I.getType()));
+          I.eraseFromParent();
+        }
+        DeadBB->eraseFromParent();
+        VisitedEntries.erase(DeadBB);
+        WaveTouchedBBs.insert(DeadBB);
+      }
+
+      VisitedEntries.insert(B0);
+      WaveTouchedBBs.insert(B0);
+      WaveTouchedBBs.insert(B1);
+      WaveTouchedBBs.insert(TailBB);
+      WaveTouchedBBs.insert(JoinBB);
+      return true;
+    }
+  }
+  return false;
+}
+
 } // end anonymous namespace
 
 bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
@@ -1907,8 +2156,15 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       MultiWayPattern Pat;
       bool Found = recognizeSwitch(BB, PDT, Pat) ||
                    recognizeLadder(BB, PDT, Pat);
-      if (!Found)
+      if (!Found) {
+        if (tryMeldOpaqueTailElseIfPair(BB, Melder, DT, LI, GPUDA.get(),
+                                        ForceMerging, WaveTouchedBBs,
+                                        VisitedEntries)) {
+          AnyChanged = true;
+          LocalChanged = true;
+        }
         continue;
+      }
 
       // Ensure this pattern's footprint is strictly disjoint from all patterns
       // already mutated in the current wave so DT/PDT/LI/GPUDA queries remain

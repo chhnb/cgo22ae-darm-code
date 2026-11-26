@@ -346,7 +346,31 @@ void RegionMelder::fixOperends() {
       if (isa<BranchInst>(L))
         setOperendsForBr(dyn_cast<BranchInst>(L), dyn_cast<BranchInst>(R),
                          dyn_cast<BranchInst>(MergedI));
-      else
+      else if (isa<SwitchInst>(L)) {
+        auto *LeftSw = cast<SwitchInst>(L);
+        auto *RightSw = cast<SwitchInst>(R);
+        auto *MergedSw = cast<SwitchInst>(MergedI);
+        assert(ExitBlockL && LeftSw->getParent() != ExitBlockL &&
+               "SwitchInst must be strictly inside the merged region");
+        Value *LeftCond = LeftSw->getCondition();
+        Value *RightCond = RightSw->getCondition();
+        if (OrigToMergedValues.count(LeftCond))
+          LeftCond = OrigToMergedValues[LeftCond];
+        if (OrigToMergedValues.count(RightCond))
+          RightCond = OrigToMergedValues[RightCond];
+        Value *MergedCond = LeftCond;
+        if (LeftCond != RightCond) {
+          IRBuilder<> Builder(MergedSw);
+          if (B2BMeldingMode == CFMelderB2BMode::DDG)
+            MergedCond = DDGB2BMelder::createCleanSelect(
+                MA.getDivergentCondition(), LeftCond, RightCond, Builder,
+                "r2r.sw.sel");
+          else
+            MergedCond = Builder.CreateSelect(MA.getDivergentCondition(),
+                                              LeftCond, RightCond);
+        }
+        MergedSw->setCondition(MergedCond);
+      } else
         setOperends(LeftI, RightI, MergedI);
 
     } else {
@@ -698,6 +722,58 @@ Region *RegionMelder::getRegionToReplicate(BasicBlock *MatchedBlock,
 }
 
 
+static bool isSafeToReplicateRegion(Region *R, BasicBlock *ExpandedBlock,
+                                    const LoopInfo *LI) {
+  if (!R || !ExpandedBlock || !ExpandedBlock->getUniqueSuccessor())
+    return false;
+  BasicBlock *Entry = R->getEntry();
+  BasicBlock *Exit = R->getExit();
+  const Loop *EntryLoop = LI ? LI->getLoopFor(Entry) : nullptr;
+
+  // RegionReplicator only supports acyclic regions whose internal blocks all
+  // end in BranchInst. Replicating a loop or SwitchInst either crashes in
+  // replicateCFG/concretizeBranchConditions or turns a loop latch into an
+  // unconditional infinite loop.
+  DenseMap<BasicBlock *, unsigned> Color; // 0=unvisited, 1=visiting, 2=done
+  for (BasicBlock *BB : R->blocks()) {
+    if (!isa<BranchInst>(BB->getTerminator()))
+      return false;
+    if (LI && LI->getLoopFor(BB) != EntryLoop)
+      return false;
+    Color[BB] = 0;
+  }
+
+  // Explicit DFS cycle check inside R->blocks() (catches irreducible cycles
+  // and works even when LoopInfo is null).
+  SmallVector<std::pair<BasicBlock *, succ_iterator>, 16> Stack;
+  for (BasicBlock *StartBB : R->blocks()) {
+    if (Color[StartBB] != 0)
+      continue;
+    Color[StartBB] = 1;
+    Stack.push_back({StartBB, succ_begin(StartBB)});
+    while (!Stack.empty()) {
+      BasicBlock *Curr = Stack.back().first;
+      succ_iterator &It = Stack.back().second;
+      if (It == succ_end(Curr)) {
+        Color[Curr] = 2;
+        Stack.pop_back();
+        continue;
+      }
+      BasicBlock *Succ = *It++;
+      if (Succ == Exit || !R->contains(Succ))
+        continue;
+      unsigned C = Color.lookup(Succ);
+      if (C == 1)
+        return false; // internal cycle
+      if (C == 0) {
+        Color[Succ] = 1;
+        Stack.push_back({Succ, succ_begin(Succ)});
+      }
+    }
+  }
+  return true;
+}
+
 bool RegionMelder::merge(unsigned Index) {
   // Reset per-merge state so a RegionMelder instance is clean on every call.
   SelectCache.clear();
@@ -809,17 +885,21 @@ bool RegionMelder::merge(unsigned Index) {
       BasicBlock *RightPathEntry =
           MA.getDivergentBlock()->getTerminator()->getSuccessor(1);
 
+      BasicBlock *ExpandedBlock = nullptr;
       BasicBlock *MatchedBlock = nullptr;
       Region *RToRep = nullptr;
       if (MA.getPDT()->dominates(Left, LeftPathEntry)) {
+        ExpandedBlock = Left;
         MatchedBlock = Right;
         RToRep = getRegionToReplicate(MatchedBlock, RightPathEntry);
       } else {
+        ExpandedBlock = Right;
         MatchedBlock = Left;
         RToRep = getRegionToReplicate(MatchedBlock, LeftPathEntry);
       }
-      if (!RToRep) {
-        INFO << "DDG-B2R skipped: could not locate valid region to replicate\n";
+      if (!isSafeToReplicateRegion(RToRep, ExpandedBlock, LI)) {
+        INFO << "DDG-B2R skipped: region to replicate is invalid, cyclic, or "
+                "contains non-branch terminators\n";
         return false;
       }
 
@@ -921,8 +1001,11 @@ bool RegionMelder::merge(unsigned Index) {
       MatchedBlock = Left;
       RToReplicate = getRegionToReplicate(MatchedBlock, LeftPathEntry);
     }
-    if (!RToReplicate)
+    if (!isSafeToReplicateRegion(RToReplicate, ExpandedBlock, LI)) {
+      INFO << "B2R skipped: region to replicate is invalid, cyclic, or "
+              "contains non-branch terminators\n";
       return false;
+    }
 
     // simplify the replicated region
     BasicBlock *ExitToReplicate = RToReplicate->getExit();

@@ -315,21 +315,31 @@ void RegionReplicator::addPhiNodes(BasicBlock *ExpandedBlock,
     }
   }
 
-  SmallSet<Instruction *, 32> WorkList(InstrsWithOutsideUses);
+  // Iterated dominance frontier PHI placement, bounded per original definition
+  // and stopped at ReplicatedRegion->getExit() so cycles/exits can never loop.
+  BasicBlock *RegionExit = ReplicatedRegion->getExit();
+  for (Instruction *OrigI : InstrsWithOutsideUses) {
+    SmallPtrSet<BasicBlock *, 16> PlacedBBs;
+    SmallVector<Instruction *, 16> WorkList;
+    WorkList.push_back(OrigI);
 
-  while (!WorkList.empty()) {
-    Instruction *I = *WorkList.begin();
-    WorkList.erase(I);
+    while (!WorkList.empty()) {
+      Instruction *I = WorkList.pop_back_val();
+      if (I->getParent() == RegionExit)
+        continue;
 
-    // add phi nodes in DF for this instruction
-    auto It = DF.find(I->getParent());
+      // add phi nodes in DF for this instruction
+      auto It = DF.find(I->getParent());
+      if (It == DF.end())
+        continue;
 
-    assert(It != DF.end() &&
-           "Exapanded block does not have a DF within the replicated region!");
+      for (auto *BB : It->second) {
+        // add a phi node only if DF is within the replicated region (or its exit)
+        if (!(ReplicatedRegion->contains(BB) || RegionExit == BB))
+          continue;
+        if (!PlacedBBs.insert(BB).second)
+          continue;
 
-    for (auto *BB : It->second) {
-      // add a phi node only if DF is within the replicated region
-      if (ReplicatedRegion->contains(BB) || ReplicatedRegion->getExit() == BB) {
         PHINode *NewPHI =
             PHINode::Create(I->getType(), 0, "rr.phi", &*BB->begin());
         for (auto PredIt = pred_begin(BB); PredIt != pred_end(BB); ++PredIt) {
@@ -352,8 +362,9 @@ void RegionReplicator::addPhiNodes(BasicBlock *ExpandedBlock,
         for (Instruction *User : UsersToModify) {
           User->replaceUsesOfWith(I, NewPHI);
         }
-        // this phi must be furthur processed using its DF
-        WorkList.insert(NewPHI);
+        // Propagate further only while still inside the replicated region
+        if (BB != RegionExit)
+          WorkList.push_back(NewPHI);
       }
     }
   }

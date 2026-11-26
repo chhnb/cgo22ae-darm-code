@@ -93,6 +93,32 @@ bool RegionComparator::compare() {
   DenseSet<BasicBlock *> BestFlips;
   double BestScore = -1.0;
 
+  // Helper: check if two terminators are structurally compatible for R2R
+  // melding (either matching BranchInsts or SwitchInsts with identical case
+  // types and identical case values in order).
+  auto terminatorsCompatible = [](Instruction *T1, Instruction *T2) -> bool {
+    if (T1->getOpcode() != T2->getOpcode() ||
+        T1->getNumSuccessors() != T2->getNumSuccessors())
+      return false;
+    if (isa<BranchInst>(T1))
+      return true;
+    auto *S1 = dyn_cast<SwitchInst>(T1);
+    auto *S2 = dyn_cast<SwitchInst>(T2);
+    if (!S1 || !S2)
+      return false;
+    if (S1->getCondition()->getType() != S2->getCondition()->getType() ||
+        S1->getNumCases() != S2->getNumCases())
+      return false;
+    auto It1 = S1->case_begin(), End1 = S1->case_end();
+    auto It2 = S2->case_begin();
+    for (; It1 != End1; ++It1, ++It2) {
+      if (It1->getCaseValue() != It2->getCaseValue() ||
+          It1->getSuccessorIndex() != It2->getSuccessorIndex())
+        return false;
+    }
+    return true;
+  };
+
   {
     DenseMap<BasicBlock *, int> Lab1, Lab2;
     DenseMap<BasicBlock *, BasicBlock *> UnflippedMap;
@@ -113,8 +139,7 @@ bool RegionComparator::compare() {
       }
       Instruction *T1 = B1->getTerminator();
       Instruction *T2 = B2->getTerminator();
-      if (T1->getOpcode() != T2->getOpcode() || !isa<BranchInst>(T1) ||
-          T1->getNumSuccessors() != T2->getNumSuccessors()) {
+      if (!terminatorsCompatible(T1, T2)) {
         UnflippedOk = false;
         break;
       }
@@ -181,11 +206,9 @@ bool RegionComparator::compare() {
 
           Instruction *T1 = B1->getTerminator();
           Instruction *T2 = B2->getTerminator();
-          if (T1->getOpcode() != T2->getOpcode() || !isa<BranchInst>(T1))
+          if (!terminatorsCompatible(T1, T2))
             return;
           unsigned NumSuccs = T1->getNumSuccessors();
-          if (NumSuccs != T2->getNumSuccessors())
-            return;
 
           int Id = static_cast<int>(Lab1.size());
           Lab1[B1] = Id;
