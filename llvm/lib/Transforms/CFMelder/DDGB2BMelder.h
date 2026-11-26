@@ -174,6 +174,18 @@ public:
   /// Returns true if IR was transformed.
   bool emitCanonicalDiamond(const B2BPlan &Plan);
 
+  /// Emit ultra-clean 3-state IR for merging a single pair of blocks
+  /// (Plan.LeftBB and Plan.RightBB) under Cond (true -> LeftBB, false -> RightBB)
+  /// into pre-created TargetBB, using and updating cross-block value maps
+  /// MapL / MapR. Leaves OutExitBB without a terminator so callers (both
+  /// single-BB and multi-block region-arm melding) can attach the appropriate
+  /// outgoing branch and PHI updates.
+  bool emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
+                           BasicBlock *TargetBB, BasicBlock *InsertBeforeBB,
+                           DenseMap<Value *, Value *> &MapL,
+                           DenseMap<Value *, Value *> &MapR,
+                           BasicBlock *&OutExitBB);
+
   /// Emit ultra-clean 3-state IR for merging two single-successor leaf blocks
   /// (Plan.LeftBB and Plan.RightBB) that both jump to JoinBB under Cond
   /// (true -> LeftBB, false -> RightBB). Updates JoinBB PHIs and returns the

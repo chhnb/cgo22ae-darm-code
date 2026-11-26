@@ -2586,25 +2586,21 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
   return true;
 }
 
-bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
-                                         BasicBlock *JoinBB,
-                                         BasicBlock *&OutEntryBB,
-                                         BasicBlock *&OutExitBB) {
-  if (!JoinBB || !Cond || !Plan.LeftBB || !Plan.RightBB)
+bool DDGB2BMelder::emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
+                                       BasicBlock *TargetBB,
+                                       BasicBlock *InsertBeforeBB,
+                                       DenseMap<Value *, Value *> &MapL,
+                                       DenseMap<Value *, Value *> &MapR,
+                                       BasicBlock *&OutExitBB) {
+  if (!TargetBB || !InsertBeforeBB || !Cond || !Plan.LeftBB || !Plan.RightBB)
     return false;
 
-  BasicBlock *LeftBB = Plan.LeftBB;
-  BasicBlock *RightBB = Plan.RightBB;
-  Function *F = JoinBB->getParent();
+  Function *F = TargetBB->getParent();
   LLVMContext &Ctx = F->getContext();
+  BasicBlock *CurBB = TargetBB;
 
-  BasicBlock *CurBB = BasicBlock::Create(Ctx, "mw.shared", F, JoinBB);
-  OutEntryBB = CurBB;
-
-  DenseMap<Value *, Value *> MapL;
-  DenseMap<Value *, Value *> MapR;
-
-  auto resolveVal = [](Value *V, const DenseMap<Value *, Value *> &Map) -> Value * {
+  auto resolveVal = [](Value *V,
+                       const DenseMap<Value *, Value *> &Map) -> Value * {
     auto It = Map.find(V);
     return (It != Map.end()) ? It->second : V;
   };
@@ -2700,7 +2696,8 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
         continue;
       }
 
-      BasicBlock *SegJoin = BasicBlock::Create(Ctx, "mw.join", F, JoinBB);
+      BasicBlock *SegJoin =
+          BasicBlock::Create(Ctx, "mw.join", F, InsertBeforeBB);
       BasicBlock *ThenBB =
           HasL ? BasicBlock::Create(Ctx, "mw.then", F, SegJoin) : SegJoin;
       BasicBlock *ElseBB =
@@ -2762,7 +2759,39 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
     }
   }
 
+  OutExitBB = CurBB;
+  return true;
+}
+
+bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
+                                         BasicBlock *JoinBB,
+                                         BasicBlock *&OutEntryBB,
+                                         BasicBlock *&OutExitBB) {
+  if (!JoinBB || !Cond || !Plan.LeftBB || !Plan.RightBB)
+    return false;
+
+  BasicBlock *LeftBB = Plan.LeftBB;
+  BasicBlock *RightBB = Plan.RightBB;
+  Function *F = JoinBB->getParent();
+  LLVMContext &Ctx = F->getContext();
+
+  BasicBlock *EntryBB = BasicBlock::Create(Ctx, "mw.shared", F, JoinBB);
+  OutEntryBB = EntryBB;
+
+  DenseMap<Value *, Value *> MapL;
+  DenseMap<Value *, Value *> MapR;
+  BasicBlock *CurBB = nullptr;
+  if (!emitMergedBlockBody(Plan, Cond, EntryBB, JoinBB, MapL, MapR, CurBB))
+    return false;
+
+  auto resolveVal = [](Value *V,
+                       const DenseMap<Value *, Value *> &Map) -> Value * {
+    auto It = Map.find(V);
+    return (It != Map.end()) ? It->second : V;
+  };
+
   IRBuilder<> EndBuilder(CurBB);
+  CleanSelectCache EndSelectCache;
   for (PHINode &PN : JoinBB->phis()) {
     int IdxL = PN.getBasicBlockIndex(LeftBB);
     int IdxR = PN.getBasicBlockIndex(RightBB);
@@ -2774,7 +2803,8 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
     Value *ResR = (IdxR >= 0) ? resolveVal(PN.getIncomingValue(IdxR), MapR)
                               : UndefValue::get(PN.getType());
 
-    Value *MergedVal = getOrCreateSelect(ResL, ResR, EndBuilder);
+    Value *MergedVal = createCleanSelect(Cond, ResL, ResR, EndBuilder, "mw.sel",
+                                         &EndSelectCache);
 
     if (IdxL >= 0 && IdxR >= 0) {
       if (IdxL > IdxR) {

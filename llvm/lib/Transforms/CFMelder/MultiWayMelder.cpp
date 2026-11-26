@@ -16,6 +16,7 @@
 #include "llvm/Support/Format.h"
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 
 #define DEBUG_TYPE "cfmelder"
@@ -40,11 +41,17 @@ static cl::opt<unsigned> MultiWayMaxArms(
     "darm-multiway-max-arms", cl::init(32), cl::Hidden,
     cl::desc("Maximum number of arms in a single multi-way branch pattern"));
 
+static cl::opt<unsigned> MultiWayMaxRegionArmBlocks(
+    "darm-multiway-max-region-arm-blocks", cl::init(8), cl::Hidden,
+    cl::desc("Maximum basic blocks in an acyclic SESE region arm for "
+             "isomorphic multi-way merging"));
+
 namespace {
 
 struct MultiWayArm {
-  BasicBlock *LeafBB = nullptr;          // Dedicated leaf BB (or nullptr if direct edge)
+  BasicBlock *LeafBB = nullptr;          // Entry BB of arm (or nullptr if direct edge)
   BasicBlock *ParentDispatchBB = nullptr; // Dispatch BB that jumps to this arm
+  SmallVector<BasicBlock *, 8> RegionBlocks; // Topological order; empty if direct edge
   SmallVector<ConstantInt *, 4> SwitchCases;
   bool IsSwitchDefault = false;
 };
@@ -69,7 +76,8 @@ struct MultiWayPattern {
 struct Cluster {
   BasicBlock *EntryBB = nullptr;
   BasicBlock *ExitBB = nullptr;
-  bool IsSingleBB = true;
+  SmallVector<BasicBlock *, 8> RegionBlocks; // Clean topological blocks when CanMerge
+  bool CanMerge = true;
   bool IsStub = false;
   SmallVector<unsigned, 16> ArmIndices; // Sorted original arm indices
   unsigned MinArmIdx = 0;
@@ -78,6 +86,9 @@ struct Cluster {
   Value *Pred = nullptr; // Exact disjoint i1 predicate (populated on demand)
   SmallVector<ConstantInt *, 8> SwitchCases;
   bool HasSwitchDefault = false;
+
+  bool isSingleBB() const { return CanMerge && RegionBlocks.size() == 1; }
+  bool isMultiBlockRegion() const { return CanMerge && RegionBlocks.size() >= 2; }
 };
 
 /// Check if an intermediate dispatch block contains only pure, safe-to-hoist
@@ -140,6 +151,244 @@ static bool isValidLeafArm(BasicBlock *Cand, BasicBlock *ExpectedPred,
       return false;
     }
   }
+  return true;
+}
+
+/// Extract a valid acyclic single-entry SESE arm region rooted at Cand whose
+/// only external exit is JoinBB (with at most MultiWayMaxRegionArmBlocks
+/// blocks). A 1-block result is identical to isValidLeafArm.
+static bool extractValidArmRegion(BasicBlock *Cand, BasicBlock *ExpectedPred,
+                                  BasicBlock *JoinBB,
+                                  SmallVectorImpl<BasicBlock *> &OutBlocks,
+                                  bool AllowMultipleEdgesFromPred = false) {
+  OutBlocks.clear();
+  if (!Cand || Cand == JoinBB || Cand->hasAddressTaken())
+    return false;
+  if (AllowMultipleEdgesFromPred) {
+    if (Cand->getUniquePredecessor() != ExpectedPred)
+      return false;
+  } else {
+    if (Cand->getSinglePredecessor() != ExpectedPred)
+      return false;
+  }
+  if (isa<PHINode>(Cand->begin()))
+    return false;
+
+  // Fast path: single leaf BB jumping directly to JoinBB.
+  if (auto *BI = dyn_cast<BranchInst>(Cand->getTerminator())) {
+    if (BI->isUnconditional() && BI->getSuccessor(0) == JoinBB) {
+      if (!isValidLeafArm(Cand, ExpectedPred, JoinBB,
+                          AllowMultipleEdgesFromPred))
+        return false;
+      OutBlocks.push_back(Cand);
+      return true;
+    }
+  }
+
+  unsigned MaxBlocks = MultiWayMaxRegionArmBlocks.getValue();
+  if (MaxBlocks < 2)
+    return false;
+
+  SmallPtrSet<BasicBlock *, 16> RegionSet;
+  SmallVector<BasicBlock *, 16> BFS;
+  RegionSet.insert(Cand);
+  BFS.push_back(Cand);
+
+  for (unsigned Idx = 0; Idx < BFS.size(); ++Idx) {
+    BasicBlock *BB = BFS[Idx];
+    if (BB->hasAddressTaken())
+      return false;
+    auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!BI)
+      return false;
+    if (BI->isConditional() && BI->getSuccessor(0) == BI->getSuccessor(1))
+      return false;
+    for (unsigned S = 0; S < BI->getNumSuccessors(); ++S) {
+      BasicBlock *Succ = BI->getSuccessor(S);
+      if (Succ == JoinBB)
+        continue;
+      if (Succ == Cand)
+        return false; // Backedge to entry -> cyclic
+      if (RegionSet.insert(Succ).second) {
+        if (RegionSet.size() > MaxBlocks)
+          return false;
+        BFS.push_back(Succ);
+      }
+    }
+  }
+
+  // Verify closed predecessors and compute topological order via Kahn's algorithm.
+  DenseMap<BasicBlock *, unsigned> InDeg;
+  for (BasicBlock *BB : BFS) {
+    if (BB == Cand) {
+      for (BasicBlock *Pred : predecessors(BB)) {
+        if (RegionSet.count(Pred))
+          return false;
+      }
+      InDeg[BB] = 0;
+      continue;
+    }
+    unsigned Deg = 0;
+    for (BasicBlock *Pred : predecessors(BB)) {
+      if (!RegionSet.count(Pred))
+        return false; // External entry into interior block
+      ++Deg;
+    }
+    if (Deg == 0)
+      return false;
+    InDeg[BB] = Deg;
+  }
+
+  SmallVector<BasicBlock *, 16> Topo;
+  Topo.push_back(Cand);
+  for (unsigned Idx = 0; Idx < Topo.size(); ++Idx) {
+    BasicBlock *BB = Topo[Idx];
+    auto *BI = cast<BranchInst>(BB->getTerminator());
+    for (unsigned S = 0; S < BI->getNumSuccessors(); ++S) {
+      BasicBlock *Succ = BI->getSuccessor(S);
+      if (Succ == JoinBB)
+        continue;
+      auto It = InDeg.find(Succ);
+      if (It != InDeg.end() && It->second > 0) {
+        if (--It->second == 0)
+          Topo.push_back(Succ);
+      }
+    }
+  }
+  if (Topo.size() != BFS.size())
+    return false; // Contains an internal cycle
+
+  // Verify no token types and no SSA uses escaping outside RegionSet except
+  // PHINodes in JoinBB.
+  for (BasicBlock *BB : Topo) {
+    for (Instruction &I : *BB) {
+      if (I.isTerminator())
+        continue;
+      if (I.getType()->isTokenTy())
+        return false;
+      for (User *U : I.users()) {
+        auto *UI = dyn_cast<Instruction>(U);
+        if (!UI)
+          return false;
+        if (RegionSet.count(UI->getParent()))
+          continue;
+        if (UI->getParent() == JoinBB && isa<PHINode>(UI))
+          continue;
+        return false;
+      }
+    }
+  }
+
+  OutBlocks.assign(Topo.begin(), Topo.end());
+  return true;
+}
+
+/// Check if two multi-block acyclic SESE region arms (in topological order)
+/// are structurally isomorphic (allowing conditional branch polarity flips).
+/// Populates MatchedB[i] (the block in B corresponding to BlocksA[i]) and
+/// FlipB[i] (whether B's conditional branch at i is polarity-flipped vs A).
+static bool matchIsomorphicRegions(const SmallVectorImpl<BasicBlock *> &BlocksA,
+                                   const SmallVectorImpl<BasicBlock *> &BlocksB,
+                                   BasicBlock *JoinBB,
+                                   SmallVectorImpl<BasicBlock *> &MatchedB,
+                                   SmallVectorImpl<bool> &FlipB) {
+  unsigned M = BlocksA.size();
+  if (M < 2 || M != BlocksB.size())
+    return false;
+
+  DenseMap<BasicBlock *, unsigned> IdxA;
+  for (unsigned I = 0; I < M; ++I)
+    IdxA[BlocksA[I]] = I;
+
+  SmallVector<BasicBlock *, 8> CurMapB(M, nullptr);
+  SmallVector<bool, 8> CurFlip(M, false);
+  SmallPtrSet<BasicBlock *, 16> UsedB;
+  unsigned Budget = 32;
+
+  std::function<bool(unsigned)> dfs = [&](unsigned I) -> bool {
+    if (I == M)
+      return true;
+    if (Budget == 0)
+      return false;
+    BasicBlock *BA = BlocksA[I];
+    BasicBlock *BB = CurMapB[I];
+    if (!BB)
+      return false;
+    auto *TermA = dyn_cast<BranchInst>(BA->getTerminator());
+    auto *TermB = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!TermA || !TermB ||
+        TermA->getNumSuccessors() != TermB->getNumSuccessors())
+      return false;
+
+    auto tryAssign = [&](BasicBlock *SA, BasicBlock *SB,
+                         SmallVectorImpl<unsigned> &Added) -> bool {
+      if (SA == JoinBB || SB == JoinBB)
+        return SA == JoinBB && SB == JoinBB;
+      auto It = IdxA.find(SA);
+      if (It == IdxA.end())
+        return false;
+      unsigned TargetIdx = It->second;
+      if (CurMapB[TargetIdx] != nullptr)
+        return CurMapB[TargetIdx] == SB;
+      if (UsedB.count(SB))
+        return false;
+      CurMapB[TargetIdx] = SB;
+      UsedB.insert(SB);
+      Added.push_back(TargetIdx);
+      return true;
+    };
+
+    auto rollback = [&](const SmallVectorImpl<unsigned> &Added) {
+      for (unsigned K : Added) {
+        UsedB.erase(CurMapB[K]);
+        CurMapB[K] = nullptr;
+      }
+    };
+
+    if (TermA->isUnconditional()) {
+      SmallVector<unsigned, 2> Added;
+      if (!tryAssign(TermA->getSuccessor(0), TermB->getSuccessor(0), Added)) {
+        rollback(Added);
+        return false;
+      }
+      CurFlip[I] = false;
+      if (dfs(I + 1))
+        return true;
+      rollback(Added);
+      return false;
+    }
+
+    // Conditional branch: try unflipped first, then flipped.
+    for (int FlipMode = 0; FlipMode < 2; ++FlipMode) {
+      if (Budget == 0)
+        return false;
+      --Budget;
+      bool DoFlip = (FlipMode == 1);
+      BasicBlock *SB0 = TermB->getSuccessor(DoFlip ? 1 : 0);
+      BasicBlock *SB1 = TermB->getSuccessor(DoFlip ? 0 : 1);
+      SmallVector<unsigned, 2> Added;
+      if (tryAssign(TermA->getSuccessor(0), SB0, Added) &&
+          tryAssign(TermA->getSuccessor(1), SB1, Added)) {
+        CurFlip[I] = DoFlip;
+        if (dfs(I + 1))
+          return true;
+      }
+      rollback(Added);
+    }
+    return false;
+  };
+
+  CurMapB[0] = BlocksB[0];
+  UsedB.insert(BlocksB[0]);
+  if (!dfs(0))
+    return false;
+
+  for (unsigned I = 0; I < M; ++I)
+    if (!CurMapB[I])
+      return false;
+
+  MatchedB.assign(CurMapB.begin(), CurMapB.end());
+  FlipB.assign(CurFlip.begin(), CurFlip.end());
   return true;
 }
 
@@ -321,8 +570,9 @@ static bool recognizeLadder(BasicBlock *EntryBB, PostDominatorTree &PDT,
           BasicBlock *OtherSucc =
               (PredBI->getSuccessor(0) == EntryBB) ? PredBI->getSuccessor(1)
                                                    : PredBI->getSuccessor(0);
+          SmallVector<BasicBlock *, 8> TmpBlocks;
           if (OtherSucc == JoinBB ||
-              isValidLeafArm(OtherSucc, SinglePred, JoinBB))
+              extractValidArmRegion(OtherSucc, SinglePred, JoinBB, TmpBlocks))
             return false;
         }
       }
@@ -336,6 +586,17 @@ static bool recognizeLadder(BasicBlock *EntryBB, PostDominatorTree &PDT,
 
   BasicBlock *CurBB = EntryBB;
   SmallPtrSet<BasicBlock *, 16> SeenDispatch;
+
+  auto isValidNextDispatch = [&](BasicBlock *Next, BasicBlock *Pred) -> bool {
+    if (!Next || Next == JoinBB || SeenDispatch.count(Next))
+      return false;
+    if (Next->getSinglePredecessor() != Pred)
+      return false;
+    if (!isPureDispatchBlock(Next))
+      return false;
+    auto *NBI = dyn_cast<BranchInst>(Next->getTerminator());
+    return NBI && NBI->isConditional();
+  };
 
   while (CurBB && Out.Arms.size() < MultiWayMaxArms) {
     if (!SeenDispatch.insert(CurBB).second)
@@ -351,55 +612,81 @@ static bool recognizeLadder(BasicBlock *EntryBB, PostDominatorTree &PDT,
     if (S0 == S1)
       return false;
 
-    bool S0IsArm = (S0 == JoinBB) || isValidLeafArm(S0, CurBB, JoinBB);
-    bool S1IsArm = (S1 == JoinBB) || isValidLeafArm(S1, CurBB, JoinBB);
+    bool S0IsLeaf = (S0 == JoinBB) || isValidLeafArm(S0, CurBB, JoinBB);
+    bool S1IsLeaf = (S1 == JoinBB) || isValidLeafArm(S1, CurBB, JoinBB);
 
-    if (S0IsArm && S1IsArm) {
+    auto makeArm = [&](BasicBlock *Entry,
+                       const SmallVectorImpl<BasicBlock *> &RegBlocks) {
+      MultiWayArm A;
+      A.LeafBB = (Entry == JoinBB) ? nullptr : Entry;
+      A.ParentDispatchBB = CurBB;
+      if (Entry != JoinBB) {
+        if (!RegBlocks.empty())
+          A.RegionBlocks.assign(RegBlocks.begin(), RegBlocks.end());
+        else
+          A.RegionBlocks.push_back(Entry);
+      }
+      return A;
+    };
+
+    SmallVector<BasicBlock *, 8> EmptyReg;
+    if (S0IsLeaf && S1IsLeaf) {
       // Bottom of the ladder!
       Out.DispatchBBs.push_back(CurBB);
       Out.TakeLeftRawCond.push_back(CurBI->getCondition());
       Out.TakeLeftOnTrue.push_back(true);
-
-      MultiWayArm A0, A1;
-      A0.LeafBB = (S0 == JoinBB) ? nullptr : S0;
-      A0.ParentDispatchBB = CurBB;
-      A1.LeafBB = (S1 == JoinBB) ? nullptr : S1;
-      A1.ParentDispatchBB = CurBB;
-      Out.Arms.push_back(std::move(A0));
-      Out.Arms.push_back(std::move(A1));
+      Out.Arms.push_back(makeArm(S0, EmptyReg));
+      Out.Arms.push_back(makeArm(S1, EmptyReg));
       break;
     }
 
-    // One side must be an arm, the other side must be the next pure dispatch BB
-    auto isValidNextDispatch = [&](BasicBlock *Next) -> bool {
-      if (!Next || Next == JoinBB || SeenDispatch.count(Next))
-        return false;
-      if (Next->getSinglePredecessor() != CurBB)
-        return false;
-      if (!isPureDispatchBlock(Next))
-        return false;
-      auto *NBI = dyn_cast<BranchInst>(Next->getTerminator());
-      return NBI && NBI->isConditional();
-    };
+    bool S0IsDisp = isValidNextDispatch(S0, CurBB);
+    bool S1IsDisp = isValidNextDispatch(S1, CurBB);
 
-    if (S0IsArm && isValidNextDispatch(S1)) {
+    if (S0IsLeaf && S1IsDisp) {
       Out.DispatchBBs.push_back(CurBB);
       Out.TakeLeftRawCond.push_back(CurBI->getCondition());
       Out.TakeLeftOnTrue.push_back(true);
-      MultiWayArm A;
-      A.LeafBB = (S0 == JoinBB) ? nullptr : S0;
-      A.ParentDispatchBB = CurBB;
-      Out.Arms.push_back(std::move(A));
+      Out.Arms.push_back(makeArm(S0, EmptyReg));
       CurBB = S1;
-    } else if (S1IsArm && isValidNextDispatch(S0)) {
+      continue;
+    }
+    if (S1IsLeaf && S0IsDisp) {
       Out.DispatchBBs.push_back(CurBB);
       Out.TakeLeftRawCond.push_back(CurBI->getCondition());
       Out.TakeLeftOnTrue.push_back(false);
-      MultiWayArm A;
-      A.LeafBB = (S1 == JoinBB) ? nullptr : S1;
-      A.ParentDispatchBB = CurBB;
-      Out.Arms.push_back(std::move(A));
+      Out.Arms.push_back(makeArm(S1, EmptyReg));
       CurBB = S0;
+      continue;
+    }
+
+    // Check multi-block acyclic SESE region arms (preferring pure dispatch
+    // descent whenever one side is a pure dispatch block).
+    SmallVector<BasicBlock *, 8> Reg0, Reg1;
+    bool S0IsReg = !S0IsLeaf && !S0IsDisp &&
+                   extractValidArmRegion(S0, CurBB, JoinBB, Reg0);
+    bool S1IsReg = !S1IsLeaf && !S1IsDisp &&
+                   extractValidArmRegion(S1, CurBB, JoinBB, Reg1);
+
+    if (S0IsReg && S1IsDisp) {
+      Out.DispatchBBs.push_back(CurBB);
+      Out.TakeLeftRawCond.push_back(CurBI->getCondition());
+      Out.TakeLeftOnTrue.push_back(true);
+      Out.Arms.push_back(makeArm(S0, Reg0));
+      CurBB = S1;
+    } else if (S1IsReg && S0IsDisp) {
+      Out.DispatchBBs.push_back(CurBB);
+      Out.TakeLeftRawCond.push_back(CurBI->getCondition());
+      Out.TakeLeftOnTrue.push_back(false);
+      Out.Arms.push_back(makeArm(S1, Reg1));
+      CurBB = S0;
+    } else if ((S0IsLeaf || S0IsReg) && (S1IsLeaf || S1IsReg)) {
+      Out.DispatchBBs.push_back(CurBB);
+      Out.TakeLeftRawCond.push_back(CurBI->getCondition());
+      Out.TakeLeftOnTrue.push_back(true);
+      Out.Arms.push_back(makeArm(S0, Reg0));
+      Out.Arms.push_back(makeArm(S1, Reg1));
+      break;
     } else {
       return false;
     }
@@ -408,14 +695,16 @@ static bool recognizeLadder(BasicBlock *EntryBB, PostDominatorTree &PDT,
   if (Out.Arms.size() < 3 || Out.Arms.size() > MultiWayMaxArms)
     return false;
 
-  // Ensure no two arms share the same non-null LeafBB, and check that
-  // JoinBB does not have multiple direct edges from the SAME dispatch block.
-  SmallPtrSet<BasicBlock *, 16> SeenLeaves;
+  // Ensure no two arms share any block, and check that JoinBB does not have
+  // multiple direct edges from the SAME dispatch block.
+  SmallPtrSet<BasicBlock *, 32> SeenArmBlocks;
   SmallPtrSet<BasicBlock *, 16> DirectDispatchToJoin;
   for (const auto &A : Out.Arms) {
     if (A.LeafBB) {
-      if (!SeenLeaves.insert(A.LeafBB).second)
-        return false;
+      for (BasicBlock *BB : A.RegionBlocks) {
+        if (!SeenArmBlocks.insert(BB).second)
+          return false;
+      }
     } else {
       if (!DirectDispatchToJoin.insert(A.ParentDispatchBB).second)
         return false;
@@ -463,18 +752,26 @@ static bool recognizeSwitch(BasicBlock *EntryBB, PostDominatorTree &PDT,
 
   // Group switch cases by distinct destination block (preserving deterministic order)
   DenseMap<BasicBlock *, unsigned> DestToArm;
+  SmallPtrSet<BasicBlock *, 32> SeenArmBlocks;
   auto getOrAddArm = [&](BasicBlock *Dest) -> int {
     auto It = DestToArm.find(Dest);
     if (It != DestToArm.end())
       return static_cast<int>(It->second);
-    if (Dest != JoinBB &&
-        !isValidLeafArm(Dest, EntryBB, JoinBB,
-                        /*AllowMultipleEdgesFromPred=*/true))
-      return -1;
+    SmallVector<BasicBlock *, 8> RegBlocks;
+    if (Dest != JoinBB) {
+      if (!extractValidArmRegion(Dest, EntryBB, JoinBB, RegBlocks,
+                                 /*AllowMultipleEdgesFromPred=*/true))
+        return -1;
+      for (BasicBlock *BB : RegBlocks) {
+        if (!SeenArmBlocks.insert(BB).second)
+          return -1;
+      }
+    }
     unsigned Idx = Out.Arms.size();
     MultiWayArm Arm;
     Arm.LeafBB = (Dest == JoinBB) ? nullptr : Dest;
     Arm.ParentDispatchBB = EntryBB;
+    Arm.RegionBlocks.assign(RegBlocks.begin(), RegBlocks.end());
     Out.Arms.push_back(std::move(Arm));
     DestToArm[Dest] = Idx;
     return static_cast<int>(Idx);
@@ -558,12 +855,14 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       if (!Arm.LeafBB)
         continue;
       int ArmVGPR = 0;
-      for (const Instruction &Inst : *Arm.LeafBB) {
-        if (Inst.isTerminator() || Inst.getType()->isVoidTy())
-          continue;
-        if (GPUDA && GPUDA->isUniform(Inst))
-          continue;
-        ArmVGPR += DDGB2BMelder::getVGPRSlots(Inst.getType(), DL);
+      for (BasicBlock *ArmBB : Arm.RegionBlocks) {
+        for (const Instruction &Inst : *ArmBB) {
+          if (Inst.isTerminator() || Inst.getType()->isVoidTy())
+            continue;
+          if (GPUDA && GPUDA->isUniform(Inst))
+            continue;
+          ArmVGPR += DDGB2BMelder::getVGPRSlots(Inst.getType(), DL);
+        }
       }
       EstExtraVGPR = std::max(EstExtraVGPR, ArmVGPR);
     }
@@ -581,7 +880,110 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
   MultiWayOrderMode Mode = MultiWayMode.getValue();
   const DataLayout &DL = F->getParent()->getDataLayout();
 
+  struct RegionMergePlan {
+    bool Valid = false;
+    double NetGain = -1e9;
+    SmallVector<BasicBlock *, 8> MatchedB;
+    SmallVector<bool, 8> FlipB;
+    SmallVector<B2BPlan, 8> BlockPlans;
+  };
+
+  auto planRegionArmPair = [&](const SmallVectorImpl<BasicBlock *> &BlocksA,
+                               const SmallVectorImpl<BasicBlock *> &BlocksB,
+                               Value *CondVal) -> RegionMergePlan {
+    RegionMergePlan RP;
+    if (BlocksA.size() < 2 || BlocksA.size() != BlocksB.size())
+      return RP;
+    if (!matchIsomorphicRegions(BlocksA, BlocksB, Pat.JoinBB, RP.MatchedB,
+                                RP.FlipB))
+      return RP;
+
+    unsigned M = BlocksA.size();
+    RP.BlockPlans.reserve(M);
+    unsigned TotalMerged = 0;
+    double SumBlockGain = 0.0;
+    double ExtraSelectCost = 0.0;
+
+    for (unsigned K = 0; K < M; ++K) {
+      BasicBlock *BA = BlocksA[K];
+      BasicBlock *BB = RP.MatchedB[K];
+      B2BPlan BP = Melder.planBlockPair(BA, BB, Pat.EntryBB, CondVal,
+                                        /*ExplicitMergeBB=*/nullptr);
+      if (BP.Cost.NumBranch1Way + BP.Cost.NumBranch2Way > 1)
+        return RP;
+      TotalMerged += BP.Cost.NumMerged;
+      SumBlockGain += BP.Cost.getNetGain();
+
+      // Track merged instruction pairs in this block to avoid overcharging
+      // JoinBB PHI selects or branch condition selects on already-unified vals.
+      DenseSet<std::pair<const Value *, const Value *>> MergedPairs;
+      for (const auto &Seg : BP.Segments) {
+        if (Seg.IsBranch)
+          continue;
+        for (const auto &St : Seg.SharedSteps) {
+          if (St.StepKind == B2BStep::MERGE)
+            MergedPairs.insert({St.LeftI, St.RightI});
+        }
+      }
+
+      auto *TermA = cast<BranchInst>(BA->getTerminator());
+      auto *TermB = cast<BranchInst>(BB->getTerminator());
+      if (TermA->isConditional()) {
+        Value *CA = TermA->getCondition();
+        Value *CB = TermB->getCondition();
+        if (RP.FlipB[K] || (CA != CB && !MergedPairs.count({CA, CB})))
+          ExtraSelectCost += 0.5;
+      }
+
+      bool ExitsToJoin = false;
+      for (unsigned S = 0; S < TermA->getNumSuccessors(); ++S) {
+        if (TermA->getSuccessor(S) == Pat.JoinBB) {
+          ExitsToJoin = true;
+          break;
+        }
+      }
+      if (ExitsToJoin) {
+        for (PHINode &PN : Pat.JoinBB->phis()) {
+          if (PN.getType()->isTokenTy())
+            return RP;
+          int IdxA = PN.getBasicBlockIndex(BA);
+          int IdxB = PN.getBasicBlockIndex(BB);
+          if (IdxA >= 0 && IdxB >= 0) {
+            Value *VA = PN.getIncomingValue(IdxA);
+            Value *VB = PN.getIncomingValue(IdxB);
+            if (VA != VB && !MergedPairs.count({VA, VB})) {
+              int Slots =
+                  std::max(1, DDGB2BMelder::getVGPRSlots(PN.getType(), DL));
+              ExtraSelectCost += static_cast<double>(Slots);
+            }
+          }
+        }
+      }
+
+      RP.BlockPlans.push_back(std::move(BP));
+    }
+
+    if (TotalMerged == 0)
+      return RP;
+    // Credit 7.0 once for eliminating one outer 2-way divergent branch arm.
+    RP.NetGain = SumBlockGain + 7.0 - ExtraSelectCost;
+    RP.Valid = (RP.NetGain >= 1.0);
+    return RP;
+  };
+
   auto isPairProfitablePreCheck = [&](unsigned I, unsigned J) -> bool {
+    unsigned SizeI = Pat.Arms[I].RegionBlocks.size();
+    unsigned SizeJ = Pat.Arms[J].RegionBlocks.size();
+
+    if (SizeI >= 2 || SizeJ >= 2) {
+      if (SizeI != SizeJ)
+        return false;
+      RegionMergePlan RP = planRegionArmPair(Pat.Arms[I].RegionBlocks,
+                                             Pat.Arms[J].RegionBlocks,
+                                             dummyCond);
+      return RP.Valid;
+    }
+
     if (Pat.Arms[I].LeafBB && Pat.Arms[J].LeafBB) {
       B2BPlan P = Melder.planBlockPair(Pat.Arms[I].LeafBB, Pat.Arms[J].LeafBB,
                                        Pat.EntryBB, dummyCond, Pat.JoinBB);
@@ -792,8 +1194,10 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
   for (unsigned I = 0; I < N; ++I) {
     Cluster C;
     if (Pat.Arms[I].LeafBB) {
-      C.EntryBB = Pat.Arms[I].LeafBB;
-      C.ExitBB = Pat.Arms[I].LeafBB;
+      C.RegionBlocks.assign(Pat.Arms[I].RegionBlocks.begin(),
+                            Pat.Arms[I].RegionBlocks.end());
+      C.EntryBB = C.RegionBlocks.front();
+      C.ExitBB = C.RegionBlocks.back();
       C.IsStub = false;
     } else {
       BasicBlock *Stub =
@@ -819,9 +1223,10 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       }
       C.EntryBB = Stub;
       C.ExitBB = Stub;
+      C.RegionBlocks.push_back(Stub);
       C.IsStub = true;
     }
-    C.IsSingleBB = true;
+    C.CanMerge = true;
     C.ArmIndices.push_back(I);
     C.MinArmIdx = I;
     C.MaxArmIdx = I;
@@ -883,24 +1288,8 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
     return getClusterPred(A);
   };
 
-  // Helper to merge two clusters A and B and produce a new merged Cluster.
-  auto commitClusterMerge = [&](Cluster &A, Cluster &B,
-                                const B2BPlan &Plan, Value *Cond,
-                                Cluster &OutC) -> bool {
-    BasicBlock *NewEntry = nullptr, *NewExit = nullptr;
-    if (!Melder.emitMergedClusterPair(Plan, Cond, Pat.JoinBB, NewEntry,
-                                      NewExit))
-      return false;
-    Melder.markFreshDivergentBlock(NewEntry);
-    Melder.markFreshDivergentBlock(NewExit);
-
-    BlocksToEraseLater.push_back(A.EntryBB);
-    BlocksToEraseLater.push_back(B.EntryBB);
-
-    OutC = Cluster();
-    OutC.EntryBB = NewEntry;
-    OutC.ExitBB = NewExit;
-    OutC.IsSingleBB = (NewEntry == NewExit);
+  auto finalizeClusterMeta = [&](const Cluster &A, const Cluster &B,
+                                 Cluster &OutC) {
     OutC.IsStub = false;
     OutC.ArmIndices.append(A.ArmIndices.begin(), A.ArmIndices.end());
     OutC.ArmIndices.append(B.ArmIndices.begin(), B.ArmIndices.end());
@@ -921,6 +1310,212 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       setEntryInsertPoint(Bld);
       OutC.Pred = trackPred(Bld.CreateOr(A.Pred, B.Pred, "mw.cl.or"));
     }
+  };
+
+  // Helper to merge two single-BB clusters A and B and produce a new Cluster.
+  auto commitClusterMerge = [&](Cluster &A, Cluster &B,
+                                const B2BPlan &Plan, Value *Cond,
+                                Cluster &OutC) -> bool {
+    BasicBlock *NewEntry = nullptr, *NewExit = nullptr;
+    if (!Melder.emitMergedClusterPair(Plan, Cond, Pat.JoinBB, NewEntry,
+                                      NewExit))
+      return false;
+    Melder.markFreshDivergentBlock(NewEntry);
+    Melder.markFreshDivergentBlock(NewExit);
+
+    BlocksToEraseLater.push_back(A.EntryBB);
+    BlocksToEraseLater.push_back(B.EntryBB);
+
+    OutC = Cluster();
+    OutC.EntryBB = NewEntry;
+    OutC.ExitBB = NewExit;
+    OutC.CanMerge = (NewEntry == NewExit);
+    if (OutC.CanMerge)
+      OutC.RegionBlocks.push_back(NewEntry);
+    finalizeClusterMeta(A, B, OutC);
+    return true;
+  };
+
+  // Helper to merge two isomorphic multi-block SESE region clusters A and B.
+  auto commitRegionClusterMerge = [&](Cluster &A, Cluster &B,
+                                      const RegionMergePlan &RPlan,
+                                      Value *Cond, Cluster &OutC) -> bool {
+    unsigned M = A.RegionBlocks.size();
+    if (!RPlan.Valid || M < 2 || RPlan.MatchedB.size() != M ||
+        RPlan.BlockPlans.size() != M)
+      return false;
+
+    DenseMap<BasicBlock *, unsigned> IdxA, IdxB;
+    for (unsigned K = 0; K < M; ++K) {
+      IdxA[A.RegionBlocks[K]] = K;
+      IdxB[RPlan.MatchedB[K]] = K;
+    }
+
+    SmallVector<BasicBlock *, 8> NewEntries(M, nullptr);
+    SmallVector<BasicBlock *, 8> NewExits(M, nullptr);
+    for (unsigned K = 0; K < M; ++K) {
+      NewEntries[K] = BasicBlock::Create(Ctx, "mw.reg.bb", F, Pat.JoinBB);
+      Melder.markFreshDivergentBlock(NewEntries[K]);
+    }
+
+    DenseMap<Value *, Value *> MapL, MapR;
+    auto resolveVal = [](Value *V,
+                         const DenseMap<Value *, Value *> &Map) -> Value * {
+      auto It = Map.find(V);
+      return (It != Map.end()) ? It->second : V;
+    };
+
+    bool AllClean = true;
+    for (unsigned K = 0; K < M; ++K) {
+      BasicBlock *BA = A.RegionBlocks[K];
+      BasicBlock *BB = RPlan.MatchedB[K];
+      BasicBlock *InsertBefore = (K + 1 < M) ? NewEntries[K + 1] : Pat.JoinBB;
+
+      // Materialize any internal PHINodes (e.g. diamond merge block) in
+      // NewEntries[K] using already-finished topological predecessors < K.
+      if (isa<PHINode>(BA->begin()) || isa<PHINode>(BB->begin())) {
+        IRBuilder<> PB(NewEntries[K]);
+        SmallVector<PHINode *, 4> EmittedAPhis;
+        for (PHINode &PN : BA->phis()) {
+          PHINode *NewPN = PB.CreatePHI(PN.getType(), PN.getNumIncomingValues(),
+                                        PN.getName() + ".mw");
+          for (unsigned P = 0; P < PN.getNumIncomingValues(); ++P) {
+            unsigned PredIdx = IdxA[PN.getIncomingBlock(P)];
+            NewPN->addIncoming(resolveVal(PN.getIncomingValue(P), MapL),
+                               NewExits[PredIdx]);
+          }
+          MapL[&PN] = NewPN;
+          EmittedAPhis.push_back(NewPN);
+        }
+        for (PHINode &PN : BB->phis()) {
+          // Reuse an identical already-emitted A-PHI if all incoming values
+          // and predecessors match (common when predecessor blocks merged).
+          PHINode *Reuse = nullptr;
+          for (PHINode *Cand : EmittedAPhis) {
+            if (Cand->getType() != PN.getType() ||
+                Cand->getNumIncomingValues() != PN.getNumIncomingValues())
+              continue;
+            bool AllMatch = true;
+            for (unsigned P = 0; P < PN.getNumIncomingValues(); ++P) {
+              unsigned PredIdx = IdxB[PN.getIncomingBlock(P)];
+              Value *RV = resolveVal(PN.getIncomingValue(P), MapR);
+              int CIdx = Cand->getBasicBlockIndex(NewExits[PredIdx]);
+              if (CIdx < 0 || Cand->getIncomingValue(CIdx) != RV) {
+                AllMatch = false;
+                break;
+              }
+            }
+            if (AllMatch) {
+              Reuse = Cand;
+              break;
+            }
+          }
+          if (Reuse) {
+            MapR[&PN] = Reuse;
+            continue;
+          }
+          PHINode *NewPN = PB.CreatePHI(PN.getType(), PN.getNumIncomingValues(),
+                                        PN.getName() + ".mw");
+          for (unsigned P = 0; P < PN.getNumIncomingValues(); ++P) {
+            unsigned PredIdx = IdxB[PN.getIncomingBlock(P)];
+            NewPN->addIncoming(resolveVal(PN.getIncomingValue(P), MapR),
+                               NewExits[PredIdx]);
+          }
+          MapR[&PN] = NewPN;
+        }
+      }
+
+      BasicBlock *ExitK = nullptr;
+      if (!Melder.emitMergedBlockBody(RPlan.BlockPlans[K], Cond, NewEntries[K],
+                                      InsertBefore, MapL, MapR, ExitK))
+        return false;
+      NewExits[K] = ExitK;
+      Melder.markFreshDivergentBlock(ExitK);
+      if (ExitK != NewEntries[K])
+        AllClean = false;
+
+      auto *TermA = cast<BranchInst>(BA->getTerminator());
+      auto *TermB = cast<BranchInst>(BB->getTerminator());
+
+      // Update JoinBB PHINodes if block K has an outgoing edge to JoinBB
+      // (inserting any needed selects at ExitK BEFORE emitting its terminator).
+      bool ExitsToJoin = false;
+      for (unsigned S = 0; S < TermA->getNumSuccessors(); ++S) {
+        if (TermA->getSuccessor(S) == Pat.JoinBB) {
+          ExitsToJoin = true;
+          break;
+        }
+      }
+      IRBuilder<> EndB(ExitK);
+      DDGB2BMelder::CleanSelectCache EndCache;
+      if (ExitsToJoin) {
+        for (PHINode &PN : Pat.JoinBB->phis()) {
+          int IA = PN.getBasicBlockIndex(BA);
+          int IB = PN.getBasicBlockIndex(BB);
+          if (IA < 0 && IB < 0)
+            continue;
+          Value *RL = (IA >= 0) ? resolveVal(PN.getIncomingValue(IA), MapL)
+                                : UndefValue::get(PN.getType());
+          Value *RR = (IB >= 0) ? resolveVal(PN.getIncomingValue(IB), MapR)
+                                : UndefValue::get(PN.getType());
+          Value *MV = DDGB2BMelder::createCleanSelect(Cond, RL, RR, EndB,
+                                                      "mw.phi.sel", &EndCache);
+          if (IA >= 0 && IB >= 0) {
+            if (IA > IB) {
+              PN.removeIncomingValue(IA, false);
+              PN.removeIncomingValue(IB, false);
+            } else {
+              PN.removeIncomingValue(IB, false);
+              PN.removeIncomingValue(IA, false);
+            }
+          } else if (IA >= 0) {
+            PN.removeIncomingValue(IA, false);
+          } else {
+            PN.removeIncomingValue(IB, false);
+          }
+          PN.addIncoming(MV, ExitK);
+        }
+      }
+
+      auto mapTarget = [&](BasicBlock *OrigSucc) -> BasicBlock * {
+        return (OrigSucc == Pat.JoinBB) ? Pat.JoinBB
+                                        : NewEntries[IdxA[OrigSucc]];
+      };
+
+      if (TermA->isUnconditional()) {
+        EndB.CreateBr(mapTarget(TermA->getSuccessor(0)));
+      } else {
+        Value *CA = resolveVal(TermA->getCondition(), MapL);
+        Value *CB = resolveVal(TermB->getCondition(), MapR);
+        if (RPlan.FlipB[K]) {
+          Value *Unwrapped = CB;
+          if (DDGB2BMelder::stripNotCondition(Unwrapped))
+            CB = Unwrapped;
+          else
+            CB = EndB.CreateNot(CB, "mw.br.not");
+        }
+        Value *MergedCond = DDGB2BMelder::createCleanSelect(
+            Cond, CA, CB, EndB, "mw.br.sel", &EndCache);
+        DDGB2BMelder::createCleanCondBranch(
+            MergedCond, mapTarget(TermA->getSuccessor(0)),
+            mapTarget(TermA->getSuccessor(1)), ExitK);
+      }
+    }
+
+    for (BasicBlock *OldBB : A.RegionBlocks)
+      BlocksToEraseLater.push_back(OldBB);
+    for (BasicBlock *OldBB : B.RegionBlocks)
+      BlocksToEraseLater.push_back(OldBB);
+
+    Melder.invalidateCaches();
+
+    OutC = Cluster();
+    OutC.EntryBB = NewEntries.front();
+    OutC.ExitBB = NewExits.back();
+    OutC.CanMerge = AllClean;
+    if (AllClean)
+      OutC.RegionBlocks.assign(NewEntries.begin(), NewEntries.end());
+    finalizeClusterMeta(A, B, OutC);
     return true;
   };
 
@@ -931,19 +1526,30 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
     while (Clusters.size() >= 2) {
       unsigned RIdx = Clusters.size() - 1;
       unsigned LIdx = Clusters.size() - 2;
-      if (!Clusters[LIdx].IsSingleBB || !Clusters[RIdx].IsSingleBB)
+      bool BothSingle =
+          Clusters[LIdx].isSingleBB() && Clusters[RIdx].isSingleBB();
+      bool BothRegion = Clusters[LIdx].isMultiBlockRegion() &&
+                        Clusters[RIdx].isMultiBlockRegion();
+      if (!BothSingle && !BothRegion)
         break;
       bool SwapAB = false;
       Value *Cond = getMergeCondition(Clusters[LIdx], Clusters[RIdx], SwapAB);
       Cluster &LeftC = SwapAB ? Clusters[RIdx] : Clusters[LIdx];
       Cluster &RightC = SwapAB ? Clusters[LIdx] : Clusters[RIdx];
-      B2BPlan Plan = Melder.planBlockPair(LeftC.EntryBB, RightC.EntryBB,
-                                          Pat.EntryBB, Cond, Pat.JoinBB);
-      if (!Plan.isProfitable())
-        break;
       Cluster Merged;
-      if (!commitClusterMerge(LeftC, RightC, Plan, Cond, Merged))
-        break;
+      if (BothSingle) {
+        B2BPlan Plan = Melder.planBlockPair(LeftC.EntryBB, RightC.EntryBB,
+                                            Pat.EntryBB, Cond, Pat.JoinBB);
+        if (!Plan.isProfitable() ||
+            !commitClusterMerge(LeftC, RightC, Plan, Cond, Merged))
+          break;
+      } else {
+        RegionMergePlan RP = planRegionArmPair(LeftC.RegionBlocks,
+                                               RightC.RegionBlocks, Cond);
+        if (!RP.Valid ||
+            !commitRegionClusterMerge(LeftC, RightC, RP, Cond, Merged))
+          break;
+      }
       Clusters.pop_back();
       Clusters.back() = std::move(Merged);
       ++TotalMerges;
@@ -957,17 +1563,31 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       SmallVector<Cluster, 16> NextClusters;
       unsigned I = 0;
       while (I < Clusters.size()) {
-        if (I + 1 < Clusters.size() && Clusters[I].IsSingleBB &&
-            Clusters[I + 1].IsSingleBB) {
-          bool SwapAB = false;
-          Value *Cond = getMergeCondition(Clusters[I], Clusters[I + 1], SwapAB);
-          Cluster &LeftC = SwapAB ? Clusters[I + 1] : Clusters[I];
-          Cluster &RightC = SwapAB ? Clusters[I] : Clusters[I + 1];
-          B2BPlan Plan = Melder.planBlockPair(LeftC.EntryBB, RightC.EntryBB,
-                                              Pat.EntryBB, Cond, Pat.JoinBB);
-          if (Plan.isProfitable()) {
+        if (I + 1 < Clusters.size()) {
+          bool BothSingle =
+              Clusters[I].isSingleBB() && Clusters[I + 1].isSingleBB();
+          bool BothRegion = Clusters[I].isMultiBlockRegion() &&
+                            Clusters[I + 1].isMultiBlockRegion();
+          if (BothSingle || BothRegion) {
+            bool SwapAB = false;
+            Value *Cond =
+                getMergeCondition(Clusters[I], Clusters[I + 1], SwapAB);
+            Cluster &LeftC = SwapAB ? Clusters[I + 1] : Clusters[I];
+            Cluster &RightC = SwapAB ? Clusters[I] : Clusters[I + 1];
             Cluster Merged;
-            if (commitClusterMerge(LeftC, RightC, Plan, Cond, Merged)) {
+            bool OK = false;
+            if (BothSingle) {
+              B2BPlan Plan = Melder.planBlockPair(LeftC.EntryBB, RightC.EntryBB,
+                                                  Pat.EntryBB, Cond, Pat.JoinBB);
+              if (Plan.isProfitable())
+                OK = commitClusterMerge(LeftC, RightC, Plan, Cond, Merged);
+            } else {
+              RegionMergePlan RP = planRegionArmPair(LeftC.RegionBlocks,
+                                                     RightC.RegionBlocks, Cond);
+              if (RP.Valid)
+                OK = commitRegionClusterMerge(LeftC, RightC, RP, Cond, Merged);
+            }
+            if (OK) {
               NextClusters.push_back(std::move(Merged));
               RoundMerged = true;
               ++TotalMerges;
@@ -983,11 +1603,8 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
     }
   } else {
     // Auto: Cost-Guided Round-by-Round Maximum-Weight Matching + Early Stop!
-    // - On homogeneous monotonic ladders, the small contiguous tie-breaker
-    //   (+0.5) deterministically builds a zero-overhead balanced binary tree.
-    // - On heterogeneous multi-way branches (switches / mixed ladders),
-    //   high-NetGain semantically similar arms pair across non-adjacent
-    //   positions, and merging stops immediately when max NetGain < threshold.
+    // Supports both single-BB leaf clusters and isomorphic multi-block SESE
+    // region clusters seamlessly.
     bool RoundMerged = true;
     while (RoundMerged && Clusters.size() >= 2) {
       RoundMerged = false;
@@ -996,32 +1613,62 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       struct PairCand {
         unsigned A;
         unsigned B;
+        bool IsRegion;
         double Score;
         B2BPlan Plan;
+        RegionMergePlan RPlan;
       };
       SmallVector<PairCand, 32> Cands;
 
       for (unsigned A = 0; A < K; ++A) {
-        if (!Clusters[A].IsSingleBB)
+        if (!Clusters[A].CanMerge)
           continue;
         for (unsigned B = A + 1; B < K; ++B) {
-          if (!Clusters[B].IsSingleBB)
+          if (!Clusters[B].CanMerge)
             continue;
-          B2BPlan P = Melder.planBlockPair(Clusters[A].EntryBB,
-                                           Clusters[B].EntryBB, Pat.EntryBB,
-                                           dummyCond, Pat.JoinBB);
-          if (!P.isProfitable())
-            continue;
-          double Score = P.Cost.getNetGain();
-          // Prefer contiguous monotonic pairs on ties (saves predicate synthesis
-          // and naturally forms balanced binary trees on homogeneous ladders).
-          if (Pat.IsMonotonicLadder && Clusters[A].IsContiguous &&
-              Clusters[B].IsContiguous &&
-              (Clusters[A].MaxArmIdx + 1 == Clusters[B].MinArmIdx ||
-               Clusters[B].MaxArmIdx + 1 == Clusters[A].MinArmIdx)) {
-            Score += 0.5;
+          if (Clusters[A].isSingleBB() && Clusters[B].isSingleBB()) {
+            B2BPlan P = Melder.planBlockPair(Clusters[A].EntryBB,
+                                             Clusters[B].EntryBB, Pat.EntryBB,
+                                             dummyCond, Pat.JoinBB);
+            if (!P.isProfitable())
+              continue;
+            double Score = P.Cost.getNetGain();
+            if (Pat.IsMonotonicLadder && Clusters[A].IsContiguous &&
+                Clusters[B].IsContiguous &&
+                (Clusters[A].MaxArmIdx + 1 == Clusters[B].MinArmIdx ||
+                 Clusters[B].MaxArmIdx + 1 == Clusters[A].MinArmIdx)) {
+              Score += 0.5;
+            }
+            PairCand C;
+            C.A = A;
+            C.B = B;
+            C.IsRegion = false;
+            C.Score = Score;
+            C.Plan = std::move(P);
+            Cands.push_back(std::move(C));
+          } else if (Clusters[A].isMultiBlockRegion() &&
+                     Clusters[B].isMultiBlockRegion() &&
+                     Clusters[A].RegionBlocks.size() ==
+                         Clusters[B].RegionBlocks.size()) {
+            RegionMergePlan RP = planRegionArmPair(
+                Clusters[A].RegionBlocks, Clusters[B].RegionBlocks, dummyCond);
+            if (!RP.Valid)
+              continue;
+            double Score = RP.NetGain;
+            if (Pat.IsMonotonicLadder && Clusters[A].IsContiguous &&
+                Clusters[B].IsContiguous &&
+                (Clusters[A].MaxArmIdx + 1 == Clusters[B].MinArmIdx ||
+                 Clusters[B].MaxArmIdx + 1 == Clusters[A].MinArmIdx)) {
+              Score += 0.5;
+            }
+            PairCand C;
+            C.A = A;
+            C.B = B;
+            C.IsRegion = true;
+            C.Score = Score;
+            C.RPlan = std::move(RP);
+            Cands.push_back(std::move(C));
           }
-          Cands.push_back({A, B, Score, std::move(P)});
         }
       }
 
@@ -1032,8 +1679,6 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
                        [](const PairCand &X, const PairCand &Y) {
                          if (std::abs(X.Score - Y.Score) > 1e-6)
                            return X.Score > Y.Score;
-                         // Deterministic balanced pairing tie-breaker: prefer
-                         // even-aligned adjacent pairs (0,1), (2,3), ...
                          bool XEvenAdj = (X.A % 2 == 0 && X.B == X.A + 1);
                          bool YEvenAdj = (Y.A % 2 == 0 && Y.B == Y.A + 1);
                          if (XEvenAdj != YEvenAdj)
@@ -1053,14 +1698,23 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
         Cluster &LeftC = SwapAB ? Clusters[Cand.B] : Clusters[Cand.A];
         Cluster &RightC = SwapAB ? Clusters[Cand.A] : Clusters[Cand.B];
 
-        // If SwapAB, re-plan with (LeftC, RightC) so MapL/MapR match Cond polarity
-        B2BPlan FinalPlan =
-            SwapAB ? Melder.planBlockPair(LeftC.EntryBB, RightC.EntryBB,
-                                          Pat.EntryBB, Cond, Pat.JoinBB)
-                   : std::move(Cand.Plan);
-
         Cluster Merged;
-        if (commitClusterMerge(LeftC, RightC, FinalPlan, Cond, Merged)) {
+        bool OK = false;
+        if (!Cand.IsRegion) {
+          B2BPlan FinalPlan =
+              SwapAB ? Melder.planBlockPair(LeftC.EntryBB, RightC.EntryBB,
+                                            Pat.EntryBB, Cond, Pat.JoinBB)
+                     : std::move(Cand.Plan);
+          OK = commitClusterMerge(LeftC, RightC, FinalPlan, Cond, Merged);
+        } else {
+          RegionMergePlan FinalRP =
+              SwapAB ? planRegionArmPair(LeftC.RegionBlocks,
+                                         RightC.RegionBlocks, Cond)
+                     : std::move(Cand.RPlan);
+          OK = commitRegionClusterMerge(LeftC, RightC, FinalRP, Cond, Merged);
+        }
+
+        if (OK) {
           Matched[Cand.A] = true;
           Matched[Cand.B] = true;
           NextClusters.push_back(std::move(Merged));
@@ -1271,23 +1925,27 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       }
       if (!OverlapsWave) {
         for (const auto &Arm : Pat.Arms) {
-          if (Arm.LeafBB && WaveTouchedBBs.count(Arm.LeafBB)) {
-            OverlapsWave = true;
-            break;
+          for (BasicBlock *ArmBB : Arm.RegionBlocks) {
+            if (WaveTouchedBBs.count(ArmBB)) {
+              OverlapsWave = true;
+              break;
+            }
           }
+          if (OverlapsWave)
+            break;
         }
       }
       if (OverlapsWave)
         continue;
 
-      SmallVector<BasicBlock *, 16> PatFootprint;
+      SmallVector<BasicBlock *, 32> PatFootprint;
       PatFootprint.push_back(Pat.EntryBB);
       PatFootprint.push_back(Pat.JoinBB);
       for (BasicBlock *DB : Pat.DispatchBBs)
         PatFootprint.push_back(DB);
       for (const auto &Arm : Pat.Arms)
-        if (Arm.LeafBB)
-          PatFootprint.push_back(Arm.LeafBB);
+        for (BasicBlock *ArmBB : Arm.RegionBlocks)
+          PatFootprint.push_back(ArmBB);
 
       VisitedEntries.insert(BB);
       SmallPtrSet<BasicBlock *, 32> ErasedBBs;
