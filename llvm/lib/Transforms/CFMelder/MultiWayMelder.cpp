@@ -987,6 +987,12 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       return P.isProfitable();
     }
 
+    // Two empty direct-to-Join edges have zero instructions to merge; turning a
+    // short-circuit boolean ladder into eager MultiWay stubs + selects adds
+    // dispatch/select overhead without merging any divergent computation.
+    if (!Pat.Arms[I].LeafBB && !Pat.Arms[J].LeafBB)
+      return false;
+
     // At least one arm is a direct edge to JoinBB (would become an empty stub).
     BasicBlock *PredI = Pat.Arms[I].LeafBB ? Pat.Arms[I].LeafBB
                                            : Pat.Arms[I].ParentDispatchBB;
