@@ -962,9 +962,9 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
 
     if (TotalMerged == 0)
       return RP;
-    // Credit 7.0 once for eliminating one outer 2-way divergent branch arm.
-    RP.NetGain = SumBlockGain + 7.0 - ExtraSelectCost;
-    RP.Valid = (RP.NetGain >= 1.0);
+    // Credit CostSplit2Way once for eliminating one outer 2-way divergent arm.
+    RP.NetGain = SumBlockGain + DDGB2BMelder::getCostSplit2Way() - ExtraSelectCost;
+    RP.Valid = (RP.NetGain >= DDGB2BMelder::getMinNetGainThreshold());
     return RP;
   };
 
@@ -1001,7 +1001,7 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       if (IdxI >= 0 && IdxJ >= 0 &&
           PN.getIncomingValue(IdxI) != PN.getIncomingValue(IdxJ)) {
         int Slots = std::max(1, DDGB2BMelder::getVGPRSlots(PN.getType(), DL));
-        PhiSelCost += static_cast<double>(Slots);
+        PhiSelCost += DDGB2BMelder::getCostSelectUnit() * Slots;
       }
     }
 
@@ -1015,14 +1015,17 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
           continue;
         if (!Melder.shouldSpeculateUnmatched(&Inst))
           return false;
-        SpecCost += 0.25 * Melder.getInstructionBenefit(&Inst);
+        SpecCost += DDGB2BMelder::getCostSpecFactor() *
+                    Melder.getInstructionBenefit(&Inst);
         ++PureCount;
       }
       if (PureCount > 6)
         return false;
     }
-    // Eliminating 1 divergent 2-way split saves ~7.0 units; require NetGain >= 1.0
-    return (7.0 - PhiSelCost - SpecCost) >= 1.0;
+    // Eliminating 1 divergent 2-way split saves CostSplit2Way; require NetGain
+    // to clear MinNetGainThreshold.
+    return (DDGB2BMelder::getCostSplit2Way() - PhiSelCost - SpecCost) >=
+           DDGB2BMelder::getMinNetGainThreshold();
   };
 
   auto hasAnyProfitablePair = [&]() -> bool {
@@ -1702,12 +1705,16 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
               SwapAB ? Melder.planBlockPair(LeftC.EntryBB, RightC.EntryBB,
                                             Pat.EntryBB, Cond, Pat.JoinBB)
                      : std::move(Cand.Plan);
+          if (SwapAB && !ForceMerging && !FinalPlan.isProfitable())
+            continue;
           OK = commitClusterMerge(LeftC, RightC, FinalPlan, Cond, Merged);
         } else {
           RegionMergePlan FinalRP =
               SwapAB ? planRegionArmPair(LeftC.RegionBlocks,
                                          RightC.RegionBlocks, Cond)
                      : std::move(Cand.RPlan);
+          if (SwapAB && !ForceMerging && !FinalRP.Valid)
+            continue;
           OK = commitRegionClusterMerge(LeftC, RightC, FinalRP, Cond, Merged);
         }
 

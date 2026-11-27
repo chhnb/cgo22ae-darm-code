@@ -170,10 +170,12 @@ public:
   /// violations (independent of speculation cost threshold).
   static bool isSafeToSpeculateUnconditionally(const Instruction *I);
 
-  /// Expose normalized GPU cost-model parameters so multi-way CFG transforms
-  /// (e.g. opaque-tail DecisionGate accounting) stay consistent with B2B costs.
+  /// Expose normalized GPU cost-model parameters so multi-way and region CFG
+  /// transforms stay consistent with B2B cost-model CLI flags.
   static double getCostSelectUnit();
+  static double getCostSplit1Way();
   static double getCostSplit2Way();
+  static double getCostSpecFactor();
   static double getMinNetGainThreshold();
 
   /// Intersect IR flags, alignments, tail-call kinds, and metadata safely

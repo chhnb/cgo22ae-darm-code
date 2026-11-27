@@ -41,7 +41,7 @@ def main():
         ("DDG-B2B", ["-cfmelder", "-cfmelder-b2b-mode=ddg", "--cf-merging-similarity-threshold=0.2", "-stats"]),
     ]
 
-    print(f"=== CGO'22 Figure 7 Full Multi-Block-Size Sweep on Radeon VII (gfx906, median of {NRUNS} runs) ===\n")
+    print(f"=== CGO'22 Figure 7 Full Multi-Block-Size Sweep ({R.ARCH}, median of {NRUNS} runs) ===\n")
     hdr = (
         f"{'Bench':<5} {'BS':>3} {'Mode':<8} | "
         f"{'Meld':>4} {'B2B':>3} {'R2R':>3} {'B2R':>3} | "

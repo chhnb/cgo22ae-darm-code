@@ -9,12 +9,29 @@ import statistics
 import subprocess
 import sys
 
-LLVM12 = "/data/home/chh/cgo22ae-darm-code/build/bin"
-ROCM = "/opt/rocm-6.3.3"
-ROCM_LLVM = f"{ROCM}/llvm/bin"
-BENCH_ROOT = "/data/home/chh/cgo22ae-darm-benchmarks/benchmarks"
-SHIM = "/data/home/chh/cgo22ae-darm-benchmarks/hip_dev_shim.h"
-OUT_ROOT = "/tmp/darm_artifact_eval"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LLVM12 = os.environ.get("LLVM12_BIN", os.path.join(REPO_ROOT, "build/bin"))
+ROCM = os.environ.get(
+    "ROCM_PATH",
+    "/opt/rocm-6.3.3" if os.path.exists("/opt/rocm-6.3.3") else "/opt/rocm",
+)
+ROCM_LLVM = (
+    f"{ROCM}/lib/llvm/bin"
+    if os.path.exists(f"{ROCM}/lib/llvm/bin/llc")
+    else f"{ROCM}/llvm/bin"
+)
+DARM_BENCH_DIR = os.environ.get(
+    "DARM_BENCHMARKS_DIR", "/data/home/chh/cgo22ae-darm-benchmarks"
+)
+BENCH_ROOT = os.path.join(DARM_BENCH_DIR, "benchmarks")
+_default_shim = os.path.join(DARM_BENCH_DIR, "hip_dev_shim.h")
+SHIM = (
+    _default_shim
+    if os.path.exists(_default_shim)
+    else os.path.join(REPO_ROOT, "benchmarks_oss/hip_dev_shim.h")
+)
+ARCH = os.environ.get("GPU_ARCH", "gfx906")
+OUT_ROOT = os.environ.get("OUT_ROOT", "/tmp/darm_artifact_eval")
 NRUNS = int(os.environ.get("NRUNS", "5"))
 
 
@@ -126,7 +143,7 @@ def compile_device_ir_and_obj(bench_name, bdir, dev_src_code, defs, extra_inc, m
 
     clang_cmd = (
         [
-            f"{LLVM12}/clang", "-x", "hip", "--cuda-device-only", "--offload-arch=gfx906",
+            f"{LLVM12}/clang", "-x", "hip", "--cuda-device-only", f"--offload-arch={ARCH}",
             "-nogpulib", "-nogpuinc", "-fms-extensions",
         ]
         + clang_opt
@@ -152,9 +169,11 @@ def compile_device_ir_and_obj(bench_name, bdir, dev_src_code, defs, extra_inc, m
     dev_o = f"{tmp}/dev.o"
     dev_s = f"{tmp}/dev.s"
     llc_base = [
-        f"{ROCM_LLVM}/llc", "-mtriple=amdgcn-amd-amdhsa", "-mcpu=gfx906",
-        "-mattr=+sramecc,-xnack", opt_level,
+        f"{ROCM_LLVM}/llc", "-mtriple=amdgcn-amd-amdhsa", f"-mcpu={ARCH}",
     ]
+    if ARCH.startswith("gfx9"):
+        llc_base.append("-mattr=+sramecc,-xnack")
+    llc_base.append(opt_level)
     run(llc_base + ["-filetype=obj", opt_ll, "-o", dev_o])
     run(llc_base + ["-filetype=asm", opt_ll, "-o", dev_s])
     isa = parse_isa_metrics(open(dev_s).read())
@@ -225,21 +244,21 @@ def build_benchmark(cfg, mode, opt_flags):
         kern_o = f"{tmp}/lud_kern.o"
         run(["gcc", "-O2", "-Icommon", "-c", "common/common.c", "-o", common_o], cwd=bdir)
         run(
-            [f"{ROCM}/bin/hipcc", "-O2", "--offload-arch=gfx906", f"-DBLOCK_SIZE={cfg['block_size']}", "-Icommon", "-c", "lud.hip.cpp", "-o", host_o],
+            [f"{ROCM}/bin/hipcc", "-O2", f"--offload-arch={ARCH}", f"-DBLOCK_SIZE={cfg['block_size']}", "-Icommon", "-c", "lud.hip.cpp", "-o", host_o],
             cwd=bdir,
         )
         hipcc_cmd = [
-            f"{ROCM}/bin/hipcc", "-###", "-O2", "--offload-arch=gfx906",
+            f"{ROCM}/bin/hipcc", "-###", "-O2", f"--offload-arch={ARCH}",
             f"-DBLOCK_SIZE={cfg['block_size']}", "-c", "lud_kernel.hip.cpp", "-o", kern_o,
         ]
         build_via_hipcc_bridge(hipcc_cmd, bdir, dev_o)
         run(
-            [f"{ROCM}/bin/hipcc", "-O2", "--offload-arch=gfx906", common_o, kern_o, host_o, "-o", exe, "-lm"],
+            [f"{ROCM}/bin/hipcc", "-O2", f"--offload-arch={ARCH}", common_o, kern_o, host_o, "-o", exe, "-lm"],
             cwd=bdir,
         )
     else:
         hipcc_cmd = (
-            [f"{ROCM}/bin/hipcc", "-###", opt_lvl, "--offload-arch=gfx906", f"-DBLOCK_SIZE={cfg['block_size']}"]
+            [f"{ROCM}/bin/hipcc", "-###", opt_lvl, f"--offload-arch={ARCH}", f"-DBLOCK_SIZE={cfg['block_size']}"]
             + cfg.get("hipcc_extra", [])
             + [cfg["src"], "-o", exe]
         )
@@ -272,7 +291,7 @@ def main():
         ("DDG-B2B", ["-cfmelder", "-cfmelder-b2b-mode=ddg", "--cf-merging-similarity-threshold=0.2", "-stats"]),
     ]
 
-    print(f"=== CGO'22 DARM Artifact Full Evaluation on Radeon VII (gfx906, ROCm 6.3.3, median of {NRUNS} runs) ===\n")
+    print(f"=== CGO'22 DARM Artifact Full Evaluation ({ARCH}, median of {NRUNS} runs) ===\n")
     hdr = (
         f"{'Bench':<6} {'BS':>3} {'Mode':<8} | "
         f"{'Meld':>4} {'B2B':>3} {'R2R':>3} {'B2R':>3} | "

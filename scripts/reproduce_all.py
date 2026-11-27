@@ -6,7 +6,7 @@ Compares Baseline (unmodified O3) vs original DARM-SW (-cfmelder) vs DDG-Ours
 (-cfmelder -cfmelder-b2b-mode=ddg) on AMD ROCm GPUs (default: gfx906 / Radeon VII).
 
 Suites:
-  unit       : 22 IR & CodeGen invariant regression tests (test_b2b/)
+  unit       : 25 IR & CodeGen invariant regression tests (test_b2b/)
   oss        : 7 self-contained open-source scientific GPU kernels (benchmarks_oss/)
                - cholla_exact    (cholla-hydro/cholla Exact Godunov Riemann)
                - cholla_hlld     (cholla-hydro/cholla 6-wave MHD HLLD Riemann)
@@ -67,7 +67,27 @@ def detect_rocm(rocm_arg):
     raise FileNotFoundError("Could not locate ROCm installation (pass --rocm /opt/rocm-x.y.z)")
 
 
-def parse_amdgpu_isa(asm_path, kernel_name=None):
+def estimate_occ_waves(vgpr, arch="gfx906"):
+    """Target-aware AMDGPU waves/SIMD occupancy estimator matching DDGB2BMelder."""
+    if arch.startswith(("gfx90a", "gfx94")):
+        regs, gran, max_w = 512, 8, 8
+    elif arch.startswith("gfx908"):
+        regs, gran, max_w = 256, 4, 8
+    elif arch.startswith("gfx11"):
+        regs, gran, max_w = 1536, 12, 16
+    elif arch.startswith("gfx10"):
+        regs, gran, max_w = 1024, 8, (20 if arch.startswith("gfx101") else 16)
+    else:
+        regs, gran, max_w = 256, 4, 10
+    if vgpr <= 0:
+        return max_w
+    alloc = ((vgpr + gran - 1) // gran) * gran
+    if alloc > 256 or alloc > regs:
+        return 1
+    return min(max_w, max(1, regs // alloc))
+
+
+def parse_amdgpu_isa(asm_path, kernel_name=None, arch="gfx906"):
     s = Path(asm_path).read_text()
     if kernel_name:
         m = re.search(rf"(?ms)^{re.escape(kernel_name)}:.*?\.Lfunc_end\d+:", s)
@@ -87,7 +107,7 @@ def parse_amdgpu_isa(asm_path, kernel_name=None):
     vgpr = max(vgprs) if vgprs else 0
     sgpr = max(sgprs) if sgprs else 0
     spill = max(spills) if spills else 0
-    occ = min(10, 256 // (((vgpr + 3) // 4) * 4)) if vgpr > 0 else 10
+    occ = estimate_occ_waves(vgpr, arch)
 
     exec_ops = len(
         re.findall(
@@ -149,6 +169,11 @@ def build_hsaco_from_ir(in_ll, work_dir, tag, rocm_path, rocm_llvm, arch, link_o
     if link_ocml:
         bc_dir = rocm_path / "amdgcn/bitcode"
         isa_num = re.sub(r"[^0-9]", "", arch)
+        wf64_bc = (
+            "oclc_wavefrontsize64_off.bc"
+            if arch.startswith(("gfx10", "gfx11"))
+            else "oclc_wavefrontsize64_on.bc"
+        )
         bc_libs = [
             bc_dir / "ocml.bc",
             bc_dir / "ockl.bc",
@@ -156,7 +181,7 @@ def build_hsaco_from_ir(in_ll, work_dir, tag, rocm_path, rocm_llvm, arch, link_o
             bc_dir / "oclc_correctly_rounded_sqrt_on.bc",
             bc_dir / "oclc_finite_only_off.bc",
             bc_dir / "oclc_unsafe_math_off.bc",
-            bc_dir / "oclc_wavefrontsize64_on.bc",
+            bc_dir / wf64_bc,
             bc_dir / f"oclc_isa_version_{isa_num}.bc",
         ]
         linked_bc = work_dir / f"{tag}_linked.bc"
@@ -248,21 +273,21 @@ def run_suite_oss(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir):
         ddg_ok = (p_ddg.returncode == 0 and ddg_ll.exists())
 
         base_hsaco, base_s = build_hsaco_from_ir(base_ll, cdir, "base", rocm_path, rocm_llvm, args.arch, link_ocml=True)
-        isa_base = parse_amdgpu_isa(base_s, ksym)
+        isa_base = parse_amdgpu_isa(base_s, ksym, arch=args.arch)
 
         variant_args = [f"Base:{base_hsaco}"]
         isa_sw = None
         if sw_ok:
             try:
                 sw_hsaco, sw_s = build_hsaco_from_ir(sw_ll, cdir, "sw", rocm_path, rocm_llvm, args.arch, link_ocml=True)
-                isa_sw = parse_amdgpu_isa(sw_s, ksym)
+                isa_sw = parse_amdgpu_isa(sw_s, ksym, arch=args.arch)
                 variant_args.append(f"DARM-SW:{sw_hsaco}")
             except Exception:
                 sw_ok = False
         isa_ddg = None
         if ddg_ok:
             ddg_hsaco, ddg_s = build_hsaco_from_ir(ddg_ll, cdir, "ddg", rocm_path, rocm_llvm, args.arch, link_ocml=True)
-            isa_ddg = parse_amdgpu_isa(ddg_s, ksym)
+            isa_ddg = parse_amdgpu_isa(ddg_s, ksym, arch=args.arch)
             variant_args.append(f"DDG-Ours:{ddg_hsaco}")
 
         p_run = run_cmd([str(runner_bin), case_id, str(n_elems), str(iters), str(args.rounds), *variant_args], env=hip_env)
@@ -325,9 +350,9 @@ def run_suite_ced(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir):
     sw_hsaco, sw_s = build_hsaco_from_ir(sw_ll, work, "sw", rocm_path, rocm_llvm, args.arch)
     ddg_hsaco, ddg_s = build_hsaco_from_ir(ddg_ll, work, "ddg", rocm_path, rocm_llvm, args.arch)
     isa = {
-        "Base": parse_amdgpu_isa(base_s),
-        "DARM-SW": parse_amdgpu_isa(sw_s),
-        "DDG-Ours": parse_amdgpu_isa(ddg_s),
+        "Base": parse_amdgpu_isa(base_s, arch=args.arch),
+        "DARM-SW": parse_amdgpu_isa(sw_s, arch=args.arch),
+        "DDG-Ours": parse_amdgpu_isa(ddg_s, arch=args.arch),
     }
     for k, m in isa.items():
         print(f"  {k:10s} | VGPR={m['vgpr']:2d} SGPR={m['sgpr']:2d} Spill={m['spill']:2d} Occ={m['occ']} EXEC={m['exec']:2d} ISA={m['isa']:3d}")
@@ -418,7 +443,7 @@ def run_suite_hydro_cal(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir):
             "exe_full": exe_full,
             "exe_bf": exe_bf,
             "vdir": vdir,
-            "isa": parse_amdgpu_isa(asm_s, "_Z19CalculateFluxKernel8MeshViewii"),
+            "isa": parse_amdgpu_isa(asm_s, "_Z19CalculateFluxKernel8MeshViewii", arch=args.arch),
         }
 
     # Benchmark bench_fast (interleaved)
@@ -526,6 +551,17 @@ def run_suite_fig7(args, full_sweep=False):
     print("=" * 78)
     env = dict(os.environ)
     env.setdefault("NRUNS", "3")
+    env["GPU_ARCH"] = args.arch
+    env["DARM_BENCHMARKS_DIR"] = str(darm_bench)
+    env["LLVM12_BIN"] = str(REPO_ROOT / "build/bin")
+    if args.rocm:
+        env["ROCM_PATH"] = str(args.rocm)
+    else:
+        try:
+            rocm_path, _, _ = detect_rocm(None)
+            env["ROCM_PATH"] = str(rocm_path)
+        except FileNotFoundError:
+            pass
     p = subprocess.run(
         [sys.executable, "-u", str(fig7_script)],
         cwd=str(REPO_ROOT),

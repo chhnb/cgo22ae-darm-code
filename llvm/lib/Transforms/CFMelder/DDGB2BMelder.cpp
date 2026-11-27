@@ -1016,7 +1016,9 @@ double DDGB2BMelder::getCoalescingBonus(const Instruction *L,
 }
 
 double DDGB2BMelder::getCostSelectUnit() { return CostSelectUnit; }
+double DDGB2BMelder::getCostSplit1Way() { return CostSplit1Way; }
 double DDGB2BMelder::getCostSplit2Way() { return CostSplit2Way; }
+double DDGB2BMelder::getCostSpecFactor() { return CostSpecFactor; }
 double DDGB2BMelder::getMinNetGainThreshold() { return MinNetGainThreshold; }
 
 bool DDGB2BMelder::isSafeToSpeculateUnconditionally(const Instruction *I) {
@@ -2088,6 +2090,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     return isa<ConstantPointerNull>(V);
   };
 
+  bool IsNVPTXTarget =
+      Triple(LeftBB->getModule()->getTargetTriple()).isNVPTX();
+
   auto chargeSelect = [&](const Value *OpL, const Value *OpR) {
     if (OpL == OpR || isa<UndefValue>(OpL) || isa<UndefValue>(OpR))
       return;
@@ -2106,8 +2111,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       // On AMDGPU GCN/CDNA, v_cndmask_b32 accepts at most one 32-bit literal
       // operand; selecting between two non-inline constants (e.g. differing
       // Horner polynomial coefficients) forces an extra v_mov_b32 per 32-bit
-      // slot to materialize the second literal into a VGPR.
-      if (isa<Constant>(OpL) && isa<Constant>(OpR) &&
+      // slot to materialize the second literal into a VGPR. Skip on NVPTX
+      // where PTX selp handles immediate constants directly.
+      if (!IsNVPTXTarget && isa<Constant>(OpL) && isa<Constant>(OpR) &&
           !isAMDGPUInlineConstant(OpL) && !isAMDGPUInlineConstant(OpR))
         UnitCost += 0.75 * CostSelectUnit;
       Plan.Cost.SelectCost += UnitCost * Slots;

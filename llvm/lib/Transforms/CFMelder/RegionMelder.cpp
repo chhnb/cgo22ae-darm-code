@@ -940,10 +940,12 @@ bool RegionMelder::merge(unsigned Index) {
         if (HasGuardedSideEffect)
           ++GuardedBBs;
       }
-      // Match DDGB2BMelder's CostSplit2Way (7.0) for eliminating the outer
-      // 2-way divergent branch (weighted by DivergentBB's loop depth), and
-      // CostSplit1Way (4.0) per active replicated BB needing a 1-way guard.
-      double RepCost = 0.5 * ExtraBlocks + 4.0 * GuardedBBs +
+      // Match DDGB2BMelder's CostSplit2Way for eliminating the outer 2-way
+      // divergent branch (weighted by DivergentBB's loop depth), and
+      // CostSplit1Way per active replicated BB needing a 1-way guard.
+      double Split1W = DDGB2BMelder::getCostSplit1Way();
+      double Split2W = DDGB2BMelder::getCostSplit2Way();
+      double RepCost = 0.5 * ExtraBlocks + Split1W * GuardedBBs +
                        0.5 * SafeRMWStores + 0.5 * ExtraCondBr;
       double DivLoopW =
           1.0 + (LI ? 2.0 * LI->getLoopDepth(MA.getDivergentBlock()) : 0.0);
@@ -955,9 +957,14 @@ bool RegionMelder::merge(unsigned Index) {
       // top of replicated CFG blocks. Charge an extra fragmentation penalty
       // and require each split to amortize substantial merged divergence work.
       double B2RNetGain = MatchLoopW * Plan.Cost.getNetGain() +
-                          DivLoopW * (7.0 - RepCost) - 4.0 * TotalSplits;
+                          DivLoopW * (Split2W - RepCost) -
+                          Split1W * TotalSplits;
+      GPUOccupancyProfile OccProf =
+          DDGB2BMelder::getOccupancyProfile(MA.getParentFunction());
       bool HighPressureSplitCliff =
-          ((Plan.Cost.WavesNew <= 1 || Plan.Cost.LiveAcrossVGPR >= 100) &&
+          ((Plan.Cost.WavesNew <= 1 ||
+            Plan.Cost.LiveAcrossVGPR >=
+                static_cast<int>(OccProf.HighPressureFloor)) &&
            TotalSplits > 2);
       bool SplitFragmentationReject =
           (TotalSplits >= 2 && Plan.Cost.DivBenefit < 25.0 * TotalSplits);
@@ -966,7 +973,7 @@ bool RegionMelder::merge(unsigned Index) {
            Plan.Cost.WavesNew + 2 <= Plan.Cost.WavesOrig);
       if (Plan.Cost.NumMerged == 0 || HighPressureSplitCliff ||
           SplitFragmentationReject || MultiTierOccDropReject ||
-          B2RNetGain < 1.0) {
+          B2RNetGain < DDGB2BMelder::getMinNetGainThreshold()) {
         INFO << "DDG-B2R rejected unprofitable replication merge (B2RNetGain="
              << B2RNetGain << ", merged=" << Plan.Cost.NumMerged
              << ", splits=" << TotalSplits

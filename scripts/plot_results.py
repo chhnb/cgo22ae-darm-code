@@ -141,6 +141,10 @@ def main():
             print(f"[PLOT] {p}")
 
     fig7_p = Path(args.fig7)
+    if not fig7_p.exists():
+        fallback = Path(__file__).resolve().parent.parent / "test_b2b/darm_fig7_results.json"
+        if fallback.exists():
+            fig7_p = fallback
     if fig7_p.exists():
         p = plot_fig7(json.loads(fig7_p.read_text()), out_dir, plt, np)
         if p:
