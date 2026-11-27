@@ -292,11 +292,52 @@ def run_suite_oss(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir):
         rows.append(row)
         sw_str = f"{row['sw_ms']:.3f}ms ({row['sw_spd']:.3f}x)" if row["sw_ms"] else "CRASH/FAIL"
         ddg_str = f"{row['ddg_ms']:.3f}ms ({row['ddg_spd']:.3f}x)" if row["ddg_ms"] else "FAIL"
+        ddg_meta = (
+            f"V={isa_ddg['vgpr']:2d},ISA={isa_ddg['isa']:4d}, err={row['ddg_err']:.1e}"
+            if (isa_ddg and row["ddg_err"] is not None)
+            else "FAILED"
+        )
         print(
             f"  {case_id:18s} | Base {row['base_ms']:.3f}ms (V={isa_base['vgpr']:2d},ISA={isa_base['isa']:4d}) | "
-            f"SW {sw_str:19s} | DDG {ddg_str:19s} (V={isa_ddg['vgpr']:2d},ISA={isa_ddg['isa']:4d}, err={row['ddg_err']:.1e})"
+            f"SW {sw_str:19s} | DDG {ddg_str:19s} ({ddg_meta})"
         )
     return rows
+
+
+def run_suite_ced(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir):
+    ced_dir = Path(args.ced_dir)
+    base_ll = ced_dir / "baseline_l12.ll"
+    if not base_ll.exists():
+        print(f"\n[SUITE: ced] Skipped (not found: {base_ll})")
+        return None
+    print("\n" + "=" * 78)
+    print(f"[SUITE: ced] Canny Edge Detection ({args.arch})")
+    print("=" * 78)
+    opt_bin = REPO_ROOT / "build/bin/opt"
+    work = out_dir / "ced"
+    work.mkdir(parents=True, exist_ok=True)
+    sw_ll = work / "sw.ll"
+    ddg_ll = work / "ddg.ll"
+    run_cmd([str(opt_bin), "-S", "-cfmelder", str(base_ll), "-o", str(sw_ll)], timeout=60)
+    run_cmd([str(opt_bin), "-S", "-cfmelder", "-cfmelder-b2b-mode=ddg", str(base_ll), "-o", str(ddg_ll)], timeout=60)
+    base_hsaco, base_s = build_hsaco_from_ir(base_ll, work, "base", rocm_path, rocm_llvm, args.arch)
+    sw_hsaco, sw_s = build_hsaco_from_ir(sw_ll, work, "sw", rocm_path, rocm_llvm, args.arch)
+    ddg_hsaco, ddg_s = build_hsaco_from_ir(ddg_ll, work, "ddg", rocm_path, rocm_llvm, args.arch)
+    isa = {
+        "Base": parse_amdgpu_isa(base_s),
+        "DARM-SW": parse_amdgpu_isa(sw_s),
+        "DDG-Ours": parse_amdgpu_isa(ddg_s),
+    }
+    for k, m in isa.items():
+        print(f"  {k:10s} | VGPR={m['vgpr']:2d} SGPR={m['sgpr']:2d} Spill={m['spill']:2d} Occ={m['occ']} EXEC={m['exec']:2d} ISA={m['isa']:3d}")
+    # Also run GPU timing harness if present in ced_dir
+    bench_bin = ced_dir / "bench_ced_all"
+    if bench_bin.exists():
+        p = run_cmd([str(bench_bin), str(base_hsaco), str(sw_hsaco), str(ddg_hsaco)], cwd=ced_dir, env=hip_env, check=False)
+        if p.returncode == 0 and p.stdout.strip():
+            for line in p.stdout.strip().splitlines()[-8:]:
+                print("  " + line)
+    return {"isa": isa}
 
 
 def run_suite_hydro_cal(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir):
@@ -316,9 +357,17 @@ def run_suite_hydro_cal(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir):
     main_o = hydro_root / "fusion/osher-fix/main-one.o"
     obj_dir = hydro_root / "fusion/osher-call-ablation/two-calls/build/CMakeFiles/hydro_cal.dir/src"
     objs = [str(p) for p in obj_dir.rglob("*.o") if "main" not in p.name and "functors" not in p.name]
-    bfast_o = Path("/tmp/hydro_cal_eval/sw_r2r_test/bench_fast.o")
     src_dir = hydro_root / "SOURCE"
     data_dir = hydro_root / "data"
+
+    # Compile bench_fast.o on-the-fly from repository source (no /tmp dependency!)
+    bfast_src = REPO_ROOT / "benchmarks_oss/hydro_cal_bench_fast.cpp"
+    bfast_o = work / "bench_fast.o"
+    if bfast_src.exists():
+        run_cmd([
+            str(hipcc), "-O3", f"-I{src_dir}/include", f"--offload-arch={args.arch}",
+            "-c", str(bfast_src), "-o", str(bfast_o),
+        ], env=hip_env)
 
     # Run DDG-Ours single-pass default flags on unmodified device-llvm12.ll
     ddg_ll = work / "ddg.ll"
@@ -418,30 +467,85 @@ def run_suite_hydro_cal(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir):
             f"1-Day={info['day1_s']:.4f}s ({info['day1_spd']:.3f}x) | "
             f"VGPR={isa['vgpr']} SGPR={isa['sgpr']} ISA={isa['isa']}"
         )
+    # Optional strict IEEE-754 (-fp-contract=off) bit-exactness check
+    if args.verify_strict:
+        strict_dirs = {}
+        for vname, ll_path in [("Base_nc", orig_ll), ("DDG_nc", ddg_ll)]:
+            vdir = work / vname
+            vdir.mkdir(parents=True, exist_ok=True)
+            nc_ll = vdir / "nc.ll"
+            nc_ll.write_text(Path(ll_path).read_text().replace(" contract ", " "))
+            hsaco, _ = build_hsaco_from_ir(nc_ll, vdir, "dev", rocm_path, rocm_llvm, args.arch, extra_llc=("-fp-contract=off",))
+            hipfb = vdir / "device.hipfb"
+            run_cmd([
+                str(rocm_llvm / "clang-offload-bundler"), "-type=o", "-bundle-align=4096",
+                f"-targets=host-x86_64-unknown-linux,hipv4-amdgcn-amd-amdhsa--{args.arch}",
+                "-input=/dev/null", f"-input={hsaco}", f"-output={hipfb}",
+            ])
+            host_o = vdir / "host.o"
+            run_cmd([
+                str(hipcc), "-O3", f"-I{src_dir}/include", f"--offload-arch={args.arch}",
+                "--cuda-host-only", "-Xclang", "-fcuda-include-gpubinary", "-Xclang", str(hipfb),
+                "-c", str(src_dir / "src/functors.hip"), "-o", str(host_o),
+            ], env=hip_env)
+            exe_nc = vdir / "hydro_cal"
+            run_cmd([str(hipcc), "-O3", str(main_o), *objs, str(host_o), "-o", str(exe_nc)], env=hip_env)
+            inp = vdir / "input"
+            (inp / "OUTPUT").mkdir(parents=True, exist_ok=True)
+            for item in data_dir.iterdir():
+                if item.name == "OUTPUT":
+                    continue
+                dst = inp / item.name
+                if not dst.exists():
+                    dst.symlink_to(item)
+            run_cmd([str(exe_nc), "input/"], cwd=vdir, env=hip_env)
+            strict_dirs[vname] = inp / "OUTPUT"
+        strict_res = {}
+        for fn in ("H2U2V2.OUT", "ZUV.OUT"):
+            r_toks = (strict_dirs["Base_nc"] / fn).read_text().split()
+            o_toks = (strict_dirs["DDG_nc"] / fn).read_text().split()
+            assert len(r_toks) == len(o_toks) and len(r_toks) > 0
+            diffs = sum(1 for a, b in zip(r_toks, o_toks) if a != b)
+            strict_res[fn] = {"diffs": diffs, "total": len(r_toks)}
+            print(f"  [STRICT -fp-contract=off] {fn}: diffs={diffs}/{len(r_toks)}")
+        res["strict_verify"] = strict_res
     return res
 
 
-def run_suite_fig7(args):
-    fig7_script = REPO_ROOT / "test_b2b/run_fig7_sweep.py"
-    darm_bench = Path("/data/home/chh/cgo22ae-darm-benchmarks")
+def run_suite_fig7(args, full_sweep=False):
+    script_name = "test_b2b/run_fig7_sweep.py" if full_sweep else "test_b2b/run_all_artifacts.py"
+    fig7_script = REPO_ROOT / script_name
+    darm_bench = Path(args.darm_benchmarks_dir)
     if not fig7_script.exists() or not darm_bench.exists():
-        print("\n[SUITE: fig7] Skipped (requires /data/home/chh/cgo22ae-darm-benchmarks)")
+        print(f"\n[SUITE: fig7] Skipped (requires {darm_bench})")
         return None
+    label = "Full 25-Config Paper Sweep" if full_sweep else "All 7 Original Benchmarks"
     print("\n" + "=" * 78)
-    print("[SUITE: fig7] Running Original CGO'22 DARM Artifact Benchmarks")
+    print(f"[SUITE: fig7] CGO'22 DARM Artifact Benchmarks ({label})")
     print("=" * 78)
-    p = run_cmd([sys.executable, str(fig7_script)], cwd=REPO_ROOT, timeout=600)
-    print(p.stdout[-3000:])
-    return {"completed": True}
+    env = dict(os.environ)
+    env.setdefault("NRUNS", "3")
+    p = subprocess.run(
+        [sys.executable, "-u", str(fig7_script)],
+        cwd=str(REPO_ROOT),
+        env=env,
+        timeout=2400 if full_sweep else 900,
+    )
+    if p.returncode != 0:
+        raise RuntimeError(f"{script_name} failed with rc={p.returncode}")
+    return {"completed": True, "full_sweep": full_sweep}
 
 
 def main():
     ap = argparse.ArgumentParser(description="One-Click Reproducible Evaluation Suite for DDG-CFMelder")
-    ap.add_argument("--suite", choices=["all", "unit", "oss", "hydro_cal", "fig7"], default="all")
+    ap.add_argument("--suite", choices=["all", "unit", "oss", "ced", "hydro_cal", "fig7", "fig7_full"], default="all")
     ap.add_argument("--arch", default="gfx906", help="Target AMDGPU offload-arch (default: gfx906)")
     ap.add_argument("--rounds", type=int, default=15, help="Interleaved GPU timing rounds (default: 15)")
     ap.add_argument("--rocm", default=None, help="ROCm path (auto-detected if omitted)")
     ap.add_argument("--hydro-cal-dir", default="/data/home/chh/hydro-cal-hip-5211752")
+    ap.add_argument("--ced-dir", default="/tmp/ced_eval")
+    ap.add_argument("--darm-benchmarks-dir", default="/data/home/chh/cgo22ae-darm-benchmarks")
+    ap.add_argument("--verify-strict", action="store_true", help="Also run -fp-contract=off bit-exactness check on hydro_cal")
     ap.add_argument("--out-dir", default="/tmp/ddg_cfmelder_repro")
     args = ap.parse_args()
 
@@ -452,7 +556,7 @@ def main():
     if args.suite in ("all", "unit"):
         summary["unit"] = run_suite_unit()
 
-    if args.suite in ("all", "oss", "hydro_cal"):
+    if args.suite in ("all", "oss", "ced", "hydro_cal"):
         rocm_path, rocm_llvm, hipcc = detect_rocm(args.rocm)
         hip_env = dict(os.environ)
         hip_env["ROCM_PATH"] = str(rocm_path)
@@ -460,11 +564,15 @@ def main():
 
         if args.suite in ("all", "oss"):
             summary["oss"] = run_suite_oss(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir)
+        if args.suite in ("all", "ced"):
+            summary["ced"] = run_suite_ced(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir)
         if args.suite in ("all", "hydro_cal"):
             summary["hydro_cal"] = run_suite_hydro_cal(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir)
 
     if args.suite in ("all", "fig7"):
-        summary["fig7"] = run_suite_fig7(args)
+        summary["fig7"] = run_suite_fig7(args, full_sweep=False)
+    elif args.suite == "fig7_full":
+        summary["fig7_full"] = run_suite_fig7(args, full_sweep=True)
 
     json_out = out_dir / "results_summary.json"
     json_out.write_text(json.dumps(summary, indent=2))

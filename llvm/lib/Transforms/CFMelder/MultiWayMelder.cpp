@@ -1945,7 +1945,7 @@ static bool tryMeldOpaqueTailElseIfPair(
       BasicBlock *Arm1 = Br1->getSuccessor(Arm1Idx);
       BasicBlock *TailBB = Br1->getSuccessor(1 - Arm1Idx);
       if (!Arm1 || !TailBB || Arm1 == TailBB || Arm1 == Arm0 ||
-          TailBB == Join0)
+          TailBB == Join0 || TailBB == B0 || TailBB == B1)
         continue;
 
       BasicBlock *Join1 = nullptr;
@@ -1983,9 +1983,10 @@ static bool tryMeldOpaqueTailElseIfPair(
         }
       }
 
-      // Plan-then-Commit GPU NetGain gate.
+      // Plan-then-Commit GPU NetGain gate (pass ExplicitMergeBB = JoinBB so
+      // JoinBB PHI seeds and PHI select costs are modeled accurately).
       auto *DummyCond = ConstantInt::getTrue(Type::getInt1Ty(Ctx));
-      B2BPlan Plan = Melder.planBlockPair(Arm0, Arm1, B0, DummyCond);
+      B2BPlan Plan = Melder.planBlockPair(Arm0, Arm1, B0, DummyCond, JoinBB);
       double MinReqGain = 8.0 + static_cast<double>(B1Arm1Uses);
       if (!ForceMerging &&
           (!Plan.isProfitable() || Plan.Cost.NumMerged < 4 ||

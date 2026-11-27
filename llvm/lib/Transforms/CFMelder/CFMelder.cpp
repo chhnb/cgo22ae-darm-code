@@ -315,7 +315,8 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // outer SwitchInst regions), run a post-R2R MultiWayMelder sweep to fold any
   // newly exposed or simplified multi-way patterns before pure-diamond
   // flattening.
-  if (B2BMeldingMode == CFMelderB2BMode::DDG && MainLoopChanged) {
+  if (B2BMeldingMode == CFMelderB2BMode::DDG && MainLoopChanged &&
+      !RunMeldingOnce) {
     if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging)) {
       Changed = true;
       if (!NoSimplifyCFGAfterMelding) {
@@ -329,7 +330,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
   }
 
-  if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+  if (B2BMeldingMode == CFMelderB2BMode::DDG && !RunMeldingOnce) {
     if (DDGB2BMelder::flattenDivergentPureDiamonds(F, DT, PDT, LI, TTI,
                                                    ForceMerging)) {
       Changed = true;
