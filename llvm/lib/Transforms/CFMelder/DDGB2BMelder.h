@@ -151,6 +151,12 @@ public:
   /// violations (independent of speculation cost threshold).
   static bool isSafeToSpeculateUnconditionally(const Instruction *I);
 
+  /// Expose normalized GPU cost-model parameters so multi-way CFG transforms
+  /// (e.g. opaque-tail DecisionGate accounting) stay consistent with B2B costs.
+  static double getCostSelectUnit();
+  static double getCostSplit2Way();
+  static double getMinNetGainThreshold();
+
   /// Intersect IR flags, alignments, tail-call kinds, and metadata safely
   /// after cloning U to represent the merged instruction of (U, V).
   static void finalizeMergedInst(Instruction *NewI, Instruction *U,

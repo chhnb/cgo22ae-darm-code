@@ -97,8 +97,8 @@ static cl::opt<double> MaxSpecPureCost(
     cl::desc("Max base cost of a pure instruction eligible for speculation"));
 
 static cl::opt<unsigned> ReadyWindowSize(
-    "darm-ready-window", cl::init(48), cl::Hidden,
-    cl::desc("Sliding DDG ready window size enabled on giant unrolled blocks"));
+    "darm-ready-window", cl::init(64), cl::Hidden,
+    cl::desc("Compile-time sliding DDG ready window bound on large basic blocks"));
 
 static cl::opt<unsigned> LargeBlockThreshold(
     "darm-large-block-thresh", cl::init(160), cl::Hidden,
@@ -931,6 +931,10 @@ double DDGB2BMelder::getCoalescingBonus(const Instruction *L,
   return 0.0;
 }
 
+double DDGB2BMelder::getCostSelectUnit() { return CostSelectUnit; }
+double DDGB2BMelder::getCostSplit2Way() { return CostSplit2Way; }
+double DDGB2BMelder::getMinNetGainThreshold() { return MinNetGainThreshold; }
+
 bool DDGB2BMelder::isSafeToSpeculateUnconditionally(const Instruction *I) {
   if (!I || isa<PHINode>(I) || I->isTerminator())
     return false;
@@ -1250,8 +1254,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   SmallVector<unsigned, 16> ReadyL, ReadyR;
 
   // Live register tracking DURING Step 2B so the scheduler prefers consuming
-  // and freeing live VGPRs over hoisting dozens of independent loads (prevents
-  // VGPR explosion on large unrolled basic blocks like LUD!).
+  // and freeing live VGPRs over hoisting independent definitions across large
+  // unrolled basic blocks.
   SmallVector<unsigned, 32> LiveRemUsesL = DDGL.TotalUseCount;
   SmallVector<unsigned, 32> LiveRemUsesR = DDGR.TotalUseCount;
   SmallVector<bool, 32> CountedL(NL, false), CountedR(NR, false);
@@ -1379,10 +1383,22 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
 
   struct PairEval {
     double ImmediateNet = -1e9;
-    double ScoreWithAffinity = -1e9;
+    double EconomicScore = -1e9; // ImmediateNet + AffinityBonus (profitability)
+    double SchedPriority = -1e9; // EconomicScore + RegBias + FrontierBias
     double SelectCost = 0.0;
+    int NetRegDelta = 0;
     bool SwapOps = false;
+    bool Eligible = false;
   };
+
+  unsigned MinUnemittedL = 0;
+  unsigned MinUnemittedR = 0;
+  bool UseSlidingWindow = (std::max(NL, NR) > LargeBlockThreshold);
+  // Local VGPR headroom above the original block's baseline peak: once live
+  // VGPRs exceed this budget, the scheduler prefers register-freeing ops and
+  // advancing the unemitted frontier over hoarding future VGPR-producing defs.
+  int LocalRegHeadroom = std::min(static_cast<int>(SpecVGPRCap) - 4,
+                                  std::max(Plan.Cost.PeakVGPROrig + 12, 16));
 
   auto evaluatePair = [&](unsigned IL, unsigned IR) -> PairEval {
     PairEval Res;
@@ -1434,23 +1450,38 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     if (isa<SelectInst>(U) && SelBest > CostSelectUnit + 1e-6 &&
         SchedCurVGPR >= SchedVGPRThrottle) {
       Res.ImmediateNet = -1e6;
-      Res.ScoreWithAffinity = -1e6;
+      Res.EconomicScore = -1e6;
+      Res.SchedPriority = -1e6;
+      Res.Eligible = false;
       return Res;
     }
 
-    Res.ScoreWithAffinity =
-        Res.ImmediateNet + AffinityBonus.lookup({IL, IR});
-    // Register-pressure-aware & locality scheduling priority:
-    // Activate only above AMDGPU occupancy headroom (default 48 VGPRs) or on
-    // giant unrolled basic blocks (>160 insts like LUD), keeping medium blocks
-    // like PCM-32/64 completely unconstrained for maximum EXEC elimination.
-    bool LargeBlk = (std::max(NL, NR) > LargeBlockThreshold);
-    if (LargeBlk || SchedCurVGPR >= SchedVGPRThrottle) {
-      int NetRegDelta = estimateNetVGPRDelta(IL, IR);
-      double RegBias =
-          (NetRegDelta > 0) ? (-3.5 * NetRegDelta) : (-2.5 * NetRegDelta);
-      double OrderBias = -0.015 * static_cast<double>(IL + IR);
-      Res.ScoreWithAffinity += RegBias + OrderBias;
+    // Separate economic eligibility from scheduling priority so an ineligible
+    // pair (e.g. an i1-producing op with RegBias=0) can never shadow a
+    // profitable VGPR-producing merge in Step A.
+    Res.EconomicScore = Res.ImmediateNet + AffinityBonus.lookup({IL, IR});
+    Res.Eligible =
+        (Res.ImmediateNet > 0.0) ||
+        (PreferredPairs.count({IL, IR}) && Res.EconomicScore > 0.0 &&
+         Res.ImmediateNet > -1e5);
+
+    Res.NetRegDelta = estimateNetVGPRDelta(IL, IR);
+    Res.SchedPriority = Res.EconomicScore;
+
+    // Smooth, translation-invariant frontier locality bias: favors lockstep
+    // frontier pairs over distant independent ops without abrupt block-size
+    // discontinuities.
+    unsigned DistL = (IL >= MinUnemittedL) ? (IL - MinUnemittedL) : 0;
+    unsigned DistR = (IR >= MinUnemittedR) ? (IR - MinUnemittedR) : 0;
+    Res.SchedPriority -= 0.02 * static_cast<double>(DistL + DistR);
+
+    // Register-pressure-aware priority: once live VGPRs approach local
+    // headroom or AMDGPU occupancy throttle, favor consumers that kill live
+    // values over new definitions.
+    if (SchedCurVGPR >= LocalRegHeadroom || SchedCurVGPR >= SchedVGPRThrottle) {
+      double RegBias = (Res.NetRegDelta > 0) ? (-3.5 * Res.NetRegDelta)
+                                             : (-2.5 * Res.NetRegDelta);
+      Res.SchedPriority += RegBias;
     }
     return Res;
   };
@@ -1467,12 +1498,15 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     return Idx;
   };
 
-  // Helper: check if unlocking a node immediately creates a profitable pair
-  auto unlocksHighValuePair = [&](unsigned Idx, bool IsLeft) -> double {
+  // Helper: check if unlocking a node immediately creates an eligible merge.
+  auto unlocksHighValuePair = [&](unsigned Idx, bool IsLeft,
+                                  bool RequireNonIncreasingReg)
+      -> std::pair<bool, double> {
     const BlockDDG &MyDDG = IsLeft ? DDGL : DDGR;
     const auto &MyInDeg = IsLeft ? RemInDegL : RemInDegR;
     const auto &OtherReady = IsLeft ? ReadyR : ReadyL;
-    double BestGain = 0.0;
+    bool Found = false;
+    double BestPrio = -1e9;
     for (unsigned Succ : MyDDG.Succs[Idx]) {
       if (MyInDeg[Succ] != 1)
         continue; // won't become ready immediately
@@ -1480,16 +1514,18 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         unsigned IL = IsLeft ? Succ : OtherIdx;
         unsigned IR = IsLeft ? OtherIdx : Succ;
         PairEval Ev = evaluatePair(IL, IR);
-        if (Ev.ScoreWithAffinity > BestGain)
-          BestGain = Ev.ScoreWithAffinity;
+        if (!Ev.Eligible)
+          continue;
+        if (RequireNonIncreasingReg && Ev.NetRegDelta > 0)
+          continue;
+        if (!Found || Ev.SchedPriority > BestPrio) {
+          Found = true;
+          BestPrio = Ev.SchedPriority;
+        }
       }
     }
-    return BestGain;
+    return {Found, BestPrio};
   };
-
-  unsigned MinUnemittedL = 0;
-  unsigned MinUnemittedR = 0;
-  bool UseSlidingWindow = (std::max(NL, NR) > LargeBlockThreshold);
 
   while (!ReadyL.empty() || !ReadyR.empty()) {
     while (MinUnemittedL < NL && EmittedL[MinUnemittedL])
@@ -1504,19 +1540,42 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       return !UseSlidingWindow || (IR <= MinUnemittedR + ReadyWindowSize);
     };
 
-    // A. Find the highest-scoring compatible pair in ReadyL x ReadyR (within
-    // sliding locality window to avoid cross-iteration VGPR explosion on huge
-    // unrolled blocks like LUD).
+    // Check whether the oldest unemitted frontier op on either side is ready,
+    // unheld, and safely speculatable (zero branch split). When live VGPRs
+    // exceed local headroom, we prefer advancing such a frontier op rather
+    // than hoarding distant VGPR-increasing definitions from later iterations.
+    bool FrontierSpecL = (MinUnemittedL < NL) && !EmittedL[MinUnemittedL] &&
+                         RemInDegL[MinUnemittedL] == 0 &&
+                         !isHeldForPartner(MinUnemittedL, true) &&
+                         !dependsOnBranchVal(MinUnemittedL, true) &&
+                         canSafelySpeculate(DDGL.Insts[MinUnemittedL]);
+    bool FrontierSpecR = (MinUnemittedR < NR) && !EmittedR[MinUnemittedR] &&
+                         RemInDegR[MinUnemittedR] == 0 &&
+                         !isHeldForPartner(MinUnemittedR, false) &&
+                         !dependsOnBranchVal(MinUnemittedR, false) &&
+                         canSafelySpeculate(DDGR.Insts[MinUnemittedR]);
+    bool DrainRegPressure =
+        (SchedCurVGPR >= LocalRegHeadroom) && (FrontierSpecL || FrontierSpecR);
+
+    // A. Find the highest-priority ELIGIBLE pair in ReadyL x ReadyR (within
+    // the compile-time sliding ready window on very large blocks).
     int BestPosL = -1, BestPosR = -1;
     PairEval BestEval;
     for (unsigned PL = 0; PL < ReadyL.size(); ++PL) {
-      if (!inWindowL(ReadyL[PL]))
+      unsigned IL = ReadyL[PL];
+      if (!inWindowL(IL))
         continue;
       for (unsigned PR = 0; PR < ReadyR.size(); ++PR) {
-        if (!inWindowR(ReadyR[PR]))
+        unsigned IR = ReadyR[PR];
+        if (!inWindowR(IR))
           continue;
-        PairEval Ev = evaluatePair(ReadyL[PL], ReadyR[PR]);
-        if (Ev.ScoreWithAffinity > BestEval.ScoreWithAffinity) {
+        PairEval Ev = evaluatePair(IL, IR);
+        if (!Ev.Eligible)
+          continue;
+        if (DrainRegPressure && Ev.NetRegDelta > 0 && IL > MinUnemittedL &&
+            IR > MinUnemittedR)
+          continue;
+        if (BestPosL < 0 || Ev.SchedPriority > BestEval.SchedPriority) {
           BestEval = Ev;
           BestPosL = static_cast<int>(PL);
           BestPosR = static_cast<int>(PR);
@@ -1524,18 +1583,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       }
     }
 
-    // Commit MERGE if strictly beneficial (or in a profitable preferred chain)
-    bool AcceptMerge = false;
     if (BestPosL >= 0) {
-      unsigned IL = ReadyL[BestPosL];
-      unsigned IR = ReadyR[BestPosR];
-      if (BestEval.ImmediateNet > 0.0 ||
-          (PreferredPairs.count({IL, IR}) && BestEval.ScoreWithAffinity > 0.0 &&
-           BestEval.ImmediateNet > -1e5))
-        AcceptMerge = true;
-    }
-
-    if (AcceptMerge) {
       unsigned IL = popAndUnlock(ReadyL, BestPosL, DDGL, RemInDegL);
       unsigned IR = popAndUnlock(ReadyR, BestPosR, DDGR, RemInDegR);
       EmittedL[IL] = true;
@@ -1567,12 +1615,12 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       continue;
     }
 
-    // B. No profitable merge ready right now.
+    // B. No eligible merge ready right now.
     // Lookahead: can we emit ONE unheld safe-to-speculate pure op (within
-    // window & VGPR cap) to immediately unlock a profitable match?
+    // window & VGPR cap) to immediately unlock an eligible merge?
     int BestSpecPos = -1;
     bool BestSpecIsLeft = true;
-    double BestUnlockScore = 0.0;
+    double BestUnlockScore = -1e9;
 
     if (SchedCurVGPR < SpecVGPRCap) {
       for (unsigned PL = 0; PL < ReadyL.size(); ++PL) {
@@ -1582,9 +1630,17 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           continue;
         if (!canSafelySpeculate(DDGL.Insts[IL]))
           continue;
-        double Gain = unlocksHighValuePair(IL, true);
-        if (Gain > BestUnlockScore) {
-          BestUnlockScore = Gain;
+        bool AtFrontier = (IL == MinUnemittedL);
+        auto Unl = unlocksHighValuePair(
+            IL, true, /*RequireNonIncreasingReg=*/DrainRegPressure && !AtFrontier);
+        if (!Unl.first)
+          continue;
+        double Score =
+            Unl.second -
+            0.02 * static_cast<double>(IL >= MinUnemittedL ? IL - MinUnemittedL
+                                                           : 0);
+        if (BestSpecPos < 0 || Score > BestUnlockScore) {
+          BestUnlockScore = Score;
           BestSpecPos = static_cast<int>(PL);
           BestSpecIsLeft = true;
         }
@@ -1596,16 +1652,25 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           continue;
         if (!canSafelySpeculate(DDGR.Insts[IR]))
           continue;
-        double Gain = unlocksHighValuePair(IR, false);
-        if (Gain > BestUnlockScore) {
-          BestUnlockScore = Gain;
+        bool AtFrontier = (IR == MinUnemittedR);
+        auto Unl = unlocksHighValuePair(
+            IR, false,
+            /*RequireNonIncreasingReg=*/DrainRegPressure && !AtFrontier);
+        if (!Unl.first)
+          continue;
+        double Score =
+            Unl.second -
+            0.02 * static_cast<double>(IR >= MinUnemittedR ? IR - MinUnemittedR
+                                                           : 0);
+        if (BestSpecPos < 0 || Score > BestUnlockScore) {
+          BestUnlockScore = Score;
           BestSpecPos = static_cast<int>(PR);
           BestSpecIsLeft = false;
         }
       }
     }
 
-    if (BestSpecPos >= 0 && BestUnlockScore > 0.0) {
+    if (BestSpecPos >= 0) {
       if (BestSpecIsLeft) {
         unsigned IL = popAndUnlock(ReadyL, BestSpecPos, DDGL, RemInDegL);
         EmittedL[IL] = true;
@@ -1625,29 +1690,32 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     }
 
     // C. Emit an unheld safe-to-speculate pure op within window & VGPR cap.
-    // On normal blocks, prefer ops with the most successors (unlocks partner
-    // chains faster, minimizing EXEC splits); on giant unrolled blocks, prefer
-    // earliest program order to finish iteration k before opening k+1.
+    // Under register pressure or on large blocks, prefer earliest program order
+    // (draining the frontier to free live registers); otherwise prefer ops with
+    // the most successors to unlock partner chains faster.
     int AnySpecPos = -1;
     bool AnySpecIsLeft = true;
-    unsigned BestSpecMetric = UseSlidingWindow
-                                  ? std::numeric_limits<unsigned>::max()
-                                  : 0;
-    if (SchedCurVGPR < SpecVGPRCap) {
+    bool PreferEarliest = UseSlidingWindow || DrainRegPressure;
+    unsigned BestSpecMetric =
+        PreferEarliest ? std::numeric_limits<unsigned>::max() : 0;
+    if (SchedCurVGPR < SpecVGPRCap || DrainRegPressure) {
       for (unsigned PL = 0; PL < ReadyL.size(); ++PL) {
         unsigned IL = ReadyL[PL];
         if (!inWindowL(IL) || isHeldForPartner(IL, true) ||
             dependsOnBranchVal(IL, true))
           continue;
+        if (SchedCurVGPR >= SpecVGPRCap && IL != MinUnemittedL)
+          continue;
         if (!canSafelySpeculate(DDGL.Insts[IL]))
           continue;
-        bool Better = UseSlidingWindow
+        bool Better = PreferEarliest
                           ? (IL < BestSpecMetric)
-                          : (AnySpecPos < 0 || DDGL.Succs[IL].size() > BestSpecMetric);
+                          : (AnySpecPos < 0 ||
+                             DDGL.Succs[IL].size() > BestSpecMetric);
         if (Better) {
           AnySpecPos = static_cast<int>(PL);
           AnySpecIsLeft = true;
-          BestSpecMetric = UseSlidingWindow ? IL : DDGL.Succs[IL].size();
+          BestSpecMetric = PreferEarliest ? IL : DDGL.Succs[IL].size();
         }
       }
       for (unsigned PR = 0; PR < ReadyR.size(); ++PR) {
@@ -1655,15 +1723,18 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         if (!inWindowR(IR) || isHeldForPartner(IR, false) ||
             dependsOnBranchVal(IR, false))
           continue;
+        if (SchedCurVGPR >= SpecVGPRCap && IR != MinUnemittedR)
+          continue;
         if (!canSafelySpeculate(DDGR.Insts[IR]))
           continue;
-        bool Better = UseSlidingWindow
+        bool Better = PreferEarliest
                           ? (IR < BestSpecMetric)
-                          : (AnySpecPos < 0 || DDGR.Succs[IR].size() > BestSpecMetric);
+                          : (AnySpecPos < 0 ||
+                             DDGR.Succs[IR].size() > BestSpecMetric);
         if (Better) {
           AnySpecPos = static_cast<int>(PR);
           AnySpecIsLeft = false;
-          BestSpecMetric = UseSlidingWindow ? IR : DDGR.Succs[IR].size();
+          BestSpecMetric = PreferEarliest ? IR : DDGR.Succs[IR].size();
         }
       }
     }
@@ -3043,8 +3114,8 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
   bool AnyChanged = false;
   SmallPtrSet<BasicBlock *, 16> FlattenedLadderBBs;
 
-  // Iterate bottom-up until fixed point so nested if/else-if/else ladders
-  // (e.g., SRAD 9-way & 4-way shared-memory boundary ladders) collapse cleanly.
+  // Iterate bottom-up until fixed point so nested if/else-if/else boundary
+  // ladders collapse cleanly into branchless selects.
   bool RoundChanged = false;
   do {
     RoundChanged = false;

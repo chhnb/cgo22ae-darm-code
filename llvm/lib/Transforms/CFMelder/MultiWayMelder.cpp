@@ -1109,7 +1109,7 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
   // Memoized prefix-OR predicates for ladders:
   //   PrefixOr[k] = c_0 | c_1 | ... | c_k  (exact predicate for arms [0..k])
   // Avoids synthesizing redundant NOT/AND chains for contiguous prefix clusters
-  // (e.g., TIGRE's 3-axis prefix {0,1,2} needs only 2 ORs, 0 NOTs, 0 ANDs).
+  // (a k-arm prefix needs only k-1 ORs, 0 NOTs, and 0 ANDs).
   SmallVector<Value *, 16> PrefixOr;
   auto getPrefixOr = [&](unsigned K) -> Value * {
     assert(!Pat.IsSwitch && K < TakeLeftConds.size());
@@ -1960,8 +1960,9 @@ static bool tryMeldOpaqueTailElseIfPair(
 
       // Collect any B1-defined values used outside B1 (in Arm1, TailBB, or
       // downstream) so they can be bridged cleanly via PHIs at DecisionGate.
+      const DataLayout &DL = F->getParent()->getDataLayout();
       SmallVector<Instruction *, 8> B1OutsideDefs;
-      unsigned B1Arm1Uses = 0;
+      double BridgePhiCost = 0.0;
       for (Instruction &DefI : *B1) {
         if (DefI.isTerminator() || DefI.getType()->isVoidTy())
           continue;
@@ -1978,19 +1979,31 @@ static bool tryMeldOpaqueTailElseIfPair(
         }
         if (UsedOutsideB1) {
           B1OutsideDefs.push_back(&DefI);
-          if (UsedInArm1)
-            ++B1Arm1Uses;
+          if (UsedInArm1) {
+            int Slots = 1;
+            Type *Ty = DefI.getType();
+            if (Ty->isSized())
+              Slots = std::max(1, static_cast<int>((DL.getTypeSizeInBits(Ty) + 31) / 32));
+            BridgePhiCost += DDGB2BMelder::getCostSelectUnit() * Slots;
+          }
         }
       }
 
       // Plan-then-Commit GPU NetGain gate (pass ExplicitMergeBB = JoinBB so
       // JoinBB PHI seeds and PHI select costs are modeled accurately).
+      // Because DecisionGate retains two outer divergent branches (B0->B1 and
+      // DecisionGate->{MergeGate,TailBB}) rather than eliminating one, subtract
+      // back the canonical-diamond outer branch credit plus the i1 TakePhi and
+      // any Arm1 bridge PHI slots introduced at DecisionGate.
       auto *DummyCond = ConstantInt::getTrue(Type::getInt1Ty(Ctx));
       B2BPlan Plan = Melder.planBlockPair(Arm0, Arm1, B0, DummyCond, JoinBB);
-      double MinReqGain = 8.0 + static_cast<double>(B1Arm1Uses);
+      double GateOverhead = DDGB2BMelder::getCostSplit2Way() +
+                            0.5 * DDGB2BMelder::getCostSelectUnit() +
+                            BridgePhiCost;
+      double EffectiveNetGain = Plan.Cost.getNetGain() - GateOverhead;
       if (!ForceMerging &&
-          (!Plan.isProfitable() || Plan.Cost.NumMerged < 4 ||
-           Plan.Cost.getNetGain() < MinReqGain))
+          (!Plan.isProfitable() || Plan.Cost.NumMerged == 0 ||
+           EffectiveNetGain < DDGB2BMelder::getMinNetGainThreshold()))
         continue;
 
       INFO << "MultiWayMelder: melding opaque-tail else-if pair (%"

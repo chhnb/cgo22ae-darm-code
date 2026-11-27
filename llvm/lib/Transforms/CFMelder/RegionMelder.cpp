@@ -805,7 +805,7 @@ bool RegionMelder::merge(unsigned Index) {
     // Soundness guard: DivergentBB must dominate both matched entry blocks so
     // MA.getDivergentCondition() dominates UnifyBB and the merged region (prevents
     // broken SSA dominance and duplicate UnifyBB PHI entries when an entry block
-    // has an outside predecessor bypassing DivergentBB, e.g. HeCBench aobench).
+    // has an outside predecessor bypassing DivergentBB).
     if (!MA.getDT()->dominates(MA.getDivergentBlock(), EntryBlocks.first) ||
         !MA.getDT()->dominates(MA.getDivergentBlock(), EntryBlocks.second)) {
       INFO << "DDG-CFMelder skipped: DivergentBB does not dominate both "
@@ -843,7 +843,8 @@ bool RegionMelder::merge(unsigned Index) {
                ExitBlocks.first && ExitBlocks.second) {
       // Region-to-Region (R2R) GPU RegionNetGain gate
       auto MatchMap = MA.getRegionMatch(Index);
-      double RegionNetGain = 7.0; // Outer divergent branch elimination credit
+      double RegionNetGain = DDGB2BMelder::getCostSplit2Way(); // Outer branch credit
+      double SubPlanNetSum = 0.0;
       unsigned TotalMerged = 0;
       unsigned TotalSplits = 0;
       for (auto &KV : MatchMap) {
@@ -856,7 +857,9 @@ bool RegionMelder::merge(unsigned Index) {
         B2BPlan SubPlan = Melder.planBlockPair(
             BL, BR, MA.getDivergentBlock(), MA.getDivergentCondition());
         double LoopW = 1.0 + (LI ? 2.0 * LI->getLoopDepth(BL) : 0.0);
-        RegionNetGain += LoopW * SubPlan.Cost.getNetGain();
+        double WeightedGain = LoopW * SubPlan.Cost.getNetGain();
+        RegionNetGain += WeightedGain;
+        SubPlanNetSum += WeightedGain;
         TotalMerged += SubPlan.Cost.NumMerged;
         TotalSplits += SubPlan.Cost.NumBranch1Way + SubPlan.Cost.NumBranch2Way;
       }
@@ -867,11 +870,12 @@ bool RegionMelder::merge(unsigned Index) {
               ExitBlocks.second->getUniqueSuccessor()) {
         RegionNetGain -= 3.0;
       }
-      // Reject R2R merges that shatter control flow into many EXEC-mask splits
-      // with too few merged instructions per split (mirrors B2R fragmentation guard).
-      bool R2RSplitFragReject =
-          (TotalSplits >= 2 && TotalMerged < 10 * TotalSplits);
-      if (TotalMerged == 0 || R2RSplitFragReject || RegionNetGain < 1.0) {
+      // If melding introduces >= 2 inner EXEC-mask splits (more divergent
+      // branches than the 1 outer branch eliminated), require the matched
+      // block bodies themselves to be net-profitable (SubPlanNetSum > 0).
+      bool SplitNetLoss = (TotalSplits >= 2 && SubPlanNetSum <= 0.0);
+      if (TotalMerged == 0 || SplitNetLoss ||
+          RegionNetGain < DDGB2BMelder::getMinNetGainThreshold()) {
         INFO << "DDG-R2R rejected unprofitable region merge (RegionNetGain="
              << RegionNetGain << ", merged=" << TotalMerged
              << ", splits=" << TotalSplits << ")\n";
