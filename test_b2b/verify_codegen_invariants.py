@@ -192,6 +192,14 @@ def check_targeted_cases(case_name, funcs):
         if loads4 != 1:
             errors.append(f"[16/r2r_shared_dead_not] expected 2 loads merged -> 1, got {loads4}")
 
+    elif case_name == "21_scheduler_invariance_and_fp64_cost.ll":
+        f1 = funcs["test_no_shadowing_and_fp64_div"]
+        fdivs = len(re.findall(r"=\s*fdiv\s+double\b", f1))
+        if fdivs != 2:
+            errors.append(f"[21/test_no_shadowing_and_fp64_div] expected 4 fdiv double merged -> 2, got {fdivs}")
+        if re.search(r"\bbr i1\b", f1):
+            errors.append("[21/test_no_shadowing_and_fp64_div] expected branchless merge (0 br i1; pure fadd double speculated & no i1 shadowing)")
+
     return errors
 
 

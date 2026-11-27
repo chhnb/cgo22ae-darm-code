@@ -93,7 +93,7 @@ static cl::opt<double> CoalesceBonusWeight(
     cl::desc("Bonus for merging memory ops on the same underlying object"));
 
 static cl::opt<double> MaxSpecPureCost(
-    "darm-max-spec-cost", cl::init(3.5), cl::Hidden,
+    "darm-max-spec-cost", cl::init(4.0), cl::Hidden,
     cl::desc("Max base cost of a pure instruction eligible for speculation"));
 
 static cl::opt<unsigned> ReadyWindowSize(
@@ -865,7 +865,9 @@ double DDGB2BMelder::getInstructionBenefit(const Instruction *I) const {
              I->getOpcode() == Instruction::URem ||
              I->getOpcode() == Instruction::SRem ||
              I->getOpcode() == Instruction::FRem) {
-    W = 6.0;
+    // 64-bit FP64/i64 div/rem has no native hardware divider on AMDGPU and
+    // expands to a 20+ instruction multi-step sequence (~3x 32-bit div cost).
+    W = (getVGPRSlots(I->getType(), DL) >= 2) ? 18.0 : 6.0;
   } else {
     if (TTI) {
       int TCost = TTI->getInstructionCost(I, TTI::TCK_RecipThroughput);
@@ -984,6 +986,19 @@ bool DDGB2BMelder::isSafeToSpeculateUnconditionally(const Instruction *I) {
 bool DDGB2BMelder::canSafelySpeculate(const Instruction *I) const {
   if (!isSafeToSpeculateUnconditionally(I))
     return false;
+  // Never speculate expensive GPU div/rem instructions (even if uniform,
+  // FP64/i64 div/rem expands to dozens of VALU instructions).
+  switch (I->getOpcode()) {
+  case Instruction::FDiv:
+  case Instruction::UDiv:
+  case Instruction::SDiv:
+  case Instruction::FRem:
+  case Instruction::URem:
+  case Instruction::SRem:
+    return false;
+  default:
+    break;
+  }
   return getInstructionBenefit(I) <= MaxSpecPureCost;
 }
 
@@ -1065,6 +1080,13 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   };
   SmallVector<SeedCandidate, 16> Seeds;
 
+  // Symmetric pair benefit: merging a uniform op with a divergent op cannot
+  // save more SIMT divergence than the cheaper (uniform) side's cost, and
+  // keeps planBlockPair(L, R) symmetric with planBlockPair(R, L).
+  auto getPairBenefit = [&](const Instruction *L, const Instruction *R) -> double {
+    return std::min(getInstructionBenefit(L), getInstructionBenefit(R));
+  };
+
   // Seed source A: MergeBB PHI incoming pairs (strongest semantic anchors!)
   if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
     for (PHINode &PN : Plan.MergeBB->phis()) {
@@ -1079,7 +1101,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         unsigned IL = DDGL.InstToIdx[InstL];
         unsigned IR = DDGR.InstToIdx[InstR];
         double Prio =
-            getInstructionBenefit(InstL) + getCoalescingBonus(InstL, InstR) + 4.0;
+            getPairBenefit(InstL, InstR) + getCoalescingBonus(InstL, InstR) + 4.0;
         Seeds.push_back({IL, IR, Prio, true});
       }
     }
@@ -1108,7 +1130,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       if (!canMatchInstructions(InstL, InstR))
         continue;
       double Prio =
-          getInstructionBenefit(InstL) + getCoalescingBonus(InstL, InstR);
+          getPairBenefit(InstL, InstR) + getCoalescingBonus(InstL, InstR);
       // Slight tie-breaker favoring similar relative positions in block
       double PosDiff = std::abs(static_cast<double>(IL) / std::max(1u, NL) -
                                 static_cast<double>(IR) / std::max(1u, NR));
@@ -1147,7 +1169,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       ChainPairs.push_back(Cur);
       Instruction *U = DDGL.Insts[Cur.first];
       Instruction *V = DDGR.Insts[Cur.second];
-      ChainBenefit += getInstructionBenefit(U) + getCoalescingBonus(U, V);
+      ChainBenefit += getPairBenefit(U, V) + getCoalescingBonus(U, V);
 
       unsigned NumOps = U->getNumOperands();
       // For commutative binops, test both normal and swapped operand order
@@ -1407,7 +1429,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     if (!canMatchInstructions(U, V))
       return Res;
 
-    double Ben = getInstructionBenefit(U) + getCoalescingBonus(U, V);
+    double Ben = getPairBenefit(U, V) + getCoalescingBonus(U, V);
     unsigned NumOps = U->getNumOperands();
 
     auto calcSel = [&](bool Swap) -> double {
@@ -2087,7 +2109,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           if (St.SwapRightOperands)
             Plan.Cost.NumCommutativeSwaps++;
           Plan.Cost.DivBenefit +=
-              getInstructionBenefit(U) + getCoalescingBonus(U, V);
+              getPairBenefit(U, V) + getCoalescingBonus(U, V);
 
           unsigned NumOps = U->getNumOperands();
           for (unsigned K = 0; K < NumOps; ++K) {

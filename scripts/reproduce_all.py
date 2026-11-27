@@ -192,8 +192,9 @@ def build_hsaco_from_ir(in_ll, work_dir, tag, rocm_path, rocm_llvm, arch, link_o
 
 
 def run_suite_unit():
+    n_tests = len(list((REPO_ROOT / "test_b2b").glob("*.ll")))
     print("\n" + "=" * 78)
-    print("[SUITE: unit] Running 22 IR & CodeGen Invariant Tests")
+    print(f"[SUITE: unit] Running {n_tests} IR & CodeGen Invariant Tests")
     print("=" * 78)
     p = run_cmd([sys.executable, str(REPO_ROOT / "test_b2b/verify_codegen_invariants.py")], cwd=REPO_ROOT)
     print(p.stdout.strip())
