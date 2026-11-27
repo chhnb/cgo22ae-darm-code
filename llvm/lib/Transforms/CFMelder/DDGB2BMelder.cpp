@@ -4,6 +4,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
@@ -415,15 +416,96 @@ DDGB2BMelder::DDGB2BMelder(const TargetTransformInfo *TTI,
                            const DominatorTree *DT, const LoopInfo *LI)
     : TTI(TTI), GPUDA(GPUDA), AA(AA), DT(DT), LI(LI) {}
 
-unsigned DDGB2BMelder::estimateAMDGPUWavesPerSIMD(int VGPRs) {
+GPUOccupancyProfile DDGB2BMelder::getOccupancyProfile(const Function *F) {
+  GPUOccupancyProfile P; // Default: AMD GCN / gfx906 (256 VGPRs, gran=4, 10w)
+  if (!F || !F->getParent())
+    return P;
+
+  Triple TT(F->getParent()->getTargetTriple());
+  StringRef CPU = F->getFnAttribute("target-cpu").getValueAsString();
+  StringRef Feats = F->getFnAttribute("target-features").getValueAsString();
+
+  if (TT.isNVPTX()) {
+    // NVIDIA SM_70 / SM_80 / SM_90: 65536 32-bit regs/SM across 4 warp
+    // schedulers -> 512 warp-regs/scheduler, 8-reg/thread granularity, max 16
+    // warps/scheduler (12 on sm_75/sm_86/sm_89).
+    P.RegsPerSIMD = 512;
+    P.Granularity = 8;
+    P.MaxRegsPerThread = 255;
+    P.MaxWavesPerSIMD =
+        (CPU.startswith("sm_75") || CPU.startswith("sm_86") ||
+         CPU.startswith("sm_89"))
+            ? 12
+            : 16;
+    P.HighPressureFloor = 200;
+    P.ArchName = "nvptx";
+    return P;
+  }
+
+  if (TT.isAMDGPU() || !CPU.empty()) {
+    // AMD CDNA2 / CDNA3 (MI200 gfx90a, MI300 gfx940/941/942):
+    // 512 unified VGPRs/SIMD, 8-VGPR granularity, max 8 waves/SIMD.
+    if (CPU.startswith("gfx90a") || CPU.startswith("gfx94")) {
+      P.RegsPerSIMD = 512;
+      P.Granularity = 8;
+      P.MaxRegsPerThread = 256;
+      P.MaxWavesPerSIMD = 8;
+      P.HighPressureFloor = 200;
+      P.ArchName = "amdgpu-cdna2+";
+      return P;
+    }
+    // AMD CDNA1 (MI100 gfx908): 256 ArchVGPRs/SIMD, 4-VGPR granularity, max 8w.
+    if (CPU.startswith("gfx908")) {
+      P.RegsPerSIMD = 256;
+      P.Granularity = 4;
+      P.MaxRegsPerThread = 256;
+      P.MaxWavesPerSIMD = 8;
+      P.HighPressureFloor = 100;
+      P.ArchName = "amdgpu-cdna1";
+      return P;
+    }
+    // AMD RDNA3 (gfx11xx): 1536 VGPRs/SIMD32 (Wave32, gran=12) or 768 (Wave64,
+    // gran=6), max 16 waves/SIMD.
+    if (CPU.startswith("gfx11")) {
+      bool Wave64 = Feats.contains("+wavefrontsize64");
+      P.RegsPerSIMD = Wave64 ? 768 : 1536;
+      P.Granularity = Wave64 ? 6 : 12;
+      P.MaxRegsPerThread = 256;
+      P.MaxWavesPerSIMD = 16;
+      P.HighPressureFloor = 200;
+      P.ArchName = Wave64 ? "amdgpu-rdna3-w64" : "amdgpu-rdna3-w32";
+      return P;
+    }
+    // AMD RDNA1 / RDNA2 (gfx10xx): 1024 VGPRs/SIMD32 (Wave32, gran=8) or 512
+    // (Wave64, gran=4), max 16 waves/SIMD (20 on gfx101x).
+    if (CPU.startswith("gfx10")) {
+      bool Wave64 = Feats.contains("+wavefrontsize64");
+      P.RegsPerSIMD = Wave64 ? 512 : 1024;
+      P.Granularity = Wave64 ? 4 : 8;
+      P.MaxRegsPerThread = 256;
+      P.MaxWavesPerSIMD = CPU.startswith("gfx101") ? 20 : 16;
+      P.HighPressureFloor = 200;
+      P.ArchName = Wave64 ? "amdgpu-rdna2-w64" : "amdgpu-rdna2-w32";
+      return P;
+    }
+  }
+  return P;
+}
+
+unsigned DDGB2BMelder::estimateWavesPerSIMD(int VGPRs, const Function *F) {
+  GPUOccupancyProfile P = getOccupancyProfile(F);
   if (VGPRs <= 0)
-    return 10;
-  // gfx906 / GCN: 256 VGPRs per SIMD, allocated in 4-VGPR granularity,
-  // capped at 10 waves/SIMD (1 wave if > 128 VGPRs).
-  int Alloc = ((VGPRs + 3) / 4) * 4;
-  if (Alloc > 256)
+    return P.MaxWavesPerSIMD;
+  unsigned Gran = std::max(1u, P.Granularity);
+  unsigned Alloc =
+      ((static_cast<unsigned>(VGPRs) + Gran - 1) / Gran) * Gran;
+  if (Alloc > P.MaxRegsPerThread || Alloc > P.RegsPerSIMD)
     return 1;
-  return std::min(10u, static_cast<unsigned>(256 / Alloc));
+  return std::min(P.MaxWavesPerSIMD, std::max(1u, P.RegsPerSIMD / Alloc));
+}
+
+unsigned DDGB2BMelder::estimateAMDGPUWavesPerSIMD(int VGPRs) {
+  return estimateWavesPerSIMD(VGPRs, nullptr);
 }
 
 int DDGB2BMelder::estimateLiveAcrossVGPR(BasicBlock *DivergentBB,
@@ -579,9 +661,9 @@ bool DDGB2BMelder::shouldProtectColdPathOccupancy(
     if (CachedHotPeak)
       *CachedHotPeak = HotPeak;
   }
-  unsigned WavesOrig = estimateAMDGPUWavesPerSIMD(TotalOrig);
-  unsigned WavesNew = estimateAMDGPUWavesPerSIMD(TotalNew);
-  unsigned HotWaves = estimateAMDGPUWavesPerSIMD(HotPeak);
+  unsigned WavesOrig = estimateWavesPerSIMD(TotalOrig, F);
+  unsigned WavesNew = estimateWavesPerSIMD(TotalNew, F);
+  unsigned HotWaves = estimateWavesPerSIMD(HotPeak, F);
 
   // Protect the hot loop's occupancy tier: reject cold-path VGPR growth that
   // drops below the cold block's own tier when near/above HotPeak, or drops
@@ -2232,10 +2314,12 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     // Avoid double-counting live-in operands already reflected in local peak,
     // and apply a 0.75x RA coalescing factor to SSA peak delta so estimated
     // VGPRs track AMDGPU physical allocation accurately.
+    Function *CurF = LeftBB->getParent();
+    GPUOccupancyProfile OccProf = getOccupancyProfile(CurF);
     int TotalOrig = std::max(LiveIn, Plan.Cost.PeakVGPROrig);
     int TotalNew = TotalOrig + (VGPRDelta * 3 + 3) / 4;
-    unsigned WavesOrig = estimateAMDGPUWavesPerSIMD(TotalOrig);
-    unsigned WavesNew = estimateAMDGPUWavesPerSIMD(TotalNew);
+    unsigned WavesOrig = estimateWavesPerSIMD(TotalOrig, CurF);
+    unsigned WavesNew = estimateWavesPerSIMD(TotalNew, CurF);
 
     Plan.Cost.LiveAcrossVGPR = LiveIn;
     Plan.Cost.WavesOrig = WavesOrig;
@@ -2244,10 +2328,10 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     if (TotalNew > TotalOrig && WavesNew < WavesOrig) {
       double OccLoss =
           static_cast<double>(WavesOrig - WavesNew) / static_cast<double>(WavesOrig);
-      // Smooth monotonic latency-hiding cliff curve on GCN/CDNA:
-      //  - WavesNew <= 1 (>128 VGPRs): eliminates all multi-wave latency hiding.
-      //  - WavesNew == 2 (3->2 waves, -33% occ): severe cliff on VMEM kernels.
-      //  - WavesNew <= 4 (5->4 / 4->3): noticeable latency-hiding loss.
+      // Smooth monotonic latency-hiding cliff curve across GPU architectures:
+      //  - WavesNew <= 1: eliminates all multi-wave latency hiding.
+      //  - WavesNew == 2: severe cliff on memory-latency-bound kernels.
+      //  - WavesNew <= 4: noticeable latency-hiding loss.
       //  - WavesNew >= 5: gentler penalty so high-value divergence wins.
       double OccMult = (WavesNew <= 1) ? 1.50
                        : (WavesNew == 2) ? 0.85
@@ -2256,9 +2340,10 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       double OccPenalty = OccDropWeight * OccMult * OccLoss;
       Plan.Cost.RegPressureCost += OccPenalty;
     }
-    if (TotalNew > TotalOrig && TotalOrig >= 100) {
-      // Already in the 128-VGPR cliff danger zone before merging: penalize
-      // every incremental VGPR steeply to keep the kernel at >=2 waves/SIMD.
+    if (TotalNew > TotalOrig &&
+        TotalOrig >= static_cast<int>(OccProf.HighPressureFloor)) {
+      // Already approaching the architecture's high-register occupancy cliff
+      // before merging: penalize incremental VGPRs steeply.
       Plan.Cost.RegPressureCost += VGPRDelta * (CostRegWeight * 4.0);
     }
 
@@ -2269,7 +2354,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         isColdPathInHotLoopKernel(DivergentBB, LI) && TotalNew > TotalOrig) {
       Function *F = DivergentBB->getParent();
       int HotPeak = getCachedHotLoopPeakVGPR(*F);
-      unsigned HotWaves = estimateAMDGPUWavesPerSIMD(HotPeak);
+      unsigned HotWaves = estimateWavesPerSIMD(HotPeak, F);
       bool CrossesHotTier = (HotPeak > 0 && WavesNew < HotWaves);
       bool CrossesOwnNearHot =
           (WavesNew < WavesOrig && (HotPeak <= 0 || TotalNew + 4 >= HotPeak));

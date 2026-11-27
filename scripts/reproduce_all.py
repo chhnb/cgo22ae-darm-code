@@ -547,6 +547,7 @@ def main():
     ap.add_argument("--ced-dir", default="/tmp/ced_eval")
     ap.add_argument("--darm-benchmarks-dir", default="/data/home/chh/cgo22ae-darm-benchmarks")
     ap.add_argument("--verify-strict", action="store_true", help="Also run -fp-contract=off bit-exactness check on hydro_cal")
+    ap.add_argument("--plot", action="store_true", help="Generate PNG charts via scripts/plot_results.py after running")
     ap.add_argument("--out-dir", default="/tmp/ddg_cfmelder_repro")
     args = ap.parse_args()
 
@@ -597,6 +598,15 @@ def main():
                     r["isa_base"]["isa"], r["isa_ddg"]["isa"] if r["isa_ddg"] else -1,
                 ])
         print(f"[DONE] Open-source CSV written to:    {csv_out}")
+
+    if args.plot:
+        plot_script = REPO_ROOT / "scripts/plot_results.py"
+        if plot_script.exists():
+            subprocess.run(
+                [sys.executable, str(plot_script), "--summary", str(json_out),
+                 "--out-dir", str(out_dir / "plots")],
+                check=False,
+            )
 
 
 if __name__ == "__main__":

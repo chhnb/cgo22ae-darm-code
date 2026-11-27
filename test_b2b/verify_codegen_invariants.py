@@ -200,6 +200,16 @@ def check_targeted_cases(case_name, funcs):
         if re.search(r"\bbr i1\b", f1):
             errors.append("[21/test_no_shadowing_and_fp64_div] expected branchless merge (0 br i1; pure fadd double speculated & no i1 shadowing)")
 
+    elif case_name == "22_multi_arch_occupancy_profiles.ll":
+        f_gcn = funcs["cliff_gfx906"]
+        f_rdna = funcs["cliff_gfx1100"]
+        loads_gcn = len(re.findall(r"=\s*load\b", f_gcn))
+        loads_rdna = len(re.findall(r"=\s*load\b", f_rdna))
+        if loads_gcn != 5:
+            errors.append(f"[22/cliff_gfx906] expected occupancy cliff to reject merge (5 loads kept), got {loads_gcn}")
+        if loads_rdna != 3:
+            errors.append(f"[22/cliff_gfx1100] expected RDNA3 (1536 VGPRs/SIMD) to accept merge (3 loads), got {loads_rdna}")
+
     return errors
 
 

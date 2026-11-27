@@ -100,6 +100,18 @@ struct B2BPlan {
 };
 
 /// DDG-based Basic-Block-to-Basic-Block melder tailored for AMDGPU / ROCm.
+/// Target-specific GPU SIMD register-file and occupancy profile.
+/// Automatically derived from Module TargetTriple + Function target-cpu /
+/// target-features (supports AMD GCN, CDNA1/2/3, RDNA1/2/3, and NVIDIA NVPTX).
+struct GPUOccupancyProfile {
+  unsigned RegsPerSIMD = 256;       // Vector regs per SIMD / warp scheduler
+  unsigned Granularity = 4;         // Register allocation granularity
+  unsigned MaxRegsPerThread = 256;  // Max architectural regs/thread before spill
+  unsigned MaxWavesPerSIMD = 10;    // Hardware max waves/warps per SIMD
+  unsigned HighPressureFloor = 100; // Steep incremental penalty floor
+  const char *ArchName = "amdgpu-gcn";
+};
+
 class DDGB2BMelder {
 public:
   DDGB2BMelder(const TargetTransformInfo *TTI,
@@ -107,8 +119,15 @@ public:
                const DominatorTree *DT = nullptr,
                const LoopInfo *LI = nullptr);
 
-  /// Exact AMDGPU GCN/gfx906 occupancy tier function: waves/SIMD achievable
-  /// for a given VGPR count (256 VGPRs/SIMD, 4-VGPR allocation granularity).
+  /// Infer the GPU SIMD register-file & occupancy profile from F's target
+  /// triple, target-cpu, and target-features (defaults to GCN/gfx906 if absent).
+  static GPUOccupancyProfile getOccupancyProfile(const Function *F);
+
+  /// Target-aware GPU occupancy tier function: achievable waves/warps per SIMD
+  /// for a given per-thread vector register count.
+  static unsigned estimateWavesPerSIMD(int VGPRs, const Function *F = nullptr);
+
+  /// Legacy alias for estimateWavesPerSIMD(VGPRs, nullptr) (GCN/gfx906 default).
   static unsigned estimateAMDGPUWavesPerSIMD(int VGPRs);
 
   /// Estimate divergent 32-bit VGPR slots live across DivergentBB (defined
