@@ -126,10 +126,14 @@ def main():
     ap.add_argument("--out-dir", default="/tmp/ddg_cfmelder_repro/plots")
     args = ap.parse_args()
 
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    import numpy as np
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import numpy as np
+    except ImportError as exc:
+        print(f"[PLOT] Skipped chart generation ({exc}; install matplotlib & numpy to enable)")
+        return
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
