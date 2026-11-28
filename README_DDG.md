@@ -77,7 +77,7 @@ All numbers measured with **100% default flags** (`-cfmelder -cfmelder-b2b-mode=
 ## One-Click Reproduction
 
 ```bash
-# 1. Run IR & CodeGen unit invariant suite (25 tests)
+# 1. Run IR & CodeGen unit invariant suite (26 tests)
 ./scripts/reproduce_all.sh --suite unit
 
 # 2. Run 7 self-contained open-source scientific GPU kernels (benchmarks_oss/)

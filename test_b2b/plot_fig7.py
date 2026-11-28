@@ -168,8 +168,10 @@ def main():
     ax2.legend(loc="upper right", frameon=True, fontsize=8.5, ncol=4)
 
     fig.savefig(OUT_PNG, dpi=180)
-    shutil.copyfile(OUT_PNG, ARTIFACT_PNG)
-    print(f"\nSaved chart to:\n  {OUT_PNG}\n  {ARTIFACT_PNG}")
+    print(f"\nSaved chart to:\n  {OUT_PNG}")
+    if os.path.isdir(os.path.dirname(ARTIFACT_PNG)):
+        shutil.copyfile(OUT_PNG, ARTIFACT_PNG)
+        print(f"  {ARTIFACT_PNG}")
 
 
 if __name__ == "__main__":

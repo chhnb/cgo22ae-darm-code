@@ -39,60 +39,6 @@ bool RegionComparator::compare() {
   Mapping.clear();
   FlippedLeftBranches.clear();
 
-  // Preserve exact original ordered DFS in SW mode or when branch-flip disabled
-  if (B2BMeldingMode != CFMelderB2BMode::DDG || !EnableBranchFlipR2R) {
-    DenseMap<BasicBlock *, int> LabelMapR1;
-    DenseMap<BasicBlock *, int> LabelMapR2;
-    SmallVector<BasicBlock *, 0> StackR1;
-    SmallVector<BasicBlock *, 0> StackR2;
-
-    StackR1.push_back(R1->getEntry());
-    StackR2.push_back(R2->getEntry());
-    while (!StackR1.empty()) {
-      BasicBlock *CurrBlockR1 = StackR1.pop_back_val();
-      BasicBlock *CurrBlockR2 = StackR2.pop_back_val();
-      if (CurrBlockR1->getTerminator()->getNumSuccessors() !=
-          CurrBlockR2->getTerminator()->getNumSuccessors())
-        return false;
-      LabelMapR1.insert(
-          std::pair<BasicBlock *, int>(CurrBlockR1, LabelMapR1.size()));
-      LabelMapR2.insert(
-          std::pair<BasicBlock *, int>(CurrBlockR2, LabelMapR2.size()));
-      Mapping.insert(
-          std::pair<BasicBlock *, BasicBlock *>(CurrBlockR1, CurrBlockR2));
-
-      for (unsigned I = 0; I < CurrBlockR1->getTerminator()->getNumSuccessors();
-           I++) {
-        BasicBlock *SuccR1 = CurrBlockR1->getTerminator()->getSuccessor(I);
-        BasicBlock *SuccR2 = CurrBlockR2->getTerminator()->getSuccessor(I);
-        auto ItR1 = LabelMapR1.find(SuccR1);
-        auto ItR2 = LabelMapR2.find(SuccR2);
-
-        int SuccLabelR1 = (ItR1 != LabelMapR1.end()) ? ItR1->second : -1;
-        int SuccLabelR2 = (ItR2 != LabelMapR2.end()) ? ItR2->second : -1;
-        if (SuccLabelR1 != SuccLabelR2)
-          return false;
-        if ((SuccR1 == R1->getExit() && SuccR2 != R2->getExit()) ||
-            (SuccR1 != R1->getExit() && SuccR2 == R2->getExit()))
-          return false;
-
-        if (SuccR1 != R1->getExit() && SuccLabelR1 == -1 &&
-            SuccR2 != R2->getExit() && SuccLabelR2 == -1) {
-          StackR1.push_back(SuccR1);
-          StackR2.push_back(SuccR2);
-        }
-      }
-    }
-    return true;
-  }
-
-  // DDG mode: seed with a fast O(N) unflipped DFS first so large regions never
-  // fail due to backtracking budget exhaustion, then run branch-inversion-aware
-  // recursive isomorphism with bounded backtracking to pick highest similarity.
-  DenseMap<BasicBlock *, BasicBlock *> BestMap;
-  DenseSet<BasicBlock *> BestFlips;
-  double BestScore = -1.0;
-
   // Helper: check if two terminators are structurally compatible for R2R
   // melding (either matching BranchInsts or SwitchInsts with identical case
   // types and identical case values in order).
@@ -118,6 +64,60 @@ bool RegionComparator::compare() {
     }
     return true;
   };
+
+  // Preserve exact original ordered DFS in SW mode or when branch-flip disabled
+  if (B2BMeldingMode != CFMelderB2BMode::DDG || !EnableBranchFlipR2R) {
+    DenseMap<BasicBlock *, int> LabelMapR1;
+    DenseMap<BasicBlock *, int> LabelMapR2;
+    SmallVector<BasicBlock *, 0> StackR1;
+    SmallVector<BasicBlock *, 0> StackR2;
+
+    StackR1.push_back(R1->getEntry());
+    StackR2.push_back(R2->getEntry());
+    while (!StackR1.empty()) {
+      BasicBlock *CurrBlockR1 = StackR1.pop_back_val();
+      BasicBlock *CurrBlockR2 = StackR2.pop_back_val();
+      if (!terminatorsCompatible(CurrBlockR1->getTerminator(),
+                                 CurrBlockR2->getTerminator()))
+        return false;
+      LabelMapR1.insert(
+          std::pair<BasicBlock *, int>(CurrBlockR1, LabelMapR1.size()));
+      LabelMapR2.insert(
+          std::pair<BasicBlock *, int>(CurrBlockR2, LabelMapR2.size()));
+      Mapping.insert(
+          std::pair<BasicBlock *, BasicBlock *>(CurrBlockR1, CurrBlockR2));
+
+      for (unsigned I = 0; I < CurrBlockR1->getTerminator()->getNumSuccessors();
+           I++) {
+        BasicBlock *SuccR1 = CurrBlockR1->getTerminator()->getSuccessor(I);
+        BasicBlock *SuccR2 = CurrBlockR2->getTerminator()->getSuccessor(I);
+        auto ItR1 = LabelMapR1.find(SuccR1);
+        auto ItR2 = LabelMapR2.find(SuccR2);
+
+        int SuccLabelR1 = (ItR1 != LabelMapR1.end()) ? ItR1->second : -1;
+        int SuccLabelR2 = (ItR2 != LabelMapR2.end()) ? ItR2->second : -1;
+        if (SuccLabelR1 != SuccLabelR2)
+          return false;
+        if ((SuccR1 == R1->getExit() && SuccR2 != R2->getExit()) ||
+            (SuccR1 != R1->getExit() && SuccR2 == R2->getExit()))
+          return false;
+
+        if (SuccR1 != R1->getExit() && SuccLabelR1 == -1 &&
+            SuccR2 != R1->getExit() && SuccLabelR2 == -1) {
+          StackR1.push_back(SuccR1);
+          StackR2.push_back(SuccR2);
+        }
+      }
+    }
+    return true;
+  }
+
+  // DDG mode: seed with a fast O(N) unflipped DFS first so large regions never
+  // fail due to backtracking budget exhaustion, then run branch-inversion-aware
+  // recursive isomorphism with bounded backtracking to pick highest similarity.
+  DenseMap<BasicBlock *, BasicBlock *> BestMap;
+  DenseSet<BasicBlock *> BestFlips;
+  double BestScore = -1.0;
 
   {
     DenseMap<BasicBlock *, int> Lab1, Lab2;

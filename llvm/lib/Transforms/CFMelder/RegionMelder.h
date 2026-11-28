@@ -127,6 +127,8 @@ private:
                    Instruction *MergedI);
   void setOperendsForBr(BranchInst *LeftBr, BranchInst *RightBr,
                         BranchInst *MergedBr);
+  void splitExitTerminators(Instruction *LeftTerm, Instruction *RightTerm,
+                            Instruction *MergedTerm);
   Instruction *cloneInstruction(Instruction *OrigI, IRBuilder<> &Builder);
   void fixPhiNode(PHINode *Orig);
   void runPostOptimizations();

@@ -24,8 +24,21 @@ REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 sys.path.insert(0, SCRIPT_DIR)
 import verify_codegen_invariants as vci
 
+def _detect_rocm_llvm_bin():
+    if os.environ.get("ROCM_LLVM_BIN"):
+        return os.environ["ROCM_LLVM_BIN"]
+    for root in (os.environ.get("ROCM_PATH"), "/opt/rocm-6.3.3", "/opt/rocm"):
+        if not root:
+            continue
+        for sub in ("lib/llvm/bin", "llvm/bin"):
+            cand = os.path.join(root, sub)
+            if os.path.exists(os.path.join(cand, "llc")):
+                return cand
+    return "/opt/rocm-6.3.3/llvm/bin"
+
+
 LLVM12_BIN = os.path.join(REPO_ROOT, "build", "bin")
-ROCM_LLVM_BIN = os.environ.get("ROCM_LLVM_BIN", "/opt/rocm-6.3.3/llvm/bin")
+ROCM_LLVM_BIN = _detect_rocm_llvm_bin()
 SHIM_PATH = os.path.join(SCRIPT_DIR, "hip_dev_shim_ext.h")
 
 
@@ -39,16 +52,26 @@ def run_cmd(cmd, cwd=None, check=True):
     return p
 
 
-def estimate_waves_gfx906(vgprs):
+def estimate_waves(vgprs, mcpu="gfx906"):
+    if mcpu.startswith(("gfx90a", "gfx94")):
+        regs, gran, max_w = 512, 8, 8
+    elif mcpu.startswith("gfx908"):
+        regs, gran, max_w = 256, 4, 8
+    elif mcpu.startswith("gfx11"):
+        regs, gran, max_w = 1536, 12, 16
+    elif mcpu.startswith("gfx10"):
+        regs, gran, max_w = 1024, 8, (20 if mcpu.startswith("gfx101") else 16)
+    else:
+        regs, gran, max_w = 256, 4, 10
     if vgprs <= 0:
-        return 10
-    alloc = ((vgprs + 3) // 4) * 4
-    if alloc > 256:
+        return max_w
+    alloc = ((vgprs + gran - 1) // gran) * gran
+    if alloc > 256 or alloc > regs:
         return 1
-    return min(10, 256 // alloc)
+    return min(max_w, max(1, regs // alloc))
 
 
-def parse_isa_metrics(isa_text):
+def parse_isa_metrics(isa_text, mcpu="gfx906"):
     # Support both ROCm LLVM 18 (.vgpr_count / .amdhsa_next_free_vgpr) and LLVM 12
     vgprs = [int(x) for x in re.findall(r"(?:\.vgpr_count:|\.amdhsa_next_free_vgpr)\s+(\d+)", isa_text)]
     sgprs = [int(x) for x in re.findall(r"(?:\.sgpr_count:|\.amdhsa_next_free_sgpr)\s+(\d+)", isa_text)]
@@ -97,7 +120,7 @@ def parse_isa_metrics(isa_text):
         "vgpr": vgpr,
         "sgpr": sgpr,
         "spill": spill,
-        "waves": estimate_waves_gfx906(vgpr),
+        "waves": estimate_waves(vgpr, mcpu),
         "exec": exec_ops,
         "mask": cndmask,
         "vmem": vmem,
@@ -221,11 +244,11 @@ def eval_single_kernel(input_path, out_dir, mcpu="gfx906", extra_clang_flags=Non
         # Post-melding O3 cleanup + AMDGPU backend lowering
         run_cmd([be_opt, "-O3", "-S", after_ll, "-o", o3_ll])
         llc_common = [be_llc, o3_ll, "-O3", "-mtriple=amdgcn-amd-amdhsa", f"-mcpu={mcpu}"]
-        if has_rocm:
+        if has_rocm and mcpu.startswith("gfx9"):
             llc_common.append("-mattr=-xnack")
         run_cmd(llc_common + ["-filetype=asm", "-o", asm_s])
 
-        isa = parse_isa_metrics(open(asm_s).read())
+        isa = parse_isa_metrics(open(asm_s).read(), mcpu=mcpu)
 
         if be_lld and os.path.exists(be_lld):
             run_cmd(llc_common + ["-filetype=obj", "-o", obj_o])

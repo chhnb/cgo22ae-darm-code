@@ -210,6 +210,19 @@ def check_targeted_cases(case_name, funcs):
         if loads_rdna != 3:
             errors.append(f"[22/cliff_gfx1100] expected RDNA3 (1536 VGPRs/SIMD) to accept merge (3 loads), got {loads_rdna}")
 
+    elif case_name == "23_switch_b2b_and_loop_backedge_guards.ll":
+        f1 = funcs["b2b_non_diamond_switch_left"]
+        f2 = funcs["b2b_non_diamond_branch_left_switch_right"]
+        f3 = funcs["opaque_tail_separate_loop_header_guard"]
+        if len(re.findall(r"=\s*load\b", f1)) != 1:
+            errors.append("[23/b2b_non_diamond_switch_left] expected 2 loads merged -> 1")
+        if re.search(r"=\s*xor\s+i1\b", f1):
+            errors.append("[23/b2b_non_diamond_switch_left] expected dead negated cond xor i1 eliminated")
+        if len(re.findall(r"=\s*load\b", f2)) != 1:
+            errors.append("[23/b2b_non_diamond_branch_left_switch_right] expected 2 loads merged -> 1")
+        if "mw.elseif.gate:" in f3 or len(re.findall(r"=\s*load\b", f3)) != 2:
+            errors.append("[23/opaque_tail_separate_loop_header_guard] hot-loop latch was unexpectedly spliced by opaque-tail else-if")
+
     return errors
 
 

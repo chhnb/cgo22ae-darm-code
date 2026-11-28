@@ -994,10 +994,20 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       return false;
 
     // At least one arm is a direct edge to JoinBB (would become an empty stub).
+    BasicBlock *NonEmpty =
+        Pat.Arms[I].LeafBB ? Pat.Arms[I].LeafBB : Pat.Arms[J].LeafBB;
     BasicBlock *PredI = Pat.Arms[I].LeafBB ? Pat.Arms[I].LeafBB
                                            : Pat.Arms[I].ParentDispatchBB;
     BasicBlock *PredJ = Pat.Arms[J].LeafBB ? Pat.Arms[J].LeafBB
                                            : Pat.Arms[J].ParentDispatchBB;
+    SmallPtrSet<const Value *, 8> NonEmptyUsed;
+    if (NonEmpty) {
+      for (const Instruction &Inst : *NonEmpty)
+        for (const Use &Op : Inst.operands())
+          NonEmptyUsed.insert(Op.get());
+    }
+    SmallPtrSet<const Value *, 8> SeenExtraLive;
+    int ExtraStubVGPR = 0;
     double PhiSelCost = 0.0;
     for (PHINode &PN : Pat.JoinBB->phis()) {
       if (PN.getType()->isTokenTy())
@@ -1008,12 +1018,29 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
           PN.getIncomingValue(IdxI) != PN.getIncomingValue(IdxJ)) {
         int Slots = std::max(1, DDGB2BMelder::getVGPRSlots(PN.getType(), DL));
         PhiSelCost += DDGB2BMelder::getCostSelectUnit() * Slots;
+        int IdxStub = Pat.Arms[I].LeafBB ? IdxJ : IdxI;
+        const Value *VStub = PN.getIncomingValue(IdxStub);
+        if (VStub && !isa<Constant>(VStub) && !NonEmptyUsed.count(VStub) &&
+            (!GPUDA || !GPUDA->isUniform(*VStub)) &&
+            SeenExtraLive.insert(VStub).second) {
+          ExtraStubVGPR += DDGB2BMelder::getVGPRSlots(VStub->getType(), DL);
+        }
       }
     }
 
+    if (!ForceMerging && ExtraStubVGPR > 0) {
+      if (DDGB2BMelder::shouldProtectColdPathOccupancy(
+              Pat.EntryBB, ExtraStubVGPR, 0, &DT, &LI, GPUDA, CachedHotPeak))
+        return false;
+      int LiveIn = DDGB2BMelder::estimateLiveAcrossVGPR(
+          Pat.EntryBB, NonEmpty, nullptr, &DT, GPUDA, &LI);
+      int TotalNew = LiveIn + (ExtraStubVGPR * 3 + 3) / 4;
+      if (DDGB2BMelder::estimateWavesPerSIMD(TotalNew, F) <
+          DDGB2BMelder::estimateWavesPerSIMD(LiveIn, F))
+        return false;
+    }
+
     double SpecCost = 0.0;
-    BasicBlock *NonEmpty =
-        Pat.Arms[I].LeafBB ? Pat.Arms[I].LeafBB : Pat.Arms[J].LeafBB;
     if (NonEmpty) {
       unsigned PureCount = 0;
       for (Instruction &Inst : *NonEmpty) {
@@ -1901,7 +1928,8 @@ static bool tryMeldOpaqueTailElseIfPair(
   auto *Br0 = dyn_cast<BranchInst>(B0->getTerminator());
   if (!Br0 || !Br0->isConditional())
     return false;
-  if (GPUDA && GPUDA->isUniform(*Br0))
+  if (!ForceMerging && SkipUniformBranchInDDG && GPUDA &&
+      GPUDA->isUniform(*Br0))
     return false;
 
   Function *F = B0->getParent();
@@ -1923,8 +1951,10 @@ static bool tryMeldOpaqueTailElseIfPair(
     BasicBlock *Join = Term->getSuccessor(0);
     if (!Join || Join == B0 || Join == ExpectedPred || Join == Arm)
       return false;
-    // All outside uses of Arm defs must be PHINodes in Join.
+    // All outside uses of Arm defs must be PHINodes in Join (and no tokens).
     for (Instruction &I : *Arm) {
+      if (I.getType()->isTokenTy())
+        return false;
       for (User *U : I.users()) {
         auto *UI = dyn_cast<Instruction>(U);
         if (!UI)
@@ -1960,6 +1990,13 @@ static bool tryMeldOpaqueTailElseIfPair(
       if (!Arm1 || !TailBB || Arm1 == TailBB || Arm1 == Arm0 ||
           TailBB == Join0 || TailBB == B0 || TailBB == B1)
         continue;
+      // Reject general loop backedges (e.g. TailBB is an outer/separate loop
+      // header dominating B0) and never splice DecisionGate onto a hot loop
+      // path just to merge cold loop-exit arms.
+      if (DT.dominates(TailBB, B0) ||
+          LI.getLoopDepth(Arm0) < LI.getLoopDepth(B0) ||
+          LI.getLoopDepth(Arm1) < LI.getLoopDepth(B1))
+        continue;
 
       BasicBlock *Join1 = nullptr;
       if (!checkLeafToJoin(Arm1, B1, Join1) || Join1 != Join0)
@@ -1971,11 +2008,22 @@ static bool tryMeldOpaqueTailElseIfPair(
           WaveTouchedBBs.count(JoinBB))
         continue;
 
+      bool HasTokenPhi = false;
+      for (PHINode &PN : JoinBB->phis()) {
+        if (PN.getType()->isTokenTy()) {
+          HasTokenPhi = true;
+          break;
+        }
+      }
+      if (HasTokenPhi)
+        continue;
+
       // Collect any B1-defined values used outside B1 (in Arm1, TailBB, or
       // downstream) so they can be bridged cleanly via PHIs at DecisionGate.
       const DataLayout &DL = F->getParent()->getDataLayout();
       SmallVector<Instruction *, 8> B1OutsideDefs;
       double BridgePhiCost = 0.0;
+      bool HasTokenOutsideDef = false;
       for (Instruction &DefI : *B1) {
         if (DefI.isTerminator() || DefI.getType()->isVoidTy())
           continue;
@@ -1991,6 +2039,10 @@ static bool tryMeldOpaqueTailElseIfPair(
           }
         }
         if (UsedOutsideB1) {
+          if (DefI.getType()->isTokenTy()) {
+            HasTokenOutsideDef = true;
+            break;
+          }
           B1OutsideDefs.push_back(&DefI);
           if (UsedInArm1) {
             int Slots = 1;
@@ -2001,6 +2053,8 @@ static bool tryMeldOpaqueTailElseIfPair(
           }
         }
       }
+      if (HasTokenOutsideDef)
+        continue;
 
       // Plan-then-Commit GPU NetGain gate (pass ExplicitMergeBB = JoinBB so
       // JoinBB PHI seeds and PHI select costs are modeled accurately).

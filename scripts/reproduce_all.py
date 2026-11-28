@@ -6,7 +6,7 @@ Compares Baseline (unmodified O3) vs original DARM-SW (-cfmelder) vs DDG-Ours
 (-cfmelder -cfmelder-b2b-mode=ddg) on AMD ROCm GPUs (default: gfx906 / Radeon VII).
 
 Suites:
-  unit       : 25 IR & CodeGen invariant regression tests (test_b2b/)
+  unit       : 26 IR & CodeGen invariant regression tests (test_b2b/)
   oss        : 7 self-contained open-source scientific GPU kernels (benchmarks_oss/)
                - cholla_exact    (cholla-hydro/cholla Exact Godunov Riemann)
                - cholla_hlld     (cholla-hydro/cholla 6-wave MHD HLLD Riemann)
@@ -538,7 +538,7 @@ def run_suite_hydro_cal(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir):
     return res
 
 
-def run_suite_fig7(args, full_sweep=False):
+def run_suite_fig7(args, out_dir, full_sweep=False):
     script_name = "test_b2b/run_fig7_sweep.py" if full_sweep else "test_b2b/run_all_artifacts.py"
     fig7_script = REPO_ROOT / script_name
     darm_bench = Path(args.darm_benchmarks_dir)
@@ -551,6 +551,9 @@ def run_suite_fig7(args, full_sweep=False):
     print("=" * 78)
     env = dict(os.environ)
     env.setdefault("NRUNS", "3")
+    env.setdefault("OUT_ROOT", str(out_dir / "fig7_work"))
+    fig7_json = out_dir / "darm_fig7_results.json"
+    env.setdefault("OUT_JSON", str(fig7_json))
     env["GPU_ARCH"] = args.arch
     env["DARM_BENCHMARKS_DIR"] = str(darm_bench)
     env["LLVM12_BIN"] = str(REPO_ROOT / "build/bin")
@@ -570,7 +573,7 @@ def run_suite_fig7(args, full_sweep=False):
     )
     if p.returncode != 0:
         raise RuntimeError(f"{script_name} failed with rc={p.returncode}")
-    return {"completed": True, "full_sweep": full_sweep}
+    return {"completed": True, "full_sweep": full_sweep, "json": str(fig7_json) if full_sweep else None}
 
 
 def main():
@@ -608,9 +611,9 @@ def main():
             summary["hydro_cal"] = run_suite_hydro_cal(args, rocm_path, rocm_llvm, hipcc, hip_env, out_dir)
 
     if args.suite in ("all", "fig7"):
-        summary["fig7"] = run_suite_fig7(args, full_sweep=False)
+        summary["fig7"] = run_suite_fig7(args, out_dir, full_sweep=False)
     elif args.suite == "fig7_full":
-        summary["fig7_full"] = run_suite_fig7(args, full_sweep=True)
+        summary["fig7_full"] = run_suite_fig7(args, out_dir, full_sweep=True)
 
     json_out = out_dir / "results_summary.json"
     json_out.write_text(json.dumps(summary, indent=2))
@@ -638,11 +641,15 @@ def main():
     if args.plot:
         plot_script = REPO_ROOT / "scripts/plot_results.py"
         if plot_script.exists():
-            subprocess.run(
-                [sys.executable, str(plot_script), "--summary", str(json_out),
-                 "--out-dir", str(out_dir / "plots")],
-                check=False,
-            )
+            plot_cmd = [
+                sys.executable, str(plot_script),
+                "--summary", str(json_out),
+                "--out-dir", str(out_dir / "plots"),
+            ]
+            cand_fig7 = out_dir / "darm_fig7_results.json"
+            if cand_fig7.exists():
+                plot_cmd += ["--fig7", str(cand_fig7)]
+            subprocess.run(plot_cmd, check=False)
 
 
 if __name__ == "__main__":

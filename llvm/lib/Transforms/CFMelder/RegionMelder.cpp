@@ -343,33 +343,37 @@ void RegionMelder::fixOperends() {
       // set the operends of merged instruction
       MergedI = dyn_cast<Instruction>(OrigToMergedValues[L]);
 
-      if (isa<BranchInst>(L))
-        setOperendsForBr(dyn_cast<BranchInst>(L), dyn_cast<BranchInst>(R),
-                         dyn_cast<BranchInst>(MergedI));
-      else if (isa<SwitchInst>(L)) {
-        auto *LeftSw = cast<SwitchInst>(L);
-        auto *RightSw = cast<SwitchInst>(R);
-        auto *MergedSw = cast<SwitchInst>(MergedI);
-        assert(ExitBlockL && LeftSw->getParent() != ExitBlockL &&
-               "SwitchInst must be strictly inside the merged region");
-        Value *LeftCond = LeftSw->getCondition();
-        Value *RightCond = RightSw->getCondition();
-        if (OrigToMergedValues.count(LeftCond))
-          LeftCond = OrigToMergedValues[LeftCond];
-        if (OrigToMergedValues.count(RightCond))
-          RightCond = OrigToMergedValues[RightCond];
-        Value *MergedCond = LeftCond;
-        if (LeftCond != RightCond) {
-          IRBuilder<> Builder(MergedSw);
-          if (B2BMeldingMode == CFMelderB2BMode::DDG)
-            MergedCond = DDGB2BMelder::createCleanSelect(
-                MA.getDivergentCondition(), LeftCond, RightCond, Builder,
-                "r2r.sw.sel");
-          else
-            MergedCond = Builder.CreateSelect(MA.getDivergentCondition(),
-                                              LeftCond, RightCond);
+      if (LeftI->isTerminator() || RightI->isTerminator()) {
+        if (!ExitBlockL || LeftI->getParent() == ExitBlockL) {
+          splitExitTerminators(LeftI, RightI, MergedI);
+        } else if (isa<BranchInst>(L) && isa<BranchInst>(R)) {
+          setOperendsForBr(cast<BranchInst>(L), cast<BranchInst>(R),
+                           cast<BranchInst>(MergedI));
+        } else if (isa<SwitchInst>(L) && isa<SwitchInst>(R)) {
+          auto *LeftSw = cast<SwitchInst>(L);
+          auto *RightSw = cast<SwitchInst>(R);
+          auto *MergedSw = cast<SwitchInst>(MergedI);
+          Value *LeftCond = LeftSw->getCondition();
+          Value *RightCond = RightSw->getCondition();
+          if (OrigToMergedValues.count(LeftCond))
+            LeftCond = OrigToMergedValues[LeftCond];
+          if (OrigToMergedValues.count(RightCond))
+            RightCond = OrigToMergedValues[RightCond];
+          Value *MergedCond = LeftCond;
+          if (LeftCond != RightCond) {
+            IRBuilder<> Builder(MergedSw);
+            if (B2BMeldingMode == CFMelderB2BMode::DDG)
+              MergedCond = DDGB2BMelder::createCleanSelect(
+                  MA.getDivergentCondition(), LeftCond, RightCond, Builder,
+                  "r2r.sw.sel");
+            else
+              MergedCond = Builder.CreateSelect(MA.getDivergentCondition(),
+                                                LeftCond, RightCond);
+          }
+          MergedSw->setCondition(MergedCond);
+        } else {
+          llvm_unreachable("Unsupported internal region terminator pair");
         }
-        MergedSw->setCondition(MergedCond);
       } else
         setOperends(LeftI, RightI, MergedI);
 
@@ -472,10 +476,16 @@ void RegionMelder::setOperendsForBr(BranchInst *LeftBr, BranchInst *RightBr,
     return;
   }
 
-  // for branches in exit blocks : create two new basic blocks and copy left and
-  // right branches trasfer control to new blocks based on merge path
+  splitExitTerminators(LeftBr, RightBr, MergedBr);
+}
 
-  // create two new basic blocks and copy the branches from left and right sides
+void RegionMelder::splitExitTerminators(Instruction *LeftTerm,
+                                        Instruction *RightTerm,
+                                        Instruction *MergedTerm) {
+  // For terminators in exit blocks (or single-BB non-diamond merges where
+  // ExitBlockL is null): create two split blocks, clone LeftTerm and RightTerm
+  // (whether BranchInst, SwitchInst, etc.), remap their non-BB SSA operands,
+  // and dispatch from MergedTerm's block on MA.getDivergentCondition().
   BasicBlock *NewBbLeftBr =
       BasicBlock::Create(MA.getParentFunction()->getContext(),
                          "merged.branch.split", MA.getParentFunction());
@@ -483,34 +493,60 @@ void RegionMelder::setOperendsForBr(BranchInst *LeftBr, BranchInst *RightBr,
       BasicBlock::Create(MA.getParentFunction()->getContext(),
                          "merged.branch.split", MA.getParentFunction());
 
-  // clone the original branches and add them to new BBs
-  IRBuilder<> Builder(NewBbLeftBr);
-  Instruction *NewLeftBr = LeftBr->clone();
-  Instruction *NewRightBr = RightBr->clone();
-  Builder.Insert(NewLeftBr);
-  Builder.SetInsertPoint(NewBbRightBr);
-  Builder.Insert(NewRightBr);
-
-  // create a new branch in the merged block to set the targets based on
-  // mergepath remove exiting mergeBr
-  Builder.SetInsertPoint(MergedBr->getParent());
-  BranchInst *NewBi = Builder.CreateCondBr(MA.getDivergentCondition(),
-                                           NewBbLeftBr, NewBbRightBr);
-  MergedBr->eraseFromParent();
-
-  // update the value maps
-  MergedValuesToLeftValues[NewBi] = LeftBr;
-  MergedValuesToLeftValues[NewBi] = RightBr;
-  OrigToMergedValues[LeftBr] = NewBi;
-  OrigToMergedValues[RightBr] = NewBi;
-
-  // fix the phi uses in all successors
-  for (BasicBlock *SuccBb : dyn_cast<BranchInst>(NewLeftBr)->successors()) {
-    SuccBb->replacePhiUsesWith(LeftBr->getParent(), NewBbLeftBr);
+  Instruction *NewLeftTerm = LeftTerm->clone();
+  Instruction *NewRightTerm = RightTerm->clone();
+  for (unsigned I = 0; I < NewLeftTerm->getNumOperands(); ++I) {
+    Value *Op = NewLeftTerm->getOperand(I);
+    if (!isa<BasicBlock>(Op) && OrigToMergedValues.count(Op))
+      NewLeftTerm->setOperand(I, OrigToMergedValues[Op]);
+  }
+  for (unsigned I = 0; I < NewRightTerm->getNumOperands(); ++I) {
+    Value *Op = NewRightTerm->getOperand(I);
+    if (!isa<BasicBlock>(Op) && OrigToMergedValues.count(Op))
+      NewRightTerm->setOperand(I, OrigToMergedValues[Op]);
   }
 
-  for (BasicBlock *SuccBb : dyn_cast<BranchInst>(NewRightBr)->successors()) {
-    SuccBb->replacePhiUsesWith(RightBr->getParent(), NewBbRightBr);
+  IRBuilder<> Builder(NewBbLeftBr);
+  Builder.Insert(NewLeftTerm);
+  Builder.SetInsertPoint(NewBbRightBr);
+  Builder.Insert(NewRightTerm);
+
+  BasicBlock *MergedParent = MergedTerm->getParent();
+  BranchInst *NewBi = nullptr;
+  if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+    Value *SplitCond = MA.getDivergentCondition();
+    Value *OrigCond = SplitCond;
+    BasicBlock *TrueT = NewBbLeftBr;
+    BasicBlock *FalseT = NewBbRightBr;
+    if (DDGB2BMelder::stripNotCondition(SplitCond)) {
+      std::swap(TrueT, FalseT);
+      if (auto *OrigI = dyn_cast_or_null<Instruction>(OrigCond))
+        DeadUnwrappedConds.push_back(OrigI);
+    }
+    NewBi = DDGB2BMelder::createCleanCondBranch(SplitCond, TrueT, FalseT,
+                                                MergedParent);
+  } else {
+    Builder.SetInsertPoint(MergedParent);
+    NewBi = Builder.CreateCondBr(MA.getDivergentCondition(), NewBbLeftBr,
+                                 NewBbRightBr);
+  }
+  MergedTerm->eraseFromParent();
+
+  MergedValuesToLeftValues[NewBi] = LeftTerm;
+  MergedValuesToRightValues[NewBi] = RightTerm;
+  OrigToMergedValues[LeftTerm] = NewBi;
+  OrigToMergedValues[RightTerm] = NewBi;
+
+  SmallPtrSet<BasicBlock *, 8> SeenLeftSuccs, SeenRightSuccs;
+  for (unsigned S = 0; S < NewLeftTerm->getNumSuccessors(); ++S) {
+    BasicBlock *SuccBb = NewLeftTerm->getSuccessor(S);
+    if (SeenLeftSuccs.insert(SuccBb).second)
+      SuccBb->replacePhiUsesWith(LeftTerm->getParent(), NewBbLeftBr);
+  }
+  for (unsigned S = 0; S < NewRightTerm->getNumSuccessors(); ++S) {
+    BasicBlock *SuccBb = NewRightTerm->getSuccessor(S);
+    if (SeenRightSuccs.insert(SuccBb).second)
+      SuccBb->replacePhiUsesWith(RightTerm->getParent(), NewBbRightBr);
   }
 }
 
@@ -1090,6 +1126,11 @@ bool RegionMelder::merge(unsigned Index) {
       RegionToRegionMeldings++;
     }
     else{
+      if (B2BMeldingMode == CFMelderB2BMode::SW &&
+          (!isa<BranchInst>(EntryBlockL->getTerminator()) ||
+           !isa<BranchInst>(EntryBlockR->getTerminator()))) {
+        return false;
+      }
       BasicBlock* LeftUniqueSucc = EntryBlockL->getUniqueSuccessor();
       BasicBlock* RightUniqueSucc = EntryBlockR->getUniqueSuccessor();
       // if diamonf control-flow
