@@ -151,6 +151,7 @@ AcyclicQAPResult
 solveAcyclicQAP(const BasicBlock *LeftBB, const BasicBlock *RightBB,
                 const BlockDDGT &DDGL, const BlockDDGT &DDGR,
                 const DenseSet<PairKey> &MergePhiSeedSet,
+                const DenseSet<ValPair> &FreeExtSelects,
                 const AcyclicQAPConfig &Cfg, CanMatchFn &&canMatch,
                 IsCommFn &&isComm2Op, InstBenFn &&getInstBen,
                 CoalesceFn &&getCoalesce, VGPRSlotsFn &&getVGPRSlots) {
@@ -334,7 +335,8 @@ solveAcyclicQAP(const BasicBlock *LeftBB, const BasicBlock *RightBB,
           for (unsigned K = 0; K < NumOps; ++K) {
             Value *OpL = U->getOperand(K);
             Value *OpR = V->getOperand((Swap && Comm2) ? (1 - K) : K);
-            if (OpL == OpR || isa<UndefValue>(OpL) || isa<UndefValue>(OpR))
+            if (OpL == OpR || isa<UndefValue>(OpL) || isa<UndefValue>(OpR) ||
+                FreeExtSelects.count({OpL, OpR}))
               continue;
             if (!SeenOp.insert({OpL, OpR}).second)
               continue;
@@ -476,7 +478,8 @@ solveAcyclicQAP(const BasicBlock *LeftBB, const BasicBlock *RightBB,
             if (B.Compat[Cell])
               B.Grad[Cell] += opSelectCost(OpL) * XVal;
           }
-        } else if (!InL && !InR && SeenExt.insert({OpL, OpR}).second) {
+        } else if (!InL && !InR && !FreeExtSelects.count({OpL, OpR}) &&
+                   SeenExt.insert({OpL, OpR}).second) {
           ExtPairLoad[{OpL, OpR}] += XVal;
         }
       }
@@ -519,7 +522,7 @@ solveAcyclicQAP(const BasicBlock *LeftBB, const BasicBlock *RightBB,
   // Exact discrete QAP + Select-Caching objective evaluator F(M)
   auto evalDiscreteQAP = [&](const SmallVectorImpl<PairKey> &M) -> double {
     DenseSet<PairKey> MSet(M.begin(), M.end());
-    DenseSet<ValPair> ExtSelCache;
+    DenseSet<ValPair> ExtSelCache = FreeExtSelects;
     double Total = 0.0;
     for (const auto &P : M) {
       unsigned IL = P.first, IR = P.second;
@@ -920,7 +923,7 @@ solveAcyclicQAP(const BasicBlock *LeftBB, const BasicBlock *RightBB,
     };
     auto computeUB = [&]() -> UBRes {
       UBRes Res;
-      DenseSet<ValPair> PaidSel;
+      DenseSet<ValPair> PaidSel = FreeExtSelects;
       double DecidedB = 0.0;
       for (unsigned Pass = 0; Pass < 2; ++Pass) {
         for (unsigned IL = 0; IL < NL; ++IL) {

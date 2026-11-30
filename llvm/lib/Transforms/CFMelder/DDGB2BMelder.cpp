@@ -1176,17 +1176,26 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   };
 
   DenseSet<PairKey> MergePhiSeedSet;
+  DenseSet<darm_qap::ValPair> FreeExtSelects;
   if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
     for (PHINode &PN : Plan.MergeBB->phis()) {
       int IdxInL = PN.getBasicBlockIndex(LeftBB);
       int IdxInR = PN.getBasicBlockIndex(RightBB);
       if (IdxInL < 0 || IdxInR < 0)
         continue;
-      auto *InstL = dyn_cast<Instruction>(PN.getIncomingValue(IdxInL));
-      auto *InstR = dyn_cast<Instruction>(PN.getIncomingValue(IdxInR));
-      if (InstL && InstR && InstL->getParent() == LeftBB &&
-          InstR->getParent() == RightBB && canMatchInstructions(InstL, InstR)) {
+      Value *ValL = PN.getIncomingValue(IdxInL);
+      Value *ValR = PN.getIncomingValue(IdxInR);
+      auto *InstL = dyn_cast<Instruction>(ValL);
+      auto *InstR = dyn_cast<Instruction>(ValR);
+      bool InL = (InstL && InstL->getParent() == LeftBB);
+      bool InR = (InstR && InstR->getParent() == RightBB);
+      if (InL && InR && canMatchInstructions(InstL, InstR)) {
         MergePhiSeedSet.insert({DDGL.InstToIdx[InstL], DDGR.InstToIdx[InstR]});
+      } else if (!InL && !InR && ValL != ValR && !isa<UndefValue>(ValL) &&
+                 !isa<UndefValue>(ValR)) {
+        // MergeBB unconditionally emits select(cond, ValL, ValR) for this PHI,
+        // so reusing (ValL, ValR) inside the block incurs 0 additional select.
+        FreeExtSelects.insert({ValL, ValR});
       }
     }
   }
@@ -1201,7 +1210,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   QAPCfg.AuditExact = AuditExactQAPOracle;
 
   auto QAPRes = darm_qap::solveAcyclicQAP(
-      LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, QAPCfg,
+      LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, QAPCfg,
       [&](Instruction *U, Instruction *V) {
         return canMatchInstructions(U, V);
       },
