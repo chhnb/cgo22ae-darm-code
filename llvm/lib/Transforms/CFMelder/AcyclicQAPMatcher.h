@@ -154,7 +154,8 @@ solveAcyclicQAP(const BasicBlock *LeftBB, const BasicBlock *RightBB,
                 const DenseSet<ValPair> &FreeExtSelects,
                 const AcyclicQAPConfig &Cfg, CanMatchFn &&canMatch,
                 IsCommFn &&isComm2Op, InstBenFn &&getInstBen,
-                CoalesceFn &&getCoalesce, VGPRSlotsFn &&getVGPRSlots) {
+                CoalesceFn &&getCoalesce, VGPRSlotsFn &&getVGPRSlots,
+                const AcyclicQAPResult *Precomputed = nullptr) {
   AcyclicQAPResult Out;
   const unsigned NL = DDGL.Insts.size();
   const unsigned NR = DDGR.Insts.size();
@@ -638,6 +639,10 @@ solveAcyclicQAP(const BasicBlock *LeftBB, const BasicBlock *RightBB,
     return HasCycle;
   };
 
+  if (Precomputed) {
+    Out = *Precomputed;
+    Out.QAPObjective = evalDiscreteQAP(Out.Matching);
+  } else {
   // 3. Branch A: Bidirectional Frank-Wolfe iterations
   SmallVector<PairKey, 64> P0 = solveLinearOracle(/*UseOptimistic=*/true);
   DenseMap<PairKey, double> XMap;
@@ -855,6 +860,7 @@ solveAcyclicQAP(const BasicBlock *LeftBB, const BasicBlock *RightBB,
       break;
   }
   Out.QAPObjective = evalDiscreteQAP(Out.Matching);
+  }
 
   // 5. Optional Branch B: Exact Acyclic-QAP Branch-and-Bound Oracle
   if (Cfg.RunExactBnB && std::max(NL, NR) <= Cfg.ExactMaxInsts) {

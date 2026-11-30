@@ -1,5 +1,6 @@
 #include "DDGB2BMelder.h"
 #include "AcyclicQAPMatcher.h"
+#include "QPBOMatcher.h"
 #include "CFMelderUtils.h"
 #include "InstructionMatch.h"
 #include "llvm/ADT/DenseSet.h"
@@ -152,6 +153,22 @@ static cl::opt<unsigned> ExactQAPNodeBudget(
 static cl::opt<bool> AuditExactQAPOracle(
     "darm-qap-exact-audit", cl::init(false), cl::Hidden,
     cl::desc("Emit ORACLE_EXACT optimality-gap certificates per block pair"));
+
+enum class DDGInstMatcherKind { QPBO, FW };
+
+static cl::opt<DDGInstMatcherKind> DDGInstMatcherMode(
+    "darm-matcher", cl::init(DDGInstMatcherKind::QPBO), cl::Hidden,
+    cl::desc("Select DDG Stage-1 acyclic instruction matcher (qpbo = "
+             "Doubled-Graph s-t Min-Cut QPBO / Roof Duality, fw = "
+             "Bidirectional Frank-Wolfe QAP + 3-color DFS)"),
+    cl::values(clEnumValN(DDGInstMatcherKind::QPBO, "qpbo",
+                          "Doubled-Graph s-t Min-Cut (QPBO / Roof Duality)"),
+               clEnumValN(DDGInstMatcherKind::FW, "fw",
+                          "Bidirectional Frank-Wolfe QAP + 3-color DFS")));
+
+static cl::opt<bool> AuditQPBOStats(
+    "darm-audit-qpbo", cl::init(false), cl::Hidden,
+    cl::desc("Emit QPBO_STATS strong/weak persistency & tie-break counters"));
 
 } // namespace llvm
 
@@ -1200,8 +1217,6 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     }
   }
 
-  // Stage 1: Global Acyclic-QAP Matching (Frank-Wolfe + Submodular Select-Caching,
-  //          with optional -darm-qap-exact Branch-and-Bound Oracle).
   darm_qap::AcyclicQAPConfig QAPCfg;
   QAPCfg.CostSelectUnit = CostSelectUnit;
   QAPCfg.RunExactBnB = EnableExactQAPOracle;
@@ -1209,17 +1224,37 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   QAPCfg.ExactNodeBudget = ExactQAPNodeBudget;
   QAPCfg.AuditExact = AuditExactQAPOracle;
 
-  auto QAPRes = darm_qap::solveAcyclicQAP(
-      LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, QAPCfg,
-      [&](Instruction *U, Instruction *V) {
-        return canMatchInstructions(U, V);
-      },
-      [&](const Instruction *I) { return isCommutativeBinOp(I); },
-      [&](const Instruction *I) { return getInstructionBenefit(I); },
-      [&](const Instruction *U, const Instruction *V) {
-        return getCoalescingBonus(U, V);
-      },
-      [&](Type *Ty) { return getVGPRSlots(Ty, DL); });
+  auto canMatchCb = [&](Instruction *U, Instruction *V) {
+    return canMatchInstructions(U, V);
+  };
+  auto isCommCb = [&](const Instruction *I) { return isCommutativeBinOp(I); };
+  auto instBenCb = [&](const Instruction *I) {
+    return getInstructionBenefit(I);
+  };
+  auto coalesceCb = [&](const Instruction *U, const Instruction *V) {
+    return getCoalescingBonus(U, V);
+  };
+  auto vgprSlotsCb = [&](Type *Ty) { return getVGPRSlots(Ty, DL); };
+
+  darm_qap::QPBOStats QStats;
+  auto QAPRes =
+      (DDGInstMatcherMode == DDGInstMatcherKind::QPBO)
+          ? darm_qap::solveQPBOMatching(
+                LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
+                QAPCfg, canMatchCb, isCommCb, instBenCb, coalesceCb,
+                vgprSlotsCb, AuditQPBOStats ? &QStats : nullptr)
+          : darm_qap::solveAcyclicQAP(
+                LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
+                QAPCfg, canMatchCb, isCommCb, instBenCb, coalesceCb,
+                vgprSlotsCb);
+  if (AuditQPBOStats && QStats.TotalCands > 0) {
+    errs() << "QPBO_STATS fn=" << LeftBB->getParent()->getName()
+           << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
+           << " cands=" << QStats.TotalCands
+           << " strong=" << QStats.StrongPersist
+           << " weak=" << QStats.WeakPersist
+           << " odd_fixes=" << QStats.OddTieFixes << "\n";
+  }
 
   DenseSet<PairKey> PreferredPairs(QAPRes.Matching.begin(),
                                    QAPRes.Matching.end());
