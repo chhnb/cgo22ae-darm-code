@@ -434,20 +434,21 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
     Buckets[BIdx].NodesR.push_back(IR);
   }
 
-  DenseMap<const Value *, unsigned> ValCountL, ValCountR;
-  auto countSideOps = [&](const BlockDDGT &DDG, auto &Cnt) {
+  DenseMap<const Value *, unsigned> ExtCountL, ExtCountR;
+  auto countExtOps = [&](const BlockDDGT &DDG, const BasicBlock *BB,
+                         auto &Cnt) {
     for (Instruction *Inst : DDG.Insts) {
       SmallVector<const Value *, 4> Seen;
       for (Value *Op : Inst->operands())
-        if (!isa<UndefValue>(Op) &&
+        if (!isa<UndefValue>(Op) && !isInBlock(Op, BB) &&
             std::find(Seen.begin(), Seen.end(), Op) == Seen.end()) {
           Seen.push_back(Op);
           Cnt[Op]++;
         }
     }
   };
-  countSideOps(DDGL, ValCountL);
-  countSideOps(DDGR, ValCountR);
+  countExtOps(DDGL, LeftBB, ExtCountL);
+  countExtOps(DDGR, RightBB, ExtCountR);
 
   struct RawCand {
     unsigned IL, IR, BIdx, Row, Col;
@@ -455,6 +456,7 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
   };
   std::vector<RawCand> RawCands;
   DenseMap<PairKey, int> LargeCandMap;
+  const int64_t DiagWin = (std::max(NL, NR) > 512) ? 18 : 24;
 
   for (unsigned BIdx = 0; BIdx < Buckets.size(); ++BIdx) {
     auto &B = Buckets[BIdx];
@@ -465,7 +467,7 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
       B.Rows = B.Cols = 0;
       continue;
     }
-    const bool UseDense = (static_cast<uint64_t>(B.Rows) * B.Cols <= 32768ULL);
+    const bool UseDense = (static_cast<uint64_t>(B.Rows) * B.Cols <= 2048ULL);
     if (UseDense)
       B.DenseIdx.assign(static_cast<size_t>(B.Rows) * B.Cols, -1);
 
@@ -476,7 +478,7 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
         if (!UseDense) {
           int64_t Diff = std::abs(static_cast<int64_t>(R) * B.Cols -
                                   static_cast<int64_t>(C) * B.Rows);
-          if (Diff > static_cast<int64_t>(28) * std::max(B.Rows, B.Cols) &&
+          if (Diff > DiagWin * std::max(B.Rows, B.Cols) &&
               !MergePhiSeedSet.count({IL, B.NodesR[C]}))
             continue;
         }
@@ -588,10 +590,12 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
           }
         }
         Pen += SC;
-      } else {
+      } else if (!InL && !InR) {
         unsigned Mult =
-            std::max(1u, std::min(ValCountL.lookup(OpL), ValCountR.lookup(OpR)));
+            std::max(1u, std::min(ExtCountL.lookup(OpL), ExtCountR.lookup(OpR)));
         Pen += SC / static_cast<double>(Mult);
+      } else {
+        Pen += SC;
       }
     }
     OutBonus = Bonus;
@@ -696,30 +700,58 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
         const int64_t INF64 = std::numeric_limits<int64_t>::max() / 4;
         std::vector<int64_t> Pot(VTot, 0), Dist(VTot, INF64);
         std::vector<int> PrevU(VTot, -1), PrevE(VTot, -1);
+        std::vector<uint8_t> Vis(VTot, 0);
         using QItem = std::pair<int64_t, int>;
         std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> PQ;
 
         while (true) {
           std::fill(Dist.begin(), Dist.end(), INF64);
           Dist[Src0] = 0;
-          PQ.push({0, Src0});
-          while (!PQ.empty()) {
-            auto Top = PQ.top();
-            PQ.pop();
-            int64_t D = Top.first;
-            int U = Top.second;
-            if (D != Dist[U])
-              continue;
-            for (int EI = 0; EI < static_cast<int>(G[U].size()); ++EI) {
-              const MCEdge &E = G[U][EI];
-              if (E.Cap <= 0)
+          if (VTot <= 320) {
+            std::fill(Vis.begin(), Vis.end(), 0);
+            for (int Step = 0; Step < VTot; ++Step) {
+              int U = -1;
+              int64_t BestD = INF64;
+              for (int X = 0; X < VTot; ++X)
+                if (!Vis[X] && Dist[X] < BestD) {
+                  BestD = Dist[X];
+                  U = X;
+                }
+              if (U < 0)
+                break;
+              Vis[U] = 1;
+              for (int EI = 0; EI < static_cast<int>(G[U].size()); ++EI) {
+                const MCEdge &E = G[U][EI];
+                if (E.Cap <= 0)
+                  continue;
+                int64_t ND = BestD + E.Cost + Pot[U] - Pot[E.To];
+                if (ND < Dist[E.To]) {
+                  Dist[E.To] = ND;
+                  PrevU[E.To] = U;
+                  PrevE[E.To] = EI;
+                }
+              }
+            }
+          } else {
+            PQ.push({0, Src0});
+            while (!PQ.empty()) {
+              auto Top = PQ.top();
+              PQ.pop();
+              int64_t D = Top.first;
+              int U = Top.second;
+              if (D != Dist[U])
                 continue;
-              int64_t ND = D + E.Cost + Pot[U] - Pot[E.To];
-              if (ND < Dist[E.To]) {
-                Dist[E.To] = ND;
-                PrevU[E.To] = U;
-                PrevE[E.To] = EI;
-                PQ.push({ND, E.To});
+              for (int EI = 0; EI < static_cast<int>(G[U].size()); ++EI) {
+                const MCEdge &E = G[U][EI];
+                if (E.Cap <= 0)
+                  continue;
+                int64_t ND = D + E.Cost + Pot[U] - Pot[E.To];
+                if (ND < Dist[E.To]) {
+                  Dist[E.To] = ND;
+                  PrevU[E.To] = U;
+                  PrevE[E.To] = EI;
+                  PQ.push({ND, E.To});
+                }
               }
             }
           }
@@ -756,12 +788,11 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
       continue;
     SmallVector<SparseWeightedArc, 64> Arcs;
     for (unsigned Id : BucketRaw[BIdx]) {
-      if (RankScore[Id] <= -1e8)
-        continue;
       const auto &RC = RawCands[Id];
-      double W = std::max(0.05, RankScore[Id] + 0.10) +
+      double W = RankScore[Id] +
                  (MergePhiSeedSet.count({RC.IL, RC.IR}) ? 6.0 : 0.0);
-      Arcs.push_back({RC.Row, RC.Col, Id, W});
+      if (W > 1e-4)
+        Arcs.push_back({RC.Row, RC.Col, Id, W});
     }
     solveSparseMinCostMatching(B.Rows, B.Cols, Arcs, M1Ids);
   }
@@ -781,7 +812,8 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
       forEachOpPair(U, V, O == 1, [&](Value *OpL, Value *OpR, bool Ident) {
         if (Ident)
           return;
-        M1OpCnt[{OpL, OpR}]++;
+        if (!isInBlock(OpL, LeftBB) && !isInBlock(OpR, RightBB))
+          M1OpCnt[{OpL, OpR}]++;
         if (isInBlock(OpL, LeftBB) && isInBlock(OpR, RightBB)) {
           unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
           unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
@@ -802,15 +834,18 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
         if (Ident || FreeExtSelects.count({OpL, OpR}))
           return;
         double SC = opSelectCost(OpL);
-        if (isInBlock(OpL, LeftBB) && isInBlock(OpR, RightBB)) {
+        bool InL = isInBlock(OpL, LeftBB), InR = isInBlock(OpR, RightBB);
+        if (InL && InR) {
           unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
           unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
           if (P1L[DL] == static_cast<int>(DR))
             return;
           P += SC;
-        } else {
+        } else if (!InL && !InR) {
           unsigned Mult = std::max(1u, M1OpCnt.lookup({OpL, OpR}));
           P += SC / static_cast<double>(Mult);
+        } else {
+          P += SC;
         }
       });
       BestPen = std::min(BestPen, P);
@@ -822,18 +857,19 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
   // Flow 1*: Refined Primary Matching M^(1*) + Flow 2: Disjoint Runner-Up M^(2)
   SmallVector<unsigned, 128> M1StarIds, M2Ids;
   std::vector<uint8_t> InM1Star(NumRaw, 0);
+  const bool RunDisjointM2 = (std::max(NL, NR) <= 256);
   for (unsigned BIdx = 0; BIdx < Buckets.size(); ++BIdx) {
     const auto &B = Buckets[BIdx];
     if (!B.Rows || !B.Cols || BucketRaw[BIdx].empty())
       continue;
     SmallVector<SparseWeightedArc, 64> Arcs1;
     for (unsigned Id : BucketRaw[BIdx]) {
-      if (RankScore[Id] <= -1e8 && FlowRefined[Id] <= -0.05)
+      if (RankScore[Id] <= -1e8 && FlowRefined[Id] <= 0.0)
         continue;
       const auto &RC = RawCands[Id];
       double W = FlowRefined[Id] + 0.35 * std::max(0.0, RankScore[Id]) +
                  (MergePhiSeedSet.count({RC.IL, RC.IR}) ? 6.0 : 0.0);
-      if (W > 0.0)
+      if (W > 1e-4)
         Arcs1.push_back({RC.Row, RC.Col, Id, W});
     }
     unsigned PrevSz = M1StarIds.size();
@@ -841,17 +877,19 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
     for (unsigned K0 = PrevSz; K0 < M1StarIds.size(); ++K0)
       InM1Star[M1StarIds[K0]] = 1;
 
-    SmallVector<SparseWeightedArc, 64> Arcs2;
-    for (unsigned Id : BucketRaw[BIdx]) {
-      if (InM1Star[Id] || (RankScore[Id] <= -1e8 && FlowRefined[Id] <= -0.05))
-        continue;
-      const auto &RC = RawCands[Id];
-      double W = 0.50 * std::max(0.0, FlowRefined[Id] + 0.10) +
-                 0.50 * std::max(0.0, RankScore[Id] + 0.10);
-      if (W > 0.0)
-        Arcs2.push_back({RC.Row, RC.Col, Id, W});
+    if (RunDisjointM2) {
+      SmallVector<SparseWeightedArc, 64> Arcs2;
+      for (unsigned Id : BucketRaw[BIdx]) {
+        if (InM1Star[Id] || (RankScore[Id] <= 0.0 && FlowRefined[Id] <= 0.0))
+          continue;
+        const auto &RC = RawCands[Id];
+        double W = 0.50 * std::max(0.0, FlowRefined[Id]) +
+                   0.50 * std::max(0.0, RankScore[Id]);
+        if (W > 1e-4)
+          Arcs2.push_back({RC.Row, RC.Col, Id, W});
+      }
+      solveSparseMinCostMatching(B.Rows, B.Cols, Arcs2, M2Ids);
     }
-    solveSparseMinCostMatching(B.Rows, B.Cols, Arcs2, M2Ids);
   }
 
   struct CandNode {
