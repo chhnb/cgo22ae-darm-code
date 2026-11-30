@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <queue>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -226,9 +227,11 @@ public:
     int Timer = 0, NumScc = 0;
     SmallVector<int, 256> SccRep;
 
-    for (int Root = 2; Root < N; ++Root) {
+    // Visit Neg literals (odd) before Pos literals (even) so isolated 0-gain
+    // ties naturally place Neg in S (x_i = 0) without breaking sink-first order.
+    auto runTarjanFrom = [&](int Root) {
       if (InS[Root] || InT[Root] || Dfn[Root] >= 0)
-        continue;
+        return;
       CallStk.push_back({Root, 0});
       Dfn[Root] = Low[Root] = Timer++;
       Stk.push_back(Root);
@@ -268,10 +271,14 @@ public:
             Low[CallStk.back().U] = std::min(Low[CallStk.back().U], Low[DoneU]);
         }
       }
-    }
+    };
+    for (int Root = 3; Root < N; Root += 2)
+      runTarjanFrom(Root);
+    for (int Root = 2; Root < N; Root += 2)
+      runTarjanFrom(Root);
 
-    // Sink-first dual SCC assignment: put sink SCC c into S (+1) and its dual
-    // source SCC Dual(c) into T (-1) when c != Dual(c)
+    // Exact skew-symmetric sink-first dual SCC assignment: put sink SCC C into
+    // S (+1) and its dual source SCC Dual(C) into T (-1) whenever C != Dual(C).
     std::vector<int8_t> SccSide(NumScc, 0);
     for (int C = 0; C < NumScc; ++C) {
       if (SccSide[C] != 0)
@@ -279,21 +286,8 @@ public:
       int DualNode = DualOf[SccRep[C]];
       int DualC = (DualNode >= 0 && DualNode < N) ? SccId[DualNode] : -1;
       if (DualC >= 0 && DualC != C) {
-        // Prefer x_i = 0 on isolated 0-gain noise components (Pos -> T, Neg -> S)
-        bool IsPosRep = ((SccRep[C] & 1) == 0);
-        bool HasOutOrIn = false;
-        for (const Edge &E : Adj[SccRep[C]])
-          if (E.Cap > 0 || Adj[E.To][E.Rev].Cap > 0) {
-            HasOutOrIn = true;
-            break;
-          }
-        if (!HasOutOrIn && IsPosRep) {
-          SccSide[C] = -1;
-          SccSide[DualC] = +1;
-        } else {
-          SccSide[C] = +1;
-          SccSide[DualC] = -1;
-        }
+        SccSide[C] = +1;
+        SccSide[DualC] = -1;
       }
     }
 
@@ -642,46 +636,251 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
     }
   }
 
-  SmallVector<unsigned, 256> Order;
-  Order.reserve(NumRaw);
+  //===--------------------------------------------------------------------===//
+  // 1b. Degree-<=2 Two-Matching Network-Flow Sparsification (M^(1*) U M^(2))
+  //     Constructs a K_3-free bipartite candidate subgraph via Successive
+  //     Shortest Path (Dijkstra + Johnson potentials) Min-Cost Max-Flow so
+  //     1-to-1 constraints have ZERO >=3-clique LP integrality gap in QPBO!
+  //===--------------------------------------------------------------------===//
+  struct SparseWeightedArc {
+    unsigned Row, Col, RawId;
+    double Weight;
+  };
+  auto solveSparseMinCostMatching =
+      [](unsigned Rows, unsigned Cols,
+         const SmallVectorImpl<SparseWeightedArc> &Arcs,
+         SmallVectorImpl<unsigned> &OutRawIds) {
+        if (!Rows || !Cols || Arcs.empty())
+          return;
+        const bool Flip = (Rows > Cols);
+        const unsigned NL0 = Flip ? Cols : Rows;
+        const unsigned NR0 = Flip ? Rows : Cols;
+        double MaxW = 0.0;
+        for (const auto &A : Arcs)
+          if (A.Weight > MaxW)
+            MaxW = A.Weight;
+        if (MaxW <= 0.0)
+          return;
+        const int64_t Shift =
+            static_cast<int64_t>(std::llround((MaxW + 1.0) * 10000.0));
+
+        struct MCEdge {
+          int To, Rev;
+          int Cap;
+          int64_t Cost;
+          int RawId;
+        };
+        const int Src0 = 0, Snk0 = static_cast<int>(1 + NL0 + NR0);
+        const int VTot = Snk0 + 1;
+        std::vector<SmallVector<MCEdge, 8>> G(VTot);
+        auto addMC = [&](int U, int V, int Cap, int64_t Cost, int RId) {
+          G[U].push_back({V, static_cast<int>(G[V].size()), Cap, Cost, RId});
+          G[V].push_back(
+              {U, static_cast<int>(G[U].size()) - 1, 0, -Cost, -1});
+        };
+        for (unsigned I = 0; I < NL0; ++I)
+          addMC(Src0, 1 + static_cast<int>(I), 1, 0, -1);
+        for (unsigned J = 0; J < NR0; ++J)
+          addMC(1 + static_cast<int>(NL0 + J), Snk0, 1, 0, -1);
+        for (const auto &A : Arcs) {
+          if (A.Weight <= 0.0)
+            continue;
+          unsigned R = Flip ? A.Col : A.Row;
+          unsigned C = Flip ? A.Row : A.Col;
+          int64_t Cost = std::max<int64_t>(
+              0, Shift - static_cast<int64_t>(std::llround(A.Weight * 10000.0)));
+          addMC(1 + static_cast<int>(R), 1 + static_cast<int>(NL0 + C), 1, Cost,
+                static_cast<int>(A.RawId));
+        }
+
+        const int64_t INF64 = std::numeric_limits<int64_t>::max() / 4;
+        std::vector<int64_t> Pot(VTot, 0), Dist(VTot, INF64);
+        std::vector<int> PrevU(VTot, -1), PrevE(VTot, -1);
+        using QItem = std::pair<int64_t, int>;
+        std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> PQ;
+
+        while (true) {
+          std::fill(Dist.begin(), Dist.end(), INF64);
+          Dist[Src0] = 0;
+          PQ.push({0, Src0});
+          while (!PQ.empty()) {
+            auto Top = PQ.top();
+            PQ.pop();
+            int64_t D = Top.first;
+            int U = Top.second;
+            if (D != Dist[U])
+              continue;
+            for (int EI = 0; EI < static_cast<int>(G[U].size()); ++EI) {
+              const MCEdge &E = G[U][EI];
+              if (E.Cap <= 0)
+                continue;
+              int64_t ND = D + E.Cost + Pot[U] - Pot[E.To];
+              if (ND < Dist[E.To]) {
+                Dist[E.To] = ND;
+                PrevU[E.To] = U;
+                PrevE[E.To] = EI;
+                PQ.push({ND, E.To});
+              }
+            }
+          }
+          if (Dist[Snk0] >= INF64)
+            break;
+          int64_t TrueCost = Dist[Snk0] + Pot[Snk0] - Pot[Src0];
+          if (TrueCost >= Shift)
+            break; // Net marginal weight gain <= 0
+          for (int U = 0; U < VTot; ++U)
+            if (Dist[U] < INF64)
+              Pot[U] += Dist[U];
+          for (int V = Snk0; V != Src0; V = PrevU[V]) {
+            int U = PrevU[V], EI = PrevE[V];
+            G[U][EI].Cap -= 1;
+            G[V][G[U][EI].Rev].Cap += 1;
+          }
+        }
+
+        for (unsigned I = 0; I < NL0; ++I)
+          for (const MCEdge &E : G[1 + I])
+            if (E.RawId >= 0 && E.Cap == 0)
+              OutRawIds.push_back(static_cast<unsigned>(E.RawId));
+      };
+
+  SmallVector<SmallVector<unsigned, 32>, 24> BucketRaw(Buckets.size());
   for (unsigned Id = 0; Id < NumRaw; ++Id)
-    if (RankScore[Id] > -1e8)
-      Order.push_back(Id);
+    BucketRaw[RawCands[Id].BIdx].push_back(Id);
 
-  std::sort(Order.begin(), Order.end(), [&](unsigned A, unsigned B) {
-    bool PhiA = MergePhiSeedSet.count({RawCands[A].IL, RawCands[A].IR});
-    bool PhiB = MergePhiSeedSet.count({RawCands[B].IL, RawCands[B].IR});
-    if (PhiA != PhiB)
-      return PhiA;
-    return (std::abs(RankScore[A] - RankScore[B]) > 1e-9)
-               ? (RankScore[A] > RankScore[B])
-               : (A < B);
-  });
+  // Flow 1: Global Product-DAG Walk Min-Cost Flow -> M^(1)
+  SmallVector<unsigned, 128> M1Ids;
+  for (unsigned BIdx = 0; BIdx < Buckets.size(); ++BIdx) {
+    const auto &B = Buckets[BIdx];
+    if (!B.Rows || !B.Cols || BucketRaw[BIdx].empty())
+      continue;
+    SmallVector<SparseWeightedArc, 64> Arcs;
+    for (unsigned Id : BucketRaw[BIdx]) {
+      if (RankScore[Id] <= -1e8)
+        continue;
+      const auto &RC = RawCands[Id];
+      double W = std::max(0.05, RankScore[Id] + 0.10) +
+                 (MergePhiSeedSet.count({RC.IL, RC.IR}) ? 6.0 : 0.0);
+      Arcs.push_back({RC.Row, RC.Col, Id, W});
+    }
+    solveSparseMinCostMatching(B.Rows, B.Cols, Arcs, M1Ids);
+  }
 
-  const unsigned MaxDeg =
-      (std::max(NL, NR) > 512) ? 3u : ((std::max(NL, NR) > 192) ? 4u : 6u);
-  SmallVector<unsigned, 64> DegL(NL, 0), DegR(NR, 0);
+  // Compute 1-step M^(1)-consistent edge scores (resolves symmetric leaf tiles)
+  SmallVector<int, 64> P1L(NL, -1);
+  for (unsigned Id : M1Ids)
+    P1L[RawCands[Id].IL] = static_cast<int>(RawCands[Id].IR);
+
+  DenseMap<ValPair, unsigned> M1OpCnt;
+  DenseMap<PairKey, double> DownSav1;
+  for (unsigned Id : M1Ids) {
+    const auto &RC = RawCands[Id];
+    Instruction *U = DDGL.Insts[RC.IL], *V = DDGR.Insts[RC.IR];
+    bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
+    for (unsigned O = 0; O < (Comm2 ? 2u : 1u); ++O)
+      forEachOpPair(U, V, O == 1, [&](Value *OpL, Value *OpR, bool Ident) {
+        if (Ident)
+          return;
+        M1OpCnt[{OpL, OpR}]++;
+        if (isInBlock(OpL, LeftBB) && isInBlock(OpR, RightBB)) {
+          unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
+          unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
+          DownSav1[{DL, DR}] += opSelectCost(OpL);
+        }
+      });
+  }
+
+  std::vector<double> FlowRefined(NumRaw, -1e9);
+  for (unsigned Id = 0; Id < NumRaw; ++Id) {
+    const auto &RC = RawCands[Id];
+    Instruction *U = DDGL.Insts[RC.IL], *V = DDGR.Insts[RC.IR];
+    bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
+    double BestPen = 1e18;
+    for (unsigned O = 0; O < (Comm2 ? 2u : 1u); ++O) {
+      double P = 0.0;
+      forEachOpPair(U, V, O == 1, [&](Value *OpL, Value *OpR, bool Ident) {
+        if (Ident || FreeExtSelects.count({OpL, OpR}))
+          return;
+        double SC = opSelectCost(OpL);
+        if (isInBlock(OpL, LeftBB) && isInBlock(OpR, RightBB)) {
+          unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
+          unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
+          if (P1L[DL] == static_cast<int>(DR))
+            return;
+          P += SC;
+        } else {
+          unsigned Mult = std::max(1u, M1OpCnt.lookup({OpL, OpR}));
+          P += SC / static_cast<double>(Mult);
+        }
+      });
+      BestPen = std::min(BestPen, P);
+    }
+    double DS = std::min(opSelectCost(U), DownSav1.lookup({RC.IL, RC.IR}));
+    FlowRefined[Id] = RC.BaseGain + DS - BestPen;
+  }
+
+  // Flow 1*: Refined Primary Matching M^(1*) + Flow 2: Disjoint Runner-Up M^(2)
+  SmallVector<unsigned, 128> M1StarIds, M2Ids;
+  std::vector<uint8_t> InM1Star(NumRaw, 0);
+  for (unsigned BIdx = 0; BIdx < Buckets.size(); ++BIdx) {
+    const auto &B = Buckets[BIdx];
+    if (!B.Rows || !B.Cols || BucketRaw[BIdx].empty())
+      continue;
+    SmallVector<SparseWeightedArc, 64> Arcs1;
+    for (unsigned Id : BucketRaw[BIdx]) {
+      if (RankScore[Id] <= -1e8 && FlowRefined[Id] <= -0.05)
+        continue;
+      const auto &RC = RawCands[Id];
+      double W = FlowRefined[Id] + 0.35 * std::max(0.0, RankScore[Id]) +
+                 (MergePhiSeedSet.count({RC.IL, RC.IR}) ? 6.0 : 0.0);
+      if (W > 0.0)
+        Arcs1.push_back({RC.Row, RC.Col, Id, W});
+    }
+    unsigned PrevSz = M1StarIds.size();
+    solveSparseMinCostMatching(B.Rows, B.Cols, Arcs1, M1StarIds);
+    for (unsigned K0 = PrevSz; K0 < M1StarIds.size(); ++K0)
+      InM1Star[M1StarIds[K0]] = 1;
+
+    SmallVector<SparseWeightedArc, 64> Arcs2;
+    for (unsigned Id : BucketRaw[BIdx]) {
+      if (InM1Star[Id] || (RankScore[Id] <= -1e8 && FlowRefined[Id] <= -0.05))
+        continue;
+      const auto &RC = RawCands[Id];
+      double W = 0.50 * std::max(0.0, FlowRefined[Id] + 0.10) +
+                 0.50 * std::max(0.0, RankScore[Id] + 0.10);
+      if (W > 0.0)
+        Arcs2.push_back({RC.Row, RC.Col, Id, W});
+    }
+    solveSparseMinCostMatching(B.Rows, B.Cols, Arcs2, M2Ids);
+  }
+
   struct CandNode {
     unsigned IL, IR;
     double BaseGain, Rank;
   };
   SmallVector<CandNode, 128> Cands;
   DenseMap<PairKey, unsigned> CandIdx;
-
-  for (unsigned RawId : Order) {
-    const auto &RC = RawCands[RawId];
-    bool IsPhi = MergePhiSeedSet.count({RC.IL, RC.IR});
-    if (!IsPhi && (DegL[RC.IL] >= MaxDeg || DegR[RC.IR] >= MaxDeg))
-      continue;
+  SmallVector<unsigned, 64> DegL(NL, 0), DegR(NR, 0);
+  auto addCandRaw = [&](unsigned Id) {
+    const auto &RC = RawCands[Id];
+    if (CandIdx.count({RC.IL, RC.IR}))
+      return;
+    double R = std::max(RankScore[Id], FlowRefined[Id]);
     unsigned Idx = Cands.size();
-    Cands.push_back({RC.IL, RC.IR, RC.BaseGain, RankScore[RawId]});
+    Cands.push_back({RC.IL, RC.IR, RC.BaseGain, R});
     CandIdx[{RC.IL, RC.IR}] = Idx;
     DegL[RC.IL]++;
     DegR[RC.IR]++;
-  }
-
-  // Upward closure expansion so chosen candidates retain their operand pairs
-  for (unsigned I = 0; I < Cands.size() && Cands.size() < 4096; ++I) {
+  };
+  for (unsigned Id : M1StarIds)
+    addCandRaw(Id);
+  for (unsigned Id : M2Ids)
+    addCandRaw(Id);
+  for (unsigned Id : M1Ids)
+    if (DegL[RawCands[Id].IL] < 2 && DegR[RawCands[Id].IR] < 2)
+      addCandRaw(Id);
+  // Upward operand closure strictly preserving Degree <= 2 (K_3-free!)
+  for (unsigned I = 0; I < Cands.size(); ++I) {
     Instruction *U = DDGL.Insts[Cands[I].IL], *V = DDGR.Insts[Cands[I].IR];
     bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
     for (unsigned O = 0; O < (Comm2 ? 2u : 1u); ++O)
@@ -690,17 +889,11 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
           return;
         unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
         unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
-        if (CandIdx.count({DL, DR}))
+        if (CandIdx.count({DL, DR}) || DegL[DL] >= 2 || DegR[DR] >= 2)
           return;
         int RId = getRawId(DL, DR);
-        if (RId >= 0 && RankScore[RId] > -1e8 && DegL[DL] < MaxDeg + 2 &&
-            DegR[DR] < MaxDeg + 2) {
-          unsigned NewIdx = Cands.size();
-          Cands.push_back({DL, DR, RawCands[RId].BaseGain, RankScore[RId]});
-          CandIdx[{DL, DR}] = NewIdx;
-          DegL[DL]++;
-          DegR[DR]++;
-        }
+        if (RId >= 0)
+          addCandRaw(static_cast<unsigned>(RId));
       });
   }
 
@@ -711,10 +904,10 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
   //===--------------------------------------------------------------------===//
   // 2. Build Skew-Symmetric Doubled QPBO Flow Network G_{2V}
   //===--------------------------------------------------------------------===//
-  // High precision (1e6) preserves fine-grained diagonal symmetry-breaking in
-  // large unrolled kernels (e.g. NL=2500) while staying >10^6x below int64 max.
-  constexpr double HALF_SCALE = 1000000.0;
-  constexpr int64_t INF_CAP = 1000000000000LL; // 1e12 << 2^62
+  // Scale 1e5 preserves fine diagonal symmetry-breaking while allowing up to
+  // 8 exact 2-branch probing symmetrizations (>10^5x below int64_t max).
+  constexpr double HALF_SCALE = 100000.0;
+  constexpr int64_t INF_CAP = 100000000000LL; // 1e11 << 2^62
   auto toHalfCap = [](double W) -> int64_t {
     return static_cast<int64_t>(std::llround(W * HALF_SCALE));
   };
@@ -895,86 +1088,63 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
   unsigned Strong0 = 0, Weak0 = 0, OddFixes = 0;
   Flow.extractQPBOPersistencies(Src, Snk, K, Val, &Strong0, &Weak0);
 
-  // Resolve any remaining odd-clique half-integral ties (Val[I] == -1) in O(1)
-  // batched residual max-flow rounds (at most 1 round for large K > 400, 4 for
-  // small K), avoiding O(K) max-flow / SCC recomputations on unrolled cliques.
+  // Resolve any remaining 2-cycle odd-triangle ties (Val[I] == -1) via Exact
+  // 2-Branch QPBO Min-Cut Probing (Cut(x_p=1) vs Cut(x_p=0)) on the residual
+  // network when K <= 400, plus Rank-ordered independent-set fallback.
+  auto hasConflictPair = [&](unsigned A, unsigned B) -> bool {
+    if (A == B || Cands[A].IL == Cands[B].IL || Cands[A].IR == Cands[B].IR)
+      return true;
+    if (A > B)
+      std::swap(A, B);
+    return AddedConflict.count({A, B}) > 0;
+  };
+
+  if (K <= 400) {
+    for (unsigned ProbeStep = 0; ProbeStep < 8; ++ProbeStep) {
+      int Pivot = -1;
+      double BestR = -1e18;
+      for (unsigned I = 0; I < K; ++I)
+        if (Val[I] == -1 && Cands[I].Rank > BestR) {
+          BestR = Cands[I].Rank;
+          Pivot = static_cast<int>(I);
+        }
+      if (Pivot < 0)
+        break;
+      ++OddFixes;
+      int64_t ProbeInf = INF_CAP << (ProbeStep + 1);
+      QPBODinicFlow Probe1 = Flow;
+      Probe1.addSymEdge(Src, posN(Pivot), ProbeInf);
+      int64_t Delta1 = Probe1.maxFlow(Src, Snk);
+
+      QPBODinicFlow Probe0 = Flow;
+      Probe0.addSymEdge(posN(Pivot), Snk, ProbeInf);
+      int64_t Delta0 = Probe0.maxFlow(Src, Snk);
+
+      bool PickOne =
+          (Delta1 < Delta0) || (Delta1 == Delta0 && Cands[Pivot].Rank > 0.0);
+      Flow = PickOne ? std::move(Probe1) : std::move(Probe0);
+      Flow.symmetrizeResidual();
+      SmallVector<int8_t, 128> NextVal;
+      Flow.extractQPBOPersistencies(Src, Snk, K, NextVal);
+      for (unsigned I = 0; I < K; ++I)
+        if (Val[I] == -1 && NextVal[I] != -1)
+          Val[I] = NextVal[I];
+      if (Val[Pivot] == -1)
+        Val[Pivot] = PickOne ? 1 : 0;
+    }
+  }
+
   SmallVector<unsigned, 64> Undec;
   for (unsigned I = 0; I < K; ++I)
     if (Val[I] == -1)
       Undec.push_back(I);
-
   if (!Undec.empty()) {
     std::sort(Undec.begin(), Undec.end(), [&](unsigned A, unsigned B) {
       return (std::abs(Cands[A].Rank - Cands[B].Rank) > 1e-9)
                  ? (Cands[A].Rank > Cands[B].Rank)
                  : (A < B);
     });
-    auto hasConflictPair = [&](unsigned A, unsigned B) -> bool {
-      if (A == B || Cands[A].IL == Cands[B].IL || Cands[A].IR == Cands[B].IR)
-        return true;
-      if (A > B)
-        std::swap(A, B);
-      return AddedConflict.count({A, B}) > 0;
-    };
-
-    const unsigned MaxTieFlows = (K > 400) ? 1u : 4u;
-    for (unsigned Round = 0; Round < MaxTieFlows; ++Round) {
-      SmallVector<unsigned, 16> Batch;
-      for (unsigned Idx : Undec) {
-        if (Val[Idx] != -1)
-          continue;
-        if (Cands[Idx].Rank <= 0.0) {
-          Batch.push_back(Idx);
-          if (Batch.size() >= 32)
-            break;
-          continue;
-        }
-        bool Clash = false;
-        for (unsigned Prev : Batch)
-          if (Cands[Prev].Rank > 0.0 && hasConflictPair(Idx, Prev)) {
-            Clash = true;
-            break;
-          }
-        if (!Clash) {
-          Batch.push_back(Idx);
-          if (Batch.size() >= 32)
-            break;
-        }
-      }
-      if (Batch.empty())
-        break;
-      OddFixes += Batch.size();
-      for (unsigned Idx : Batch) {
-        if (Cands[Idx].Rank > 0.0) {
-          Flow.addSymEdge(Src, posN(Idx), INF_CAP * 4);
-          Val[Idx] = 1;
-          for (unsigned J : ByL[Cands[Idx].IL])
-            if (J != Idx)
-              Val[J] = 0;
-          for (unsigned J : ByR[Cands[Idx].IR])
-            if (J != Idx)
-              Val[J] = 0;
-        } else {
-          Flow.addSymEdge(posN(Idx), Snk, INF_CAP * 4);
-          Val[Idx] = 0;
-        }
-      }
-      Flow.maxFlow(Src, Snk);
-      for (unsigned Idx : Undec) {
-        if (Val[Idx] != -1)
-          continue;
-        int P = posN(Idx), M = negN(Idx);
-        if (Flow.inSourceSide(P) && !Flow.inSourceSide(M))
-          Val[Idx] = 1;
-        else if (Flow.inSourceSide(M) && !Flow.inSourceSide(P))
-          Val[Idx] = 0;
-      }
-    }
-
-    // Final deterministic Rank-ordered independent-set resolution if any remain
     for (unsigned Idx : Undec) {
-      if (Val[Idx] != -1)
-        continue;
       ++OddFixes;
       if (Cands[Idx].Rank <= 0.0) {
         Val[Idx] = 0;
