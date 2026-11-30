@@ -145,6 +145,11 @@ static cl::opt<bool> EnableBranchCoalescing(
     cl::desc("Coalesce legally reorderable fragmented BRANCH segments using "
              "exact DDG reachability partitioning"));
 
+static cl::opt<bool> EnableAcyclicSeedGrow(
+    "darm-acyclic-seed-grow", cl::init(true), cl::Hidden,
+    cl::desc("Enforce contracted-DAG acyclicity in Seed-and-Grow and use "
+             "symmetric lagging-side deadlock recovery"));
+
 } // namespace llvm
 
 //===----------------------------------------------------------------------===//
@@ -1242,6 +1247,92 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   unsigned AuditChainsOk = 0;
   unsigned AuditDeadlocks = 0;
   SmallVector<bool, 32> ClaimedL(NL, false), ClaimedR(NR, false);
+  // Exact contracted-DAG acyclicity tracker for PreferredPairs:
+  // Contracting (u, v) merges u in DDGL and v in DDGR into canonical node u;
+  // an unpaired Right node v has canonical ID NL + v. Because the previously
+  // accepted contracted graph is acyclic by induction, any cycle introduced by
+  // a candidate chain MUST pass through a node in ChainPairs, so 3-color DFS
+  // starting from ChainPairs is both necessary and sufficient.
+  SmallVector<int, 32> AcycPartnerL(NL, -1), AcycPartnerR(NR, -1);
+  SmallVector<uint32_t, 64> DfsGrayGen(NL + NR, 0), DfsBlackGen(NL + NR, 0);
+  uint32_t DfsGen = 0;
+  auto chainCreatesCycle = [&](const SmallVectorImpl<PairKey> &Cand) -> bool {
+    for (const auto &P : Cand) {
+      AcycPartnerL[P.first] = static_cast<int>(P.second);
+      AcycPartnerR[P.second] = static_cast<int>(P.first);
+    }
+    ++DfsGen;
+    if (DfsGen == 0) {
+      std::fill(DfsGrayGen.begin(), DfsGrayGen.end(), 0);
+      std::fill(DfsBlackGen.begin(), DfsBlackGen.end(), 0);
+      DfsGen = 1;
+    }
+    auto canonR = [&](unsigned V) -> unsigned {
+      int P = AcycPartnerR[V];
+      return (P >= 0) ? static_cast<unsigned>(P) : (NL + V);
+    };
+    bool HasCycle = false;
+    SmallVector<std::pair<unsigned, bool>, 64> Stack;
+    for (const auto &P : Cand) {
+      unsigned Start = P.first;
+      if (DfsBlackGen[Start] == DfsGen)
+        continue;
+      Stack.clear();
+      Stack.push_back({Start, true});
+      while (!Stack.empty() && !HasCycle) {
+        auto Top = Stack.pop_back_val();
+        unsigned C = Top.first;
+        if (!Top.second) {
+          DfsGrayGen[C] = 0;
+          DfsBlackGen[C] = DfsGen;
+          continue;
+        }
+        if (DfsBlackGen[C] == DfsGen)
+          continue;
+        if (DfsGrayGen[C] == DfsGen) {
+          HasCycle = true;
+          break;
+        }
+        DfsGrayGen[C] = DfsGen;
+        Stack.push_back({C, false});
+        auto visitNext = [&](unsigned Next) -> bool {
+          if (DfsGrayGen[Next] == DfsGen) {
+            HasCycle = true;
+            return false;
+          }
+          if (DfsBlackGen[Next] != DfsGen)
+            Stack.push_back({Next, true});
+          return true;
+        };
+        if (C < NL) {
+          for (unsigned SuccL : DDGL.Succs[C])
+            if (!visitNext(SuccL))
+              break;
+          if (!HasCycle && AcycPartnerL[C] >= 0) {
+            unsigned VR = static_cast<unsigned>(AcycPartnerL[C]);
+            for (unsigned SuccR : DDGR.Succs[VR])
+              if (!visitNext(canonR(SuccR)))
+                break;
+          }
+        } else {
+          unsigned VR = C - NL;
+          for (unsigned SuccR : DDGR.Succs[VR])
+            if (!visitNext(canonR(SuccR)))
+              break;
+        }
+      }
+      if (HasCycle)
+        break;
+    }
+    if (HasCycle) {
+      for (const auto &P : Cand) {
+        AcycPartnerL[P.first] = -1;
+        AcycPartnerR[P.second] = -1;
+      }
+    }
+    return HasCycle;
+  };
+
   for (const auto &Seed : Seeds) {
     if (ClaimedL[Seed.IdxL] || ClaimedR[Seed.IdxR]) {
       AuditSeedContend++;
@@ -1350,7 +1441,10 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     }
 
     double ChainNet = ChainBenefit - ChainBoundarySelect;
-    if (ChainNet > 0.0) {
+    bool AcceptChain = (ChainNet > 0.0);
+    if (AcceptChain && EnableAcyclicSeedGrow && chainCreatesCycle(ChainPairs))
+      AcceptChain = false;
+    if (AcceptChain) {
       AuditChainsOk++;
       // Distribute positive lookahead credit to every pair in the chain so
       // upstream cheap ops (like GEP/add) that feed a coalesced load/store
@@ -1904,10 +1998,22 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     }
 
     // Deadlock breaker: if every ready instruction in window is held for a
-    // partner (mutual cross-order or partner outside window), advance earliest.
+    // partner (mutual cross-order or partner outside window), advance the
+    // lagging side (by normalized progress) rather than unilaterally draining
+    // Left, so the opposite frontier can re-synchronize immediately.
     if (BrPosL < 0 && BrPosR < 0) {
       AuditDeadlocks++;
-      if (!ReadyL.empty()) {
+      bool AdvanceLeft = !ReadyL.empty();
+      if (EnableAcyclicSeedGrow && !ReadyL.empty() && !ReadyR.empty()) {
+        unsigned EarliestL = *std::min_element(ReadyL.begin(), ReadyL.end());
+        unsigned EarliestR = *std::min_element(ReadyR.begin(), ReadyR.end());
+        uint64_t ProgL = static_cast<uint64_t>(EarliestL) *
+                         static_cast<uint64_t>(std::max(1u, NR));
+        uint64_t ProgR = static_cast<uint64_t>(EarliestR) *
+                         static_cast<uint64_t>(std::max(1u, NL));
+        AdvanceLeft = (ProgL <= ProgR);
+      }
+      if (AdvanceLeft) {
         unsigned BestP = 0;
         for (unsigned P = 1; P < ReadyL.size(); ++P)
           if (ReadyL[P] < ReadyL[BestP])
@@ -2935,10 +3041,20 @@ Value *DDGB2BMelder::createCleanSelect(Value *Cond, Value *TrueV, Value *FalseV,
   if (TrueV == FalseV)
     return TrueV;
   // Folding `select c, undef, x -> x` is sound when the surviving arm is
-  // guaranteed not to be undef/poison.
-  if (isa<UndefValue>(TrueV) && isGuaranteedNotToBeUndefOrPoison(FalseV))
+  // guaranteed not to be undef/poison. Avoid calling LLVM 12's
+  // isGuaranteedNotToBeUndefOrPoison on Instructions while emitting blocks
+  // whose terminators have not been created yet (programUndefinedIfPoison
+  // dereferences getTerminator() via getSingleSuccessor()).
+  auto isSafeNotUndefOrPoison = [](const Value *V) -> bool {
+    if (!V || isa<UndefValue>(V))
+      return false;
+    if (isa<Constant>(V) || isa<Argument>(V))
+      return isGuaranteedNotToBeUndefOrPoison(V);
+    return false;
+  };
+  if (isa<UndefValue>(TrueV) && isSafeNotUndefOrPoison(FalseV))
     return FalseV;
-  if (isa<UndefValue>(FalseV) && isGuaranteedNotToBeUndefOrPoison(TrueV))
+  if (isa<UndefValue>(FalseV) && isSafeNotUndefOrPoison(TrueV))
     return TrueV;
 
   // Collapse redundant nested selects with the same condition:
@@ -2978,10 +3094,10 @@ Value *DDGB2BMelder::createCleanSelect(Value *Cond, Value *TrueV, Value *FalseV,
         return Builder.CreateNot(Cond, Name + ".not");
     }
     if (((CT && CT->isOne()) || TrueV == Cond) &&
-        isGuaranteedNotToBeUndefOrPoison(FalseV))
+        isSafeNotUndefOrPoison(FalseV))
       return Builder.CreateOr(Cond, FalseV, Name + ".or");
     if (((CF && CF->isZero()) || FalseV == Cond) &&
-        isGuaranteedNotToBeUndefOrPoison(TrueV))
+        isSafeNotUndefOrPoison(TrueV))
       return Builder.CreateAnd(Cond, TrueV, Name + ".and");
   }
 
