@@ -243,12 +243,7 @@ static cl::opt<bool> EnableAcyclicSeedGrow(
 static cl::opt<bool> EnableMWBMSeedMatch(
     "darm-mwbm-match", cl::init(true), cl::Hidden,
     cl::desc("Use Sub-DAG-weighted Hungarian Maximum-Weight Bipartite Matching "
-             "for seed anchor selection before acyclic chain growing"));
-
-static cl::opt<bool> EnablePlanPortfolio(
-    "darm-plan-portfolio", cl::init(true), cl::Hidden,
-    cl::desc("Evaluate both Acyclic Seed-and-Grow and Sink-First Hungarian "
-             "MWBM plans and select the higher GPU NetGain plan"));
+             "with anchor-respecting acyclic chain growing"));
 
 } // namespace llvm
 
@@ -1307,6 +1302,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       unsigned SinkTier;
     };
     SmallVector<SeedCandidate, 16> Seeds;
+    DenseMap<unsigned, unsigned> MWBMAnchorL;
+    DenseMap<unsigned, unsigned> MWBMAnchorR;
 
     auto getSeedSinkTier = [&](const Instruction *I, bool IsPhi) -> unsigned {
       if (IsPhi)
@@ -1314,11 +1311,13 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       if (isa<StoreInst>(I) || isa<AtomicRMWInst>(I) ||
           isa<AtomicCmpXchgInst>(I))
         return 3;
-      if (isa<CallInst>(I) || I->getOpcode() == Instruction::FDiv ||
+      if (I->getOpcode() == Instruction::FDiv ||
           I->getOpcode() == Instruction::SDiv ||
           I->getOpcode() == Instruction::UDiv || isa<FPToUIInst>(I) ||
           isa<FPToSIInst>(I))
         return 2;
+      if (isa<CallInst>(I))
+        return (getInstructionBenefit(I) >= 4.0) ? 2 : 0;
       if (isa<LoadInst>(I))
         return 1;
       return 0;
@@ -1393,13 +1392,11 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     };
 
     DenseMap<PairKey, double> SubDAGCache;
-    std::function<double(unsigned, unsigned, unsigned)> evalSubDAG =
-        [&](unsigned IL, unsigned IR, unsigned Depth) -> double {
-      if (Depth == 0) {
-        auto It = SubDAGCache.find({IL, IR});
-        if (It != SubDAGCache.end())
-          return It->second;
-      }
+    std::function<double(unsigned, unsigned)> evalSubDAG =
+        [&](unsigned IL, unsigned IR) -> double {
+      auto It = SubDAGCache.find({IL, IR});
+      if (It != SubDAGCache.end())
+        return It->second;
       Instruction *U = DDGL.Insts[IL];
       Instruction *V = DDGR.Insts[IR];
       if (!canMatchInstructions(U, V))
@@ -1410,17 +1407,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
 
       auto evalOps = [&](bool Swap) -> double {
         double Delta = 0.0;
-        bool IsSel = isa<SelectInst>(U);
         for (unsigned K = 0; K < NumOps; ++K) {
-          unsigned KR = K;
-          if (Swap) {
-            if (NumOps == 2)
-              KR = 1 - K;
-            else if (IsSel && NumOps == 3 && K >= 1)
-              KR = 3 - K; // Test inverted (TrueV, FalseV) arm order on selects
-          }
           Value *OpL = U->getOperand(K);
-          Value *OpR = V->getOperand(KR);
+          Value *OpR = V->getOperand((Swap && NumOps == 2) ? (1 - K) : K);
           int Slots = std::max(1, getVGPRSlots(OpL->getType(), DL));
           double SelCost =
               OpL->getType()->isIntegerTy(1) ? (0.5 * CostSelectUnit)
@@ -1432,7 +1421,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           }
           auto *OpIL = dyn_cast<Instruction>(OpL);
           auto *OpIR = dyn_cast<Instruction>(OpR);
-          if (Depth < 3 && OpIL && OpIR && OpIL->getParent() == LeftBB &&
+          if (OpIL && OpIR && OpIL->getParent() == LeftBB &&
               OpIR->getParent() == RightBB &&
               canMatchInstructions(OpIL, OpIR)) {
             bool MismatchedSel = false;
@@ -1445,8 +1434,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                 MismatchedSel = true;
             }
             if (!MismatchedSel) {
-              double Child = evalSubDAG(DDGL.InstToIdx[OpIL],
-                                        DDGR.InstToIdx[OpIR], Depth + 1);
+              double Child =
+                  evalSubDAG(DDGL.InstToIdx[OpIL], DDGR.InstToIdx[OpIR]);
               if (Child > 0.0) {
                 // Upstream chain matches cleanly (avoids select + adds credit)
                 Delta += 0.45 * std::min(16.0, Child);
@@ -1460,13 +1449,11 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       };
 
       double BestOps = evalOps(false);
-      if ((isCommutativeBinOp(U) && NumOps == 2) ||
-          (isa<SelectInst>(U) && NumOps == 3))
+      if (isCommutativeBinOp(U) && NumOps == 2)
         BestOps = std::max(BestOps, evalOps(true));
 
       double Score = Base + BestOps;
-      if (Depth == 0)
-        SubDAGCache[{IL, IR}] = Score;
+      SubDAGCache[{IL, IR}] = Score;
       return Score;
     };
 
@@ -1511,14 +1498,16 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         Instruction *V = DDGR.Insts[IR];
         if (!canMatchInstructions(U, V))
           return -1.0;
-        double W = evalSubDAG(IL, IR, 0);
+        double W = evalSubDAG(IL, IR);
         if (MergePhiSeedSet.count({IL, IR})) {
           int Slots = std::max(1, getVGPRSlots(U->getType(), DL));
           W += 4.0 + CostSelectUnit * Slots;
         }
+        // Light position tie-breaker only for structurally identical sub-DAGs
+        // (e.g. unrolled loop iterations), never overriding real isomorphism.
         double PosDiff = std::abs(static_cast<double>(IL) / std::max(1u, NL) -
                                   static_cast<double>(IR) / std::max(1u, NR));
-        W -= 1.0 * PosDiff;
+        W -= 0.02 * PosDiff;
         return W;
       };
 
@@ -1541,6 +1530,13 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           unsigned Tier = getSeedSinkTier(DDGL.Insts[IL], IsPhi);
           PrimarySeeds.push_back({IL, IR, W, IsPhi, Tier});
           MatchedSet.insert({IL, IR});
+          // Only protect high-value memory/div/call/PHI anchors (Tier >= 1)
+          // from being hijacked during backward chain growth; standalone ALU
+          // anchors (Tier 0) should yield to high-value chains that own them.
+          if (Tier >= 1) {
+            MWBMAnchorL[IL] = IR;
+            MWBMAnchorR[IR] = IL;
+          }
         }
         // Keep top non-matched positive edges as fallback if a primary anchor
         // is rejected by contracted-DAG acyclicity.
@@ -1764,8 +1760,15 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                 !canMatchInstructions(CondL, CondR))
               MismatchedSelect = true;
           }
-          if (!MismatchedSelect && !ClaimedL[NextL] && !ClaimedR[NextR] &&
-              canMatchInstructions(OpIL, OpIR)) {
+          // Anchor-Respecting Backward Grow: never hijack a node away from a
+          // different globally optimal Hungarian MWBM anchor in another bucket
+          // (e.g. an inverted SelectInst under a store must not cross-pair two
+          // loads whose optimal alignment was already solved by the load MWBM).
+          bool HijacksAnchor =
+              (MWBMAnchorL.count(NextL) && MWBMAnchorL[NextL] != NextR) ||
+              (MWBMAnchorR.count(NextR) && MWBMAnchorR[NextR] != NextL);
+          if (!HijacksAnchor && !MismatchedSelect && !ClaimedL[NextL] &&
+              !ClaimedR[NextR] && canMatchInstructions(OpIL, OpIR)) {
             ClaimedL[NextL] = true;
             ClaimedR[NextR] = true;
             Worklist.push_back({NextL, NextR});
@@ -3343,35 +3346,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   }; // end buildPlanForMode
 
   std::string FinalAudit;
-  if (EnablePlanPortfolio && std::max(NL, NR) <= 1024 && NL > 0 && NR > 0) {
-    std::string AuditSG, AuditMW;
-    B2BPlan PlanSG = buildPlanForMode(/*UseMWBM=*/false,
-                                      AuditDDGScheduler ? &AuditSG : nullptr);
-    B2BPlan PlanMW = buildPlanForMode(/*UseMWBM=*/true,
-                                      AuditDDGScheduler ? &AuditMW : nullptr);
-
-    bool PickMW = false;
-    if (PlanMW.isProfitable() && !PlanSG.isProfitable()) {
-      PickMW = true;
-    } else if (PlanSG.isProfitable() && !PlanMW.isProfitable()) {
-      PickMW = false;
-    } else {
-      double NetMW = PlanMW.Cost.getNetGain();
-      double NetSG = PlanSG.Cost.getNetGain();
-      if (NetMW > NetSG + 1e-6) {
-        PickMW = true;
-      } else if (std::abs(NetMW - NetSG) <= 1e-6) {
-        unsigned SpMW = PlanMW.Cost.NumBranch1Way + PlanMW.Cost.NumBranch2Way;
-        unsigned SpSG = PlanSG.Cost.NumBranch1Way + PlanSG.Cost.NumBranch2Way;
-        PickMW = (SpMW < SpSG);
-      }
-    }
-    Plan = PickMW ? std::move(PlanMW) : std::move(PlanSG);
-    FinalAudit = PickMW ? std::move(AuditMW) : std::move(AuditSG);
-  } else {
-    Plan = buildPlanForMode(EnableMWBMSeedMatch,
-                            AuditDDGScheduler ? &FinalAudit : nullptr);
-  }
+  Plan = buildPlanForMode(EnableMWBMSeedMatch,
+                          AuditDDGScheduler ? &FinalAudit : nullptr);
 
   if (DumpB2BPlan)
     Plan.print(errs());
