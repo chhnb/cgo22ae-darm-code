@@ -700,74 +700,63 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
         const int64_t INF64 = std::numeric_limits<int64_t>::max() / 4;
         std::vector<int64_t> Pot(VTot, 0), Dist(VTot, INF64);
         std::vector<int> PrevU(VTot, -1), PrevE(VTot, -1);
-        std::vector<uint8_t> Vis(VTot, 0);
+        SmallVector<int, 64> Touched, Settled;
         using QItem = std::pair<int64_t, int>;
         std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> PQ;
 
         while (true) {
-          std::fill(Dist.begin(), Dist.end(), INF64);
+          Touched.clear();
+          Settled.clear();
+          PQ = decltype(PQ)();
           Dist[Src0] = 0;
-          if (VTot <= 320) {
-            std::fill(Vis.begin(), Vis.end(), 0);
-            for (int Step = 0; Step < VTot; ++Step) {
-              int U = -1;
-              int64_t BestD = INF64;
-              for (int X = 0; X < VTot; ++X)
-                if (!Vis[X] && Dist[X] < BestD) {
-                  BestD = Dist[X];
-                  U = X;
-                }
-              if (U < 0)
-                break;
-              Vis[U] = 1;
-              for (int EI = 0; EI < static_cast<int>(G[U].size()); ++EI) {
-                const MCEdge &E = G[U][EI];
-                if (E.Cap <= 0)
-                  continue;
-                int64_t ND = BestD + E.Cost + Pot[U] - Pot[E.To];
-                if (ND < Dist[E.To]) {
-                  Dist[E.To] = ND;
-                  PrevU[E.To] = U;
-                  PrevE[E.To] = EI;
-                }
-              }
-            }
-          } else {
-            PQ.push({0, Src0});
-            while (!PQ.empty()) {
-              auto Top = PQ.top();
-              PQ.pop();
-              int64_t D = Top.first;
-              int U = Top.second;
-              if (D != Dist[U])
+          Touched.push_back(Src0);
+          PQ.push({0, Src0});
+          while (!PQ.empty()) {
+            auto Top = PQ.top();
+            PQ.pop();
+            int64_t D = Top.first;
+            int U = Top.second;
+            if (D != Dist[U])
+              continue;
+            if (U == Snk0)
+              break;
+            Settled.push_back(U);
+            for (int EI = 0; EI < static_cast<int>(G[U].size()); ++EI) {
+              const MCEdge &E = G[U][EI];
+              if (E.Cap <= 0)
                 continue;
-              for (int EI = 0; EI < static_cast<int>(G[U].size()); ++EI) {
-                const MCEdge &E = G[U][EI];
-                if (E.Cap <= 0)
-                  continue;
-                int64_t ND = D + E.Cost + Pot[U] - Pot[E.To];
-                if (ND < Dist[E.To]) {
-                  Dist[E.To] = ND;
-                  PrevU[E.To] = U;
-                  PrevE[E.To] = EI;
-                  PQ.push({ND, E.To});
-                }
+              int64_t ND = D + E.Cost + Pot[U] - Pot[E.To];
+              if (ND < Dist[E.To]) {
+                if (Dist[E.To] >= INF64)
+                  Touched.push_back(E.To);
+                Dist[E.To] = ND;
+                PrevU[E.To] = U;
+                PrevE[E.To] = EI;
+                PQ.push({ND, E.To});
               }
             }
           }
-          if (Dist[Snk0] >= INF64)
+          if (Dist[Snk0] >= INF64) {
+            for (int U : Touched)
+              Dist[U] = INF64;
             break;
-          int64_t TrueCost = Dist[Snk0] + Pot[Snk0] - Pot[Src0];
-          if (TrueCost >= Shift)
+          }
+          int64_t DStar = Dist[Snk0];
+          int64_t TrueCost = DStar + Pot[Snk0] - Pot[Src0];
+          if (TrueCost >= Shift) {
+            for (int U : Touched)
+              Dist[U] = INF64;
             break; // Net marginal weight gain <= 0
-          for (int U = 0; U < VTot; ++U)
-            if (Dist[U] < INF64)
-              Pot[U] += Dist[U];
+          }
+          for (int U : Settled)
+            Pot[U] += Dist[U] - DStar;
           for (int V = Snk0; V != Src0; V = PrevU[V]) {
             int U = PrevU[V], EI = PrevE[V];
             G[U][EI].Cap -= 1;
             G[V][G[U][EI].Rev].Cap += 1;
           }
+          for (int U : Touched)
+            Dist[U] = INF64;
         }
 
         for (unsigned I = 0; I < NL0; ++I)
@@ -917,6 +906,13 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
   for (unsigned Id : M1Ids)
     if (DegL[RawCands[Id].IL] < 2 && DegR[RawCands[Id].IR] < 2)
       addCandRaw(Id);
+  // Small <=2x2 buckets already satisfy Degree <= 2 trivially with zero K_3s
+  for (unsigned BIdx = 0; BIdx < Buckets.size(); ++BIdx) {
+    if (Buckets[BIdx].Rows <= 2 && Buckets[BIdx].Cols <= 2)
+      for (unsigned Id : BucketRaw[BIdx])
+        if (DegL[RawCands[Id].IL] < 2 && DegR[RawCands[Id].IR] < 2)
+          addCandRaw(Id);
+  }
   // Upward operand closure strictly preserving Degree <= 2 (K_3-free!)
   for (unsigned I = 0; I < Cands.size(); ++I) {
     Instruction *U = DDGL.Insts[Cands[I].IL], *V = DDGR.Insts[Cands[I].IR];
