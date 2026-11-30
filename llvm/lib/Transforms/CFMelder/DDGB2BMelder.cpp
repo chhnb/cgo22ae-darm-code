@@ -1,4 +1,5 @@
 #include "DDGB2BMelder.h"
+#include "AcyclicClosureMatcher.h"
 #include "AcyclicQAPMatcher.h"
 #include "CFMelderUtils.h"
 #include "InstructionMatch.h"
@@ -152,6 +153,18 @@ static cl::opt<unsigned> ExactQAPNodeBudget(
 static cl::opt<bool> AuditExactQAPOracle(
     "darm-qap-exact-audit", cl::init(false), cl::Hidden,
     cl::desc("Emit ORACLE_EXACT optimality-gap certificates per block pair"));
+
+enum class DDGInstMatcherKind { Closure, FW };
+
+static cl::opt<DDGInstMatcherKind> DDGInstMatcherMode(
+    "darm-matcher", cl::init(DDGInstMatcherKind::Closure), cl::Hidden,
+    cl::desc("Select DDG Stage-1 acyclic instruction matcher (closure = "
+             "Acyclic Alignment + s-t Min-Cut Max-Weight Closure, fw = "
+             "Bidirectional Frank-Wolfe QAP + 3-color DFS)"),
+    cl::values(clEnumValN(DDGInstMatcherKind::Closure, "closure",
+                          "Acyclic DAG Alignment + Max-Weight Closure (s-t Min-Cut)"),
+               clEnumValN(DDGInstMatcherKind::FW, "fw",
+                          "Bidirectional Frank-Wolfe QAP + 3-color DFS")));
 
 } // namespace llvm
 
@@ -1200,8 +1213,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     }
   }
 
-  // Stage 1: Global Acyclic-QAP Matching (Frank-Wolfe + Submodular Select-Caching,
-  //          with optional -darm-qap-exact Branch-and-Bound Oracle).
+  // Stage 1: Global Acyclic Instruction Matching
+  //   - closure (default): Acyclic DAG Alignment + Max-Weight Closure (s-t Min-Cut)
+  //   - fw: Bidirectional Frank-Wolfe QAP + 3-color DFS projection
   darm_qap::AcyclicQAPConfig QAPCfg;
   QAPCfg.CostSelectUnit = CostSelectUnit;
   QAPCfg.RunExactBnB = EnableExactQAPOracle;
@@ -1209,17 +1223,28 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   QAPCfg.ExactNodeBudget = ExactQAPNodeBudget;
   QAPCfg.AuditExact = AuditExactQAPOracle;
 
-  auto QAPRes = darm_qap::solveAcyclicQAP(
-      LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, QAPCfg,
-      [&](Instruction *U, Instruction *V) {
-        return canMatchInstructions(U, V);
-      },
-      [&](const Instruction *I) { return isCommutativeBinOp(I); },
-      [&](const Instruction *I) { return getInstructionBenefit(I); },
-      [&](const Instruction *U, const Instruction *V) {
-        return getCoalescingBonus(U, V);
-      },
-      [&](Type *Ty) { return getVGPRSlots(Ty, DL); });
+  auto canMatchCb = [&](Instruction *U, Instruction *V) {
+    return canMatchInstructions(U, V);
+  };
+  auto isCommCb = [&](const Instruction *I) { return isCommutativeBinOp(I); };
+  auto instBenCb = [&](const Instruction *I) {
+    return getInstructionBenefit(I);
+  };
+  auto coalesceCb = [&](const Instruction *U, const Instruction *V) {
+    return getCoalescingBonus(U, V);
+  };
+  auto vgprSlotsCb = [&](Type *Ty) { return getVGPRSlots(Ty, DL); };
+
+  auto QAPRes =
+      (DDGInstMatcherMode == DDGInstMatcherKind::Closure)
+          ? darm_qap::solveAcyclicClosure(
+                LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
+                QAPCfg, canMatchCb, isCommCb, instBenCb, coalesceCb,
+                vgprSlotsCb)
+          : darm_qap::solveAcyclicQAP(
+                LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
+                QAPCfg, canMatchCb, isCommCb, instBenCb, coalesceCb,
+                vgprSlotsCb);
 
   DenseSet<PairKey> PreferredPairs(QAPRes.Matching.begin(),
                                    QAPRes.Matching.end());
