@@ -16,10 +16,100 @@
 #include "llvm/Transforms/Utils/Local.h"
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <map>
+#include <vector>
 
 using namespace llvm;
+
+namespace {
+
+// Exact Maximum-Weight Partial Bipartite Matching via 1-indexed Hungarian
+// (Jonker-Volgenant / Kuhn-Munkres) algorithm in O(N^2 * M) where
+// N = min(Rows, Cols) and M = max(Rows, Cols). Weights <= 0 are treated as
+// unmatched (clamped to 0 during assignment, dropped afterward).
+static SmallVector<std::pair<unsigned, unsigned>, 32>
+solveMaxWeightBipartiteMatching(unsigned Rows, unsigned Cols,
+                                const std::vector<double> &Weights) {
+  SmallVector<std::pair<unsigned, unsigned>, 32> Result;
+  if (Rows == 0 || Cols == 0)
+    return Result;
+
+  bool Transposed = (Rows > Cols);
+  unsigned N = Transposed ? Cols : Rows;
+  unsigned M = Transposed ? Rows : Cols;
+
+  auto rawW = [&](unsigned R, unsigned C) -> double {
+    return Transposed ? Weights[C * Cols + R] : Weights[R * Cols + C];
+  };
+
+  double MaxW = 0.0;
+  for (unsigned I = 0; I < N; ++I)
+    for (unsigned J = 0; J < M; ++J)
+      MaxW = std::max(MaxW, rawW(I, J));
+  if (MaxW <= 1e-9)
+    return Result;
+
+  const double INF = 1e18;
+  std::vector<double> U(N + 1, 0.0), V(M + 1, 0.0);
+  std::vector<unsigned> P(M + 1, 0), Way(M + 1, 0);
+  std::vector<double> MinV(M + 1);
+  std::vector<uint8_t> Used(M + 1);
+
+  for (unsigned I = 1; I <= N; ++I) {
+    P[0] = I;
+    unsigned J0 = 0;
+    std::fill(MinV.begin(), MinV.end(), INF);
+    std::fill(Used.begin(), Used.end(), 0);
+    do {
+      Used[J0] = 1;
+      unsigned I0 = P[J0];
+      double Delta = INF;
+      unsigned J1 = 0;
+      for (unsigned J = 1; J <= M; ++J) {
+        if (!Used[J]) {
+          double W = std::max(0.0, rawW(I0 - 1, J - 1));
+          double Cur = (MaxW - W) - U[I0] - V[J];
+          if (Cur < MinV[J]) {
+            MinV[J] = Cur;
+            Way[J] = J0;
+          }
+          if (MinV[J] < Delta) {
+            Delta = MinV[J];
+            J1 = J;
+          }
+        }
+      }
+      for (unsigned J = 0; J <= M; ++J) {
+        if (Used[J]) {
+          U[P[J]] += Delta;
+          V[J] -= Delta;
+        } else {
+          MinV[J] -= Delta;
+        }
+      }
+      J0 = J1;
+    } while (P[J0] != 0);
+    do {
+      unsigned J1 = Way[J0];
+      P[J0] = P[J1];
+      J0 = J1;
+    } while (J0 != 0);
+  }
+
+  for (unsigned J = 1; J <= M; ++J) {
+    if (P[J] != 0) {
+      unsigned R = Transposed ? (J - 1) : (P[J] - 1);
+      unsigned C = Transposed ? (P[J] - 1) : (J - 1);
+      if (Weights[R * Cols + C] > 1e-9)
+        Result.push_back({R, C});
+    }
+  }
+  return Result;
+}
+
+} // namespace
 
 #define DEBUG_TYPE "cfmelder"
 
@@ -149,6 +239,16 @@ static cl::opt<bool> EnableAcyclicSeedGrow(
     "darm-acyclic-seed-grow", cl::init(true), cl::Hidden,
     cl::desc("Enforce contracted-DAG acyclicity in Seed-and-Grow and use "
              "symmetric lagging-side deadlock recovery"));
+
+static cl::opt<bool> EnableMWBMSeedMatch(
+    "darm-mwbm-match", cl::init(true), cl::Hidden,
+    cl::desc("Use Sub-DAG-weighted Hungarian Maximum-Weight Bipartite Matching "
+             "for seed anchor selection before acyclic chain growing"));
+
+static cl::opt<bool> EnablePlanPortfolio(
+    "darm-plan-portfolio", cl::init(true), cl::Hidden,
+    cl::desc("Evaluate both Acyclic Seed-and-Grow and Sink-First Hungarian "
+             "MWBM plans and select the higher GPU NetGain plan"));
 
 } // namespace llvm
 
@@ -1162,21 +1262,10 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     return Plan;
   }
 
-  // 2. Step 2A: Backward Seed-and-Grow to discover operand-consistent chains
+  // 2. Plan builder parameterized by anchor matching strategy (Seed-and-Grow vs
+  //    Sink-First Sub-DAG Hungarian MWBM), reusing the already-built DDGs.
+  B2BPlan BasePlanHeader = Plan;
   using PairKey = std::pair<unsigned, unsigned>;
-  DenseMap<PairKey, double> AffinityBonus;
-  DenseSet<PairKey> PreferredPairs;
-  DenseMap<unsigned, unsigned> PreferredPartnerL;
-  DenseMap<unsigned, unsigned> PreferredPartnerR;
-
-  // Collect high-value seeds
-  struct SeedCandidate {
-    unsigned IdxL;
-    unsigned IdxR;
-    double Priority;
-    bool FromMergePhi;
-  };
-  SmallVector<SeedCandidate, 16> Seeds;
 
   // Symmetric pair benefit: merging a uniform op with a divergent op cannot
   // save more SIMT divergence than the cheaper (uniform) side's cost, and
@@ -1186,8 +1275,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   };
 
   // Seed source A: MergeBB PHI incoming pairs (strongest semantic anchors!)
-  if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
-    for (PHINode &PN : Plan.MergeBB->phis()) {
+  DenseSet<PairKey> MergePhiSeedSet;
+  if (BasePlanHeader.IsCanonicalDiamond && BasePlanHeader.MergeBB) {
+    for (PHINode &PN : BasePlanHeader.MergeBB->phis()) {
       int IdxInL = PN.getBasicBlockIndex(LeftBB);
       int IdxInR = PN.getBasicBlockIndex(RightBB);
       if (IdxInL < 0 || IdxInR < 0)
@@ -1196,14 +1286,53 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       auto *InstR = dyn_cast<Instruction>(PN.getIncomingValue(IdxInR));
       if (InstL && InstR && InstL->getParent() == LeftBB &&
           InstR->getParent() == RightBB && canMatchInstructions(InstL, InstR)) {
-        unsigned IL = DDGL.InstToIdx[InstL];
-        unsigned IR = DDGR.InstToIdx[InstR];
-        double Prio =
-            getPairBenefit(InstL, InstR) + getCoalescingBonus(InstL, InstR) + 4.0;
-        Seeds.push_back({IL, IR, Prio, true});
+        MergePhiSeedSet.insert({DDGL.InstToIdx[InstL], DDGR.InstToIdx[InstR]});
       }
     }
   }
+
+  auto buildPlanForMode = [&](bool UseMWBM, std::string *AuditOut) -> B2BPlan {
+    B2BPlan Plan = BasePlanHeader;
+    DenseMap<PairKey, double> AffinityBonus;
+    DenseSet<PairKey> PreferredPairs;
+    DenseMap<unsigned, unsigned> PreferredPartnerL;
+    DenseMap<unsigned, unsigned> PreferredPartnerR;
+
+    // Collect high-value seeds
+    struct SeedCandidate {
+      unsigned IdxL;
+      unsigned IdxR;
+      double Priority;
+      bool FromMergePhi;
+      unsigned SinkTier;
+    };
+    SmallVector<SeedCandidate, 16> Seeds;
+
+    auto getSeedSinkTier = [&](const Instruction *I, bool IsPhi) -> unsigned {
+      if (IsPhi)
+        return 4;
+      if (isa<StoreInst>(I) || isa<AtomicRMWInst>(I) ||
+          isa<AtomicCmpXchgInst>(I))
+        return 3;
+      if (isa<CallInst>(I) || I->getOpcode() == Instruction::FDiv ||
+          I->getOpcode() == Instruction::SDiv ||
+          I->getOpcode() == Instruction::UDiv || isa<FPToUIInst>(I) ||
+          isa<FPToSIInst>(I))
+        return 2;
+      if (isa<LoadInst>(I))
+        return 1;
+      return 0;
+    };
+
+    if (!UseMWBM) {
+      for (const auto &P : MergePhiSeedSet) {
+        Instruction *InstL = DDGL.Insts[P.first];
+        Instruction *InstR = DDGR.Insts[P.second];
+        double Prio = getPairBenefit(InstL, InstR) +
+                      getCoalescingBonus(InstL, InstR) + 4.0;
+        Seeds.push_back({P.first, P.second, Prio, true, 4});
+      }
+    }
 
   // Seed source B: High-value instructions (Store, Load, Call, Div, Atomic,
   // and wide >=64-bit FP<->Int casts which lower to multi-op sequences on GPU)
@@ -1219,27 +1348,239 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     return false;
   };
 
-  for (unsigned IL = 0; IL < NL; ++IL) {
-    Instruction *InstL = DDGL.Insts[IL];
-    if (!isHighValueSeed(InstL))
-      continue;
-    for (unsigned IR = 0; IR < NR; ++IR) {
-      Instruction *InstR = DDGR.Insts[IR];
-      if (!canMatchInstructions(InstL, InstR))
+  if (!UseMWBM) {
+    for (unsigned IL = 0; IL < NL; ++IL) {
+      Instruction *InstL = DDGL.Insts[IL];
+      if (!isHighValueSeed(InstL))
         continue;
-      double Prio =
-          getPairBenefit(InstL, InstR) + getCoalescingBonus(InstL, InstR);
-      // Slight tie-breaker favoring similar relative positions in block
-      double PosDiff = std::abs(static_cast<double>(IL) / std::max(1u, NL) -
-                                static_cast<double>(IR) / std::max(1u, NR));
-      Seeds.push_back({IL, IR, Prio - PosDiff, false});
+      for (unsigned IR = 0; IR < NR; ++IR) {
+        Instruction *InstR = DDGR.Insts[IR];
+        if (!canMatchInstructions(InstL, InstR))
+          continue;
+        double Prio =
+            getPairBenefit(InstL, InstR) + getCoalescingBonus(InstL, InstR);
+        // Slight tie-breaker favoring similar relative positions in block
+        double PosDiff = std::abs(static_cast<double>(IL) / std::max(1u, NL) -
+                                  static_cast<double>(IR) / std::max(1u, NR));
+        Seeds.push_back({IL, IR, Prio - PosDiff, false, 0});
+      }
     }
-  }
 
-  std::sort(Seeds.begin(), Seeds.end(),
-            [](const SeedCandidate &A, const SeedCandidate &B) {
-              return A.Priority > B.Priority;
-            });
+    std::sort(Seeds.begin(), Seeds.end(),
+              [](const SeedCandidate &A, const SeedCandidate &B) {
+                return A.Priority > B.Priority;
+              });
+  } else {
+    // Sub-DAG-Weighted Hungarian MWBM (Exp 3):
+    // 1. Score each candidate seed pair by recursive depth-bounded sub-DAG
+    //    operand similarity (captures shared external operands + isomorphic
+    //    upstream chains instead of single-node benefit alone).
+    // 2. Partition seed instructions by (Opcode, Type) compatibility bucket so
+    //    Hungarian runs in O(sum_c N_c^2 * M_c) with the exact same global
+    //    optimum as a monolithic matrix.
+    // 3. Emit globally optimal MWBM anchors first (sorted by score), followed
+    //    by remaining positive-score fallback pairs in case an anchor is
+    //    rejected by contracted-DAG acyclicity.
+    auto isMWBMSeed = [&](const Instruction *I) -> bool {
+      if (isHighValueSeed(I))
+        return true;
+      // Include expensive FP64 / wide non-select arithmetic (e.g. double
+      // fmul/fadd chains in scientific kernels) so pure FP64 sub-DAGs get
+      // global structural matching too.
+      if (!isa<SelectInst>(I) && getInstructionBenefit(I) >= 4.0)
+        return true;
+      return false;
+    };
+
+    DenseMap<PairKey, double> SubDAGCache;
+    std::function<double(unsigned, unsigned, unsigned)> evalSubDAG =
+        [&](unsigned IL, unsigned IR, unsigned Depth) -> double {
+      if (Depth == 0) {
+        auto It = SubDAGCache.find({IL, IR});
+        if (It != SubDAGCache.end())
+          return It->second;
+      }
+      Instruction *U = DDGL.Insts[IL];
+      Instruction *V = DDGR.Insts[IR];
+      if (!canMatchInstructions(U, V))
+        return -1e6;
+
+      double Base = getPairBenefit(U, V) + getCoalescingBonus(U, V);
+      unsigned NumOps = U->getNumOperands();
+
+      auto evalOps = [&](bool Swap) -> double {
+        double Delta = 0.0;
+        bool IsSel = isa<SelectInst>(U);
+        for (unsigned K = 0; K < NumOps; ++K) {
+          unsigned KR = K;
+          if (Swap) {
+            if (NumOps == 2)
+              KR = 1 - K;
+            else if (IsSel && NumOps == 3 && K >= 1)
+              KR = 3 - K; // Test inverted (TrueV, FalseV) arm order on selects
+          }
+          Value *OpL = U->getOperand(K);
+          Value *OpR = V->getOperand(KR);
+          int Slots = std::max(1, getVGPRSlots(OpL->getType(), DL));
+          double SelCost =
+              OpL->getType()->isIntegerTy(1) ? (0.5 * CostSelectUnit)
+                                             : (CostSelectUnit * Slots);
+          if (OpL == OpR) {
+            // Shared external value or constant: zero select + structural bonus
+            Delta += 0.5 * SelCost;
+            continue;
+          }
+          auto *OpIL = dyn_cast<Instruction>(OpL);
+          auto *OpIR = dyn_cast<Instruction>(OpR);
+          if (Depth < 3 && OpIL && OpIR && OpIL->getParent() == LeftBB &&
+              OpIR->getParent() == RightBB &&
+              canMatchInstructions(OpIL, OpIR)) {
+            bool MismatchedSel = false;
+            if (isa<SelectInst>(OpIL) && isa<SelectInst>(OpIR) &&
+                OpIL->getOperand(0) != OpIR->getOperand(0)) {
+              auto *CL = dyn_cast<Instruction>(OpIL->getOperand(0));
+              auto *CR = dyn_cast<Instruction>(OpIR->getOperand(0));
+              if (!CL || !CR || CL->getParent() != LeftBB ||
+                  CR->getParent() != RightBB || !canMatchInstructions(CL, CR))
+                MismatchedSel = true;
+            }
+            if (!MismatchedSel) {
+              double Child = evalSubDAG(DDGL.InstToIdx[OpIL],
+                                        DDGR.InstToIdx[OpIR], Depth + 1);
+              if (Child > 0.0) {
+                // Upstream chain matches cleanly (avoids select + adds credit)
+                Delta += 0.45 * std::min(16.0, Child);
+                continue;
+              }
+            }
+          }
+          Delta -= SelCost;
+        }
+        return Delta;
+      };
+
+      double BestOps = evalOps(false);
+      if ((isCommutativeBinOp(U) && NumOps == 2) ||
+          (isa<SelectInst>(U) && NumOps == 3))
+        BestOps = std::max(BestOps, evalOps(true));
+
+      double Score = Base + BestOps;
+      if (Depth == 0)
+        SubDAGCache[{IL, IR}] = Score;
+      return Score;
+    };
+
+    // Bucket seed nodes by (Opcode, Type*)
+    using BucketKey = std::pair<unsigned, const Type *>;
+    std::map<BucketKey, SmallVector<unsigned, 32>> BucketsL, BucketsR;
+    DenseSet<unsigned> SeedSetL, SeedSetR;
+    for (const auto &P : MergePhiSeedSet) {
+      SeedSetL.insert(P.first);
+      SeedSetR.insert(P.second);
+    }
+    for (unsigned IL = 0; IL < NL; ++IL)
+      if (isMWBMSeed(DDGL.Insts[IL]) || SeedSetL.count(IL))
+        BucketsL[{DDGL.Insts[IL]->getOpcode(), DDGL.Insts[IL]->getType()}]
+            .push_back(IL);
+    for (unsigned IR = 0; IR < NR; ++IR)
+      if (isMWBMSeed(DDGR.Insts[IR]) || SeedSetR.count(IR))
+        BucketsR[{DDGR.Insts[IR]->getOpcode(), DDGR.Insts[IR]->getType()}]
+            .push_back(IR);
+
+    SmallVector<SeedCandidate, 64> PrimarySeeds;
+    SmallVector<SeedCandidate, 64> FallbackSeeds;
+
+    for (const auto &Entry : BucketsL) {
+      auto ItR = BucketsR.find(Entry.first);
+      if (ItR == BucketsR.end())
+        continue;
+      const auto &VecL = Entry.second;
+      const auto &VecR = ItR->second;
+      unsigned Rows = VecL.size();
+      unsigned Cols = VecR.size();
+      if (Rows == 0 || Cols == 0)
+        continue;
+
+      unsigned MinDim = std::min(Rows, Cols);
+      unsigned MaxDim = std::max(Rows, Cols);
+      bool UseHungarian =
+          (static_cast<uint64_t>(MinDim) * MinDim * MaxDim <= 16000000ULL);
+
+      auto computeEdgeWeight = [&](unsigned IL, unsigned IR) -> double {
+        Instruction *U = DDGL.Insts[IL];
+        Instruction *V = DDGR.Insts[IR];
+        if (!canMatchInstructions(U, V))
+          return -1.0;
+        double W = evalSubDAG(IL, IR, 0);
+        if (MergePhiSeedSet.count({IL, IR})) {
+          int Slots = std::max(1, getVGPRSlots(U->getType(), DL));
+          W += 4.0 + CostSelectUnit * Slots;
+        }
+        double PosDiff = std::abs(static_cast<double>(IL) / std::max(1u, NL) -
+                                  static_cast<double>(IR) / std::max(1u, NR));
+        W -= 1.0 * PosDiff;
+        return W;
+      };
+
+      if (UseHungarian) {
+        std::vector<double> Mat(static_cast<size_t>(Rows) * Cols, -1.0);
+        for (unsigned I = 0; I < Rows; ++I) {
+          unsigned IL = VecL[I];
+          for (unsigned J = 0; J < Cols; ++J) {
+            unsigned IR = VecR[J];
+            Mat[static_cast<size_t>(I) * Cols + J] = computeEdgeWeight(IL, IR);
+          }
+        }
+        auto Matches = solveMaxWeightBipartiteMatching(Rows, Cols, Mat);
+        DenseSet<PairKey> MatchedSet;
+        for (const auto &M : Matches) {
+          unsigned IL = VecL[M.first];
+          unsigned IR = VecR[M.second];
+          double W = Mat[static_cast<size_t>(M.first) * Cols + M.second];
+          bool IsPhi = MergePhiSeedSet.count({IL, IR});
+          unsigned Tier = getSeedSinkTier(DDGL.Insts[IL], IsPhi);
+          PrimarySeeds.push_back({IL, IR, W, IsPhi, Tier});
+          MatchedSet.insert({IL, IR});
+        }
+        // Keep top non-matched positive edges as fallback if a primary anchor
+        // is rejected by contracted-DAG acyclicity.
+        for (unsigned I = 0; I < Rows; ++I) {
+          unsigned IL = VecL[I];
+          for (unsigned J = 0; J < Cols; ++J) {
+            unsigned IR = VecR[J];
+            double W = Mat[static_cast<size_t>(I) * Cols + J];
+            if (W > 0.0 && !MatchedSet.count({IL, IR})) {
+              bool IsPhi = MergePhiSeedSet.count({IL, IR});
+              unsigned Tier = getSeedSinkTier(DDGL.Insts[IL], IsPhi);
+              FallbackSeeds.push_back({IL, IR, W, IsPhi, Tier});
+            }
+          }
+        }
+      } else {
+        for (unsigned IL : VecL) {
+          for (unsigned IR : VecR) {
+            double W = computeEdgeWeight(IL, IR);
+            if (W > 0.0) {
+              bool IsPhi = MergePhiSeedSet.count({IL, IR});
+              unsigned Tier = getSeedSinkTier(DDGL.Insts[IL], IsPhi);
+              FallbackSeeds.push_back({IL, IR, W, IsPhi, Tier});
+            }
+          }
+        }
+      }
+    }
+
+    auto cmpSeed = [](const SeedCandidate &A, const SeedCandidate &B) {
+      if (A.SinkTier != B.SinkTier)
+        return A.SinkTier > B.SinkTier;
+      return A.Priority > B.Priority;
+    };
+    std::sort(PrimarySeeds.begin(), PrimarySeeds.end(), cmpSeed);
+    std::sort(FallbackSeeds.begin(), FallbackSeeds.end(), cmpSeed);
+    Seeds.reserve(PrimarySeeds.size() + FallbackSeeds.size());
+    Seeds.append(PrimarySeeds.begin(), PrimarySeeds.end());
+    Seeds.append(FallbackSeeds.begin(), FallbackSeeds.end());
+  }
 
   // Grow operand-consistent sub-DAGs backward from each unclaimed seed
   unsigned AuditSeedContend = 0;
@@ -2788,10 +3129,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     Plan.Cost = evaluateSegmentsCost(Plan.Segments);
   }
 
-  if (DumpB2BPlan)
-    Plan.print(errs());
-
-  if (AuditDDGScheduler) {
+  if (AuditDDGScheduler && AuditOut) {
     // 1. Direction-1 audit: broken preferred pairs & leftover matchable ops
     DenseSet<PairKey> ActualMerged;
     SmallVector<unsigned, 32> UnmergedL, UnmergedR;
@@ -2973,29 +3311,72 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     }
 
     unsigned BrSegs = Plan.Cost.NumBranch1Way + Plan.Cost.NumBranch2Way;
-    errs() << "AUDIT_DDG fn=" << LeftBB->getParent()->getName()
-           << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
-           << " NL=" << NL << " NR=" << NR
-           << " merged=" << Plan.Cost.NumMerged
-           << " spec=" << (Plan.Cost.NumSpecL + Plan.Cost.NumSpecR)
-           << " net=" << format("%.2f", Plan.Cost.getNetGain())
-           << " profit=" << (Plan.isProfitable() ? 1 : 0)
-           << " vgpr=" << Plan.Cost.PeakVGPROrig << "->" << Plan.Cost.PeakVGPRNew
-           << " seeds=" << Seeds.size()
-           << " chains_ok=" << AuditChainsOk
-           << " seed_contend=" << AuditSeedContend
-           << " grow_contend=" << AuditGrowContend
-           << " pref=" << PreferredPairs.size()
-           << " pref_broken=" << PrefBroken
-           << " deadlocks=" << AuditDeadlocks
-           << " left_match=" << LeftoverMatchCnt
-           << " left_ben=" << format("%.1f", LeftoverMatchBen)
-           << " br_segs=" << BrSegs
-           << " br1w=" << Plan.Cost.NumBranch1Way
-           << " br2w=" << Plan.Cost.NumBranch2Way
-           << " coal_br=" << CoalescibleBranchPairs
-           << " unsunk_spec=" << UnsunkSpecBeforeBranch << "\n";
+    if (AuditOut) {
+      raw_string_ostream OS(*AuditOut);
+      OS << "AUDIT_DDG fn=" << LeftBB->getParent()->getName()
+         << " algo=" << (UseMWBM ? "mwbm" : "sg")
+         << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
+         << " NL=" << NL << " NR=" << NR
+         << " merged=" << Plan.Cost.NumMerged
+         << " spec=" << (Plan.Cost.NumSpecL + Plan.Cost.NumSpecR)
+         << " net=" << format("%.2f", Plan.Cost.getNetGain())
+         << " profit=" << (Plan.isProfitable() ? 1 : 0)
+         << " vgpr=" << Plan.Cost.PeakVGPROrig << "->" << Plan.Cost.PeakVGPRNew
+         << " seeds=" << Seeds.size()
+         << " chains_ok=" << AuditChainsOk
+         << " seed_contend=" << AuditSeedContend
+         << " grow_contend=" << AuditGrowContend
+         << " pref=" << PreferredPairs.size()
+         << " pref_broken=" << PrefBroken
+         << " deadlocks=" << AuditDeadlocks
+         << " left_match=" << LeftoverMatchCnt
+         << " left_ben=" << format("%.1f", LeftoverMatchBen)
+         << " br_segs=" << BrSegs
+         << " br1w=" << Plan.Cost.NumBranch1Way
+         << " br2w=" << Plan.Cost.NumBranch2Way
+         << " coal_br=" << CoalescibleBranchPairs
+         << " unsunk_spec=" << UnsunkSpecBeforeBranch << "\n";
+    }
   }
+
+  return Plan;
+  }; // end buildPlanForMode
+
+  std::string FinalAudit;
+  if (EnablePlanPortfolio && std::max(NL, NR) <= 1024 && NL > 0 && NR > 0) {
+    std::string AuditSG, AuditMW;
+    B2BPlan PlanSG = buildPlanForMode(/*UseMWBM=*/false,
+                                      AuditDDGScheduler ? &AuditSG : nullptr);
+    B2BPlan PlanMW = buildPlanForMode(/*UseMWBM=*/true,
+                                      AuditDDGScheduler ? &AuditMW : nullptr);
+
+    bool PickMW = false;
+    if (PlanMW.isProfitable() && !PlanSG.isProfitable()) {
+      PickMW = true;
+    } else if (PlanSG.isProfitable() && !PlanMW.isProfitable()) {
+      PickMW = false;
+    } else {
+      double NetMW = PlanMW.Cost.getNetGain();
+      double NetSG = PlanSG.Cost.getNetGain();
+      if (NetMW > NetSG + 1e-6) {
+        PickMW = true;
+      } else if (std::abs(NetMW - NetSG) <= 1e-6) {
+        unsigned SpMW = PlanMW.Cost.NumBranch1Way + PlanMW.Cost.NumBranch2Way;
+        unsigned SpSG = PlanSG.Cost.NumBranch1Way + PlanSG.Cost.NumBranch2Way;
+        PickMW = (SpMW < SpSG);
+      }
+    }
+    Plan = PickMW ? std::move(PlanMW) : std::move(PlanSG);
+    FinalAudit = PickMW ? std::move(AuditMW) : std::move(AuditSG);
+  } else {
+    Plan = buildPlanForMode(EnableMWBMSeedMatch,
+                            AuditDDGScheduler ? &FinalAudit : nullptr);
+  }
+
+  if (DumpB2BPlan)
+    Plan.print(errs());
+  if (AuditDDGScheduler && !FinalAudit.empty())
+    errs() << FinalAudit;
 
   return Plan;
 }
