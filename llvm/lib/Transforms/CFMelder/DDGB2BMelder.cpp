@@ -15,6 +15,7 @@
 #include "llvm/Support/Format.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -249,6 +250,23 @@ static cl::opt<bool> EnableFrankWolfeQAP(
     "darm-qap-fw", cl::init(true), cl::Hidden,
     cl::desc("Solve Acyclic-QAP matching via bidirectional Frank-Wolfe "
              "iterative linear assignment (bucketed Hungarian, zero decay constants)"));
+
+static cl::opt<bool> EnableExactQAPOracle(
+    "darm-qap-exact", cl::init(true), cl::Hidden,
+    cl::desc("Branch B: Exact Acyclic-QAP Branch-and-Bound Oracle with "
+             "bucketed Hungarian upper bounds and contracted-DAG acyclicity"));
+
+static cl::opt<unsigned> ExactQAPMaxInsts(
+    "darm-qap-exact-max-n", cl::init(64), cl::Hidden,
+    cl::desc("Maximum max(NL, NR) block size to run Exact Acyclic-QAP B&B"));
+
+static cl::opt<unsigned> ExactQAPNodeBudget(
+    "darm-qap-exact-budget", cl::init(100000), cl::Hidden,
+    cl::desc("Maximum Branch-and-Bound nodes per block pair for Exact QAP"));
+
+static cl::opt<bool> AuditExactQAPOracle(
+    "darm-qap-exact-audit", cl::init(false), cl::Hidden,
+    cl::desc("Emit ORACLE_EXACT optimality-gap certificates per block pair"));
 
 } // namespace llvm
 
@@ -1716,6 +1734,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       unsigned Rows = 0, Cols = 0;
       bool UseHungarian = false;
       std::vector<uint8_t> Compat;
+      std::vector<double> BaseGain;
       std::vector<double> LinearC;
       std::vector<double> OptimisticC;
       std::vector<double> Grad;
@@ -1853,6 +1872,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           (static_cast<uint64_t>(MinD) * MinD * MaxD <= 16000000ULL);
       size_t Sz = static_cast<size_t>(B.Rows) * B.Cols;
       B.Compat.assign(Sz, 0);
+      B.BaseGain.assign(Sz, -1e6);
       B.LinearC.assign(Sz, -1e6);
       B.OptimisticC.assign(Sz, -1e6);
       B.Grad.assign(Sz, -1e6);
@@ -1926,6 +1946,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
             BestFull = std::min(BestFull, P1.first);
             BestOpt = std::min(BestOpt, P1.second);
           }
+          B.BaseGain[Cell] = Base;
           B.LinearC[Cell] = Base - BestFull;
           B.OptimisticC[Cell] = Base - BestOpt;
         }
@@ -2349,6 +2370,391 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
             AffinityBonus[RP.second] =
                 std::max(AffinityBonus.lookup(RP.second), 2.5);
           }
+        }
+      }
+    }
+
+    //===------------------------------------------------------------------===//
+    // Branch B: Exact Acyclic-QAP Branch-and-Bound Oracle (zero external deps)
+    //
+    // Warm-started with Frank-Wolfe's acyclic matching. On blocks with
+    // max(NL, NR) <= ExactQAPMaxInsts, computes a provably valid bucketed
+    // Hungarian upper bound at every search node and enforces exact contracted-
+    // DAG acyclicity via incremental 3-color DFS.
+    //===------------------------------------------------------------------===//
+    if (EnableExactQAPOracle && NL > 0 && NR > 0 &&
+        std::max(NL, NR) <= ExactQAPMaxInsts) {
+      auto TStart = std::chrono::steady_clock::now();
+      SmallVector<PairKey, 64> InitAcycM(PreferredPairs.begin(),
+                                         PreferredPairs.end());
+      double FWObj = evalDiscreteQAP(InitAcycM);
+      double BestExactObj = std::max(0.0, FWObj);
+      SmallVector<PairKey, 64> BestExactM =
+          (FWObj > 0.0) ? InitAcycM : SmallVector<PairKey, 64>();
+
+      // Precompute in-block use counts for sound unique-select deduction in UB
+      SmallVector<unsigned, 64> InUseCntL(NL, 0), InUseCntR(NR, 0);
+      for (unsigned IL = 0; IL < NL; ++IL)
+        InUseCntL[IL] = InUsersL[IL].size();
+      for (unsigned IR = 0; IR < NR; ++IR)
+        InUseCntR[IR] = InUsersR[IR].size();
+
+      // Save FW's preferred partner map for warm-start branch ordering
+      SmallVector<int, 64> FWPartnerL(NL, -1);
+      for (const auto &P : InitAcycM)
+        FWPartnerL[P.first] = static_cast<int>(P.second);
+
+      // Reset acyclicity tracker for B&B search (will be restored at end)
+      std::fill(AcycPartnerL.begin(), AcycPartnerL.end(), -1);
+      std::fill(AcycPartnerR.begin(), AcycPartnerR.end(), -1);
+
+      SmallVector<uint8_t, 64> DecidedL(NL, 0);
+      SmallVector<int, 64> CurMatchL(NL, -1);
+      SmallVector<uint8_t, 64> UsedR(NR, 0);
+
+      // Immediately lock left nodes with zero compatible partners as unmatched
+      for (unsigned IL = 0; IL < NL; ++IL) {
+        int BIdx = LocL[IL].first;
+        bool HasCompat = false;
+        if (BIdx >= 0 && Buckets[BIdx].Rows > 0 && Buckets[BIdx].Cols > 0) {
+          const auto &B = Buckets[BIdx];
+          unsigned Row = LocL[IL].second;
+          for (unsigned J = 0; J < B.Cols; ++J) {
+            if (B.Compat[static_cast<size_t>(Row) * B.Cols + J]) {
+              HasCompat = true;
+              break;
+            }
+          }
+        }
+        if (!HasCompat) {
+          DecidedL[IL] = 1;
+          CurMatchL[IL] = -1;
+        }
+      }
+
+      using ValPair = std::pair<const Value *, const Value *>;
+      auto isDefUnmatched = [&](const Value *OpL, const Value *OpR) -> bool {
+        if (!isInBlockInst(OpL, LeftBB) || !isInBlockInst(OpR, RightBB))
+          return true;
+        unsigned DLIdx = DDGL.InstToIdx[cast<Instruction>(OpL)];
+        unsigned DRIdx = DDGR.InstToIdx[cast<Instruction>(OpR)];
+        if (DecidedL[DLIdx])
+          return CurMatchL[DLIdx] != static_cast<int>(DRIdx);
+        if (UsedR[DRIdx])
+          return true;
+        int BL = LocL[DLIdx].first;
+        if (BL < 0 || LocR[DRIdx].first != BL || Buckets[BL].Rows == 0)
+          return true;
+        const auto &B = Buckets[BL];
+        size_t Cell = static_cast<size_t>(LocL[DLIdx].second) * B.Cols +
+                      LocR[DRIdx].second;
+        return B.Compat[Cell] == 0;
+      };
+
+      auto isUniqueOpPair = [&](const Value *OpL, const Value *OpR) -> bool {
+        unsigned CntL = isInBlockInst(OpL, LeftBB)
+                            ? InUseCntL[DDGL.InstToIdx[cast<Instruction>(OpL)]]
+                            : ExtCountL.lookup(OpL);
+        if (CntL <= 1)
+          return true;
+        unsigned CntR = isInBlockInst(OpR, RightBB)
+                            ? InUseCntR[DDGR.InstToIdx[cast<Instruction>(OpR)]]
+                            : ExtCountR.lookup(OpR);
+        return CntR <= 1;
+      };
+
+      // Provably valid upper bound: DecidedBound + Bucketed Hungarian(EdgeUB)
+      // Also picks the best undecided left node to branch on.
+      struct UBResult {
+        double UB = 0.0;
+        int BranchL = -1;
+        SmallVector<std::pair<double, unsigned>, 16> BranchCands;
+      };
+
+      auto computeUBAndBranch = [&]() -> UBResult {
+        UBResult Res;
+        DenseSet<ValPair> PaidSel;
+        double DecidedBound = 0.0;
+
+        // 1. Non-commutative decided pairs first (exact definite select set)
+        for (unsigned Pass = 0; Pass < 2; ++Pass) {
+          for (unsigned IL = 0; IL < NL; ++IL) {
+            if (!DecidedL[IL] || CurMatchL[IL] < 0)
+              continue;
+            unsigned IR = static_cast<unsigned>(CurMatchL[IL]);
+            Instruction *U = DDGL.Insts[IL];
+            Instruction *V = DDGR.Insts[IR];
+            unsigned NumOps = U->getNumOperands();
+            bool Comm2 = (isCommutativeBinOp(U) && NumOps == 2);
+            if ((Pass == 0 && Comm2) || (Pass == 1 && !Comm2))
+              continue;
+
+            int BIdx = LocL[IL].first;
+            const auto &B = Buckets[BIdx];
+            size_t Cell = static_cast<size_t>(LocL[IL].second) * B.Cols +
+                          LocR[IR].second;
+            DecidedBound += B.BaseGain[Cell];
+
+            if (!Comm2) {
+              DenseSet<ValPair> LocalSeen;
+              for (unsigned K = 0; K < NumOps; ++K) {
+                Value *OpL = U->getOperand(K);
+                Value *OpR = V->getOperand(K);
+                if (OpL == OpR || isa<UndefValue>(OpL) || isa<UndefValue>(OpR))
+                  continue;
+                if (!LocalSeen.insert({OpL, OpR}).second)
+                  continue;
+                if (isDefUnmatched(OpL, OpR) &&
+                    PaidSel.insert({OpL, OpR}).second)
+                  DecidedBound -= opSelectCost(OpL);
+              }
+            } else {
+              auto evalOrient = [&](bool Swap,
+                                    SmallVectorImpl<ValPair> &DefOps) -> double {
+                double C = 0.0;
+                DenseSet<ValPair> LocalSeen;
+                for (unsigned K = 0; K < NumOps; ++K) {
+                  Value *OpL = U->getOperand(K);
+                  Value *OpR = V->getOperand(Swap ? (1 - K) : K);
+                  if (OpL == OpR || isa<UndefValue>(OpL) ||
+                      isa<UndefValue>(OpR))
+                    continue;
+                  if (!LocalSeen.insert({OpL, OpR}).second)
+                    continue;
+                  if (isDefUnmatched(OpL, OpR)) {
+                    DefOps.push_back({OpL, OpR});
+                    if (!PaidSel.count({OpL, OpR}))
+                      C += opSelectCost(OpL);
+                  }
+                }
+                return C;
+              };
+              SmallVector<ValPair, 2> Ops0, Ops1;
+              double C0 = evalOrient(false, Ops0);
+              double C1 = evalOrient(true, Ops1);
+              DecidedBound -= std::min(C0, C1);
+              for (const auto &VP : Ops0)
+                PaidSel.insert(VP);
+              for (const auto &VP : Ops1)
+                PaidSel.insert(VP);
+            }
+          }
+        }
+
+        // 2. Bucketed Hungarian UB over remaining undecided nodes
+        double UndecidedBound = 0.0;
+        double BestBranchScore = -1e18;
+        unsigned BestBranchDeg = std::numeric_limits<unsigned>::max();
+
+        for (const auto &B : Buckets) {
+          if (B.Rows == 0 || B.Cols == 0)
+            continue;
+          SmallVector<unsigned, 32> URows, FCols;
+          for (unsigned I = 0; I < B.Rows; ++I)
+            if (!DecidedL[B.NodesL[I]])
+              URows.push_back(I);
+          if (URows.empty())
+            continue;
+          for (unsigned J = 0; J < B.Cols; ++J)
+            if (!UsedR[B.NodesR[J]])
+              FCols.push_back(J);
+          if (FCols.empty())
+            continue;
+
+          unsigned R = URows.size(), C = FCols.size();
+          std::vector<double> SubMat(static_cast<size_t>(R) * C, -1.0);
+          for (unsigned II = 0; II < R; ++II) {
+            unsigned Row = URows[II];
+            unsigned IL = B.NodesL[Row];
+            Instruction *U = DDGL.Insts[IL];
+            unsigned NumOps = U->getNumOperands();
+            bool Comm2 = (isCommutativeBinOp(U) && NumOps == 2);
+            double RowMaxW = -1e18;
+            SmallVector<std::pair<double, unsigned>, 16> RowCands;
+
+            for (unsigned JJ = 0; JJ < C; ++JJ) {
+              unsigned Col = FCols[JJ];
+              size_t Cell = static_cast<size_t>(Row) * B.Cols + Col;
+              if (!B.Compat[Cell])
+                continue;
+              unsigned IR = B.NodesR[Col];
+              Instruction *V = DDGR.Insts[IR];
+              auto guarUniqSel = [&](bool Swap) -> double {
+                double S = 0.0;
+                DenseSet<ValPair> LocalSeen;
+                for (unsigned K = 0; K < NumOps; ++K) {
+                  Value *OpL = U->getOperand(K);
+                  Value *OpR = V->getOperand((Swap && Comm2) ? (1 - K) : K);
+                  if (OpL == OpR || isa<UndefValue>(OpL) ||
+                      isa<UndefValue>(OpR))
+                    continue;
+                  if (!LocalSeen.insert({OpL, OpR}).second)
+                    continue;
+                  if (!PaidSel.count({OpL, OpR}) &&
+                      isDefUnmatched(OpL, OpR) && isUniqueOpPair(OpL, OpR))
+                    S += opSelectCost(OpL);
+                }
+                return S;
+              };
+              double Ded = guarUniqSel(false);
+              if (Comm2)
+                Ded = std::min(Ded, guarUniqSel(true));
+              double W = B.BaseGain[Cell] - Ded;
+              SubMat[static_cast<size_t>(II) * C + JJ] = W;
+              RowMaxW = std::max(RowMaxW, W);
+              RowCands.push_back({W, IR});
+            }
+
+            if (!RowCands.empty()) {
+              // Branch on highest-potential node first; MRV tie-breaker
+              unsigned Deg = RowCands.size();
+              if (RowMaxW > BestBranchScore + 1e-6 ||
+                  (std::abs(RowMaxW - BestBranchScore) <= 1e-6 &&
+                   Deg < BestBranchDeg)) {
+                BestBranchScore = RowMaxW;
+                BestBranchDeg = Deg;
+                Res.BranchL = static_cast<int>(IL);
+                Res.BranchCands = std::move(RowCands);
+              }
+            }
+          }
+
+          auto Matches = solveMaxWeightBipartiteMatching(R, C, SubMat);
+          for (const auto &M : Matches) {
+            double W = SubMat[static_cast<size_t>(M.first) * C + M.second];
+            if (W > 0.0)
+              UndecidedBound += W;
+          }
+        }
+
+        Res.UB = DecidedBound + UndecidedBound;
+        return Res;
+      };
+
+      unsigned NodesExplored = 0;
+      bool HitBudget = false;
+      double RootUB = 0.0;
+      const double MaxTimeMs = 500.0;
+
+      std::function<void(bool)> dfsBnB = [&](bool IsRoot) {
+        if (HitBudget)
+          return;
+        ++NodesExplored;
+        if (NodesExplored > ExactQAPNodeBudget) {
+          HitBudget = true;
+          return;
+        }
+        if ((NodesExplored & 255u) == 0) {
+          double ElapsedMs =
+              std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - TStart)
+                  .count();
+          if (ElapsedMs > MaxTimeMs) {
+            HitBudget = true;
+            return;
+          }
+        }
+
+        UBResult UBR = computeUBAndBranch();
+        if (IsRoot)
+          RootUB = UBR.UB;
+        if (UBR.UB <= BestExactObj + 1e-6)
+          return;
+
+        if (UBR.BranchL < 0) {
+          // Leaf: all matchable left nodes decided; evaluate exact F(M)
+          SmallVector<PairKey, 64> CurM;
+          for (unsigned IL = 0; IL < NL; ++IL)
+            if (CurMatchL[IL] >= 0)
+              CurM.push_back({IL, static_cast<unsigned>(CurMatchL[IL])});
+          double Obj = evalDiscreteQAP(CurM);
+          if (Obj > BestExactObj + 1e-6) {
+            BestExactObj = Obj;
+            BestExactM = std::move(CurM);
+          }
+          return;
+        }
+
+        unsigned IL = static_cast<unsigned>(UBR.BranchL);
+        int FWP = FWPartnerL[IL];
+        std::sort(UBR.BranchCands.begin(), UBR.BranchCands.end(),
+                  [&](const std::pair<double, unsigned> &A,
+                      const std::pair<double, unsigned> &B) {
+                    bool AFW = (static_cast<int>(A.second) == FWP);
+                    bool BFW = (static_cast<int>(B.second) == FWP);
+                    if (AFW != BFW)
+                      return AFW;
+                    return A.first > B.first;
+                  });
+
+        DecidedL[IL] = 1;
+        // Try each compatible free acyclic right partner
+        for (const auto &Cand : UBR.BranchCands) {
+          if (HitBudget)
+            break;
+          unsigned IR = Cand.second;
+          SmallVector<PairKey, 1> Single{{IL, IR}};
+          if (chainCreatesCycle(Single))
+            continue;
+          CurMatchL[IL] = static_cast<int>(IR);
+          UsedR[IR] = 1;
+          dfsBnB(false);
+          UsedR[IR] = 0;
+          AcycPartnerL[IL] = -1;
+          AcycPartnerR[IR] = -1;
+          if (UBR.UB <= BestExactObj + 1e-6)
+            break;
+        }
+        // Try leaving IL unmatched
+        if (!HitBudget && UBR.UB > BestExactObj + 1e-6) {
+          CurMatchL[IL] = -1;
+          dfsBnB(false);
+        }
+        DecidedL[IL] = 0;
+        CurMatchL[IL] = -1;
+      };
+
+      dfsBnB(/*IsRoot=*/true);
+
+      double ElapsedMs = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - TStart)
+                             .count();
+      if (AuditExactQAPOracle) {
+        errs() << "ORACLE_EXACT fn=" << LeftBB->getParent()->getName()
+               << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
+               << " NL=" << NL << " NR=" << NR
+               << " fw_qap=" << format("%.2f", FWObj)
+               << " exact_qap=" << format("%.2f", BestExactObj)
+               << " root_ub=" << format("%.2f", RootUB)
+               << " optimal=" << (HitBudget ? 0 : 1)
+               << " nodes=" << NodesExplored
+               << " ms=" << format("%.2f", ElapsedMs) << "\n";
+      }
+
+      // If Exact B&B found a strictly better acyclic matching than FW, install it
+      if (BestExactObj > FWObj + 1e-6) {
+        PreferredPairs.clear();
+        PreferredPartnerL.clear();
+        PreferredPartnerR.clear();
+        AffinityBonus.clear();
+        std::fill(AcycPartnerL.begin(), AcycPartnerL.end(), -1);
+        std::fill(AcycPartnerR.begin(), AcycPartnerR.end(), -1);
+        double Bonus = std::min(6.0, 2.5 + BestExactObj * 0.25);
+        for (const auto &P : BestExactM) {
+          PreferredPairs.insert(P);
+          PreferredPartnerL[P.first] = P.second;
+          PreferredPartnerR[P.second] = P.first;
+          AffinityBonus[P] = Bonus;
+          AcycPartnerL[P.first] = static_cast<int>(P.second);
+          AcycPartnerR[P.second] = static_cast<int>(P.first);
+        }
+      } else {
+        // Restore AcycPartnerL/R to FW's acyclic matching
+        std::fill(AcycPartnerL.begin(), AcycPartnerL.end(), -1);
+        std::fill(AcycPartnerR.begin(), AcycPartnerR.end(), -1);
+        for (const auto &P : InitAcycM) {
+          AcycPartnerL[P.first] = static_cast<int>(P.second);
+          AcycPartnerR[P.second] = static_cast<int>(P.first);
         }
       }
     }
