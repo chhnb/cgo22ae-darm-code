@@ -658,7 +658,8 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
                : (A < B);
   });
 
-  const unsigned MaxDeg = (std::max(NL, NR) > 256) ? 4u : 6u;
+  const unsigned MaxDeg =
+      (std::max(NL, NR) > 512) ? 3u : ((std::max(NL, NR) > 192) ? 4u : 6u);
   SmallVector<unsigned, 64> DegL(NL, 0), DegR(NR, 0);
   struct CandNode {
     unsigned IL, IR;
@@ -680,7 +681,7 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
   }
 
   // Upward closure expansion so chosen candidates retain their operand pairs
-  for (unsigned I = 0; I < Cands.size() && Cands.size() < 6000; ++I) {
+  for (unsigned I = 0; I < Cands.size() && Cands.size() < 4096; ++I) {
     Instruction *U = DDGL.Insts[Cands[I].IL], *V = DDGR.Insts[Cands[I].IR];
     bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
     for (unsigned O = 0; O < (Comm2 ? 2u : 1u); ++O)
@@ -710,10 +711,10 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
   //===--------------------------------------------------------------------===//
   // 2. Build Skew-Symmetric Doubled QPBO Flow Network G_{2V}
   //===--------------------------------------------------------------------===//
-  // Scale moderate enough that repeated flow symmetrization (doubling) never
-  // approaches int64_t overflow even across 20 odd-clique tie-breaks!
-  constexpr double HALF_SCALE = 10000.0;
-  constexpr int64_t INF_CAP = 10000000000LL; // 1e10 << 2^62
+  // High precision (1e6) preserves fine-grained diagonal symmetry-breaking in
+  // large unrolled kernels (e.g. NL=2500) while staying >10^6x below int64 max.
+  constexpr double HALF_SCALE = 1000000.0;
+  constexpr int64_t INF_CAP = 1000000000000LL; // 1e12 << 2^62
   auto toHalfCap = [](double W) -> int64_t {
     return static_cast<int64_t>(std::llround(W * HALF_SCALE));
   };
@@ -894,53 +895,104 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
   unsigned Strong0 = 0, Weak0 = 0, OddFixes = 0;
   Flow.extractQPBOPersistencies(Src, Snk, K, Val, &Strong0, &Weak0);
 
-  // Incrementally resolve any remaining odd-clique ties (Val[I] == -1) on the
-  // residual network (using InS/InT Strong Persistency on subsequent steps so
-  // capacities never need re-doubling!)
-  while (true) {
-    int BestIdx = -1;
-    double BestRank = -1e18;
-    for (unsigned I = 0; I < K; ++I) {
-      if (Val[I] == -1 && Cands[I].Rank > BestRank) {
-        BestRank = Cands[I].Rank;
-        BestIdx = static_cast<int>(I);
-      }
-    }
-    if (BestIdx < 0)
-      break;
-    ++OddFixes;
-    if (BestRank > 0.0)
-      Flow.addSymEdge(Src, posN(BestIdx), INF_CAP * 2);
-    else
-      Flow.addSymEdge(posN(BestIdx), Snk, INF_CAP * 2);
-    Flow.maxFlow(Src, Snk);
+  // Resolve any remaining odd-clique half-integral ties (Val[I] == -1) in O(1)
+  // batched residual max-flow rounds (at most 1 round for large K > 400, 4 for
+  // small K), avoiding O(K) max-flow / SCC recomputations on unrolled cliques.
+  SmallVector<unsigned, 64> Undec;
+  for (unsigned I = 0; I < K; ++I)
+    if (Val[I] == -1)
+      Undec.push_back(I);
 
-    // Update newly strongly-decided variables (or run final symmetrize if stuck)
-    SmallVector<int8_t, 128> NextVal;
-    Flow.extractQPBOPersistencies(Src, Snk, K, NextVal);
-    bool Progress = false;
-    for (unsigned I = 0; I < K; ++I) {
-      int P = posN(I), M = negN(I);
-      if (Val[I] == -1) {
-        if (Flow.inSourceSide(P) && !Flow.inSourceSide(M)) {
-          Val[I] = 1;
-          Progress = true;
-        } else if (Flow.inSourceSide(M) && !Flow.inSourceSide(P)) {
-          Val[I] = 0;
-          Progress = true;
+  if (!Undec.empty()) {
+    std::sort(Undec.begin(), Undec.end(), [&](unsigned A, unsigned B) {
+      return (std::abs(Cands[A].Rank - Cands[B].Rank) > 1e-9)
+                 ? (Cands[A].Rank > Cands[B].Rank)
+                 : (A < B);
+    });
+    auto hasConflictPair = [&](unsigned A, unsigned B) -> bool {
+      if (A == B || Cands[A].IL == Cands[B].IL || Cands[A].IR == Cands[B].IR)
+        return true;
+      if (A > B)
+        std::swap(A, B);
+      return AddedConflict.count({A, B}) > 0;
+    };
+
+    const unsigned MaxTieFlows = (K > 400) ? 1u : 4u;
+    for (unsigned Round = 0; Round < MaxTieFlows; ++Round) {
+      SmallVector<unsigned, 16> Batch;
+      for (unsigned Idx : Undec) {
+        if (Val[Idx] != -1)
+          continue;
+        if (Cands[Idx].Rank <= 0.0) {
+          Batch.push_back(Idx);
+          if (Batch.size() >= 32)
+            break;
+          continue;
+        }
+        bool Clash = false;
+        for (unsigned Prev : Batch)
+          if (Cands[Prev].Rank > 0.0 && hasConflictPair(Idx, Prev)) {
+            Clash = true;
+            break;
+          }
+        if (!Clash) {
+          Batch.push_back(Idx);
+          if (Batch.size() >= 32)
+            break;
         }
       }
-    }
-    if (!Progress) {
-      Val[BestIdx] = (BestRank > 0.0) ? 1 : 0;
-      if (Val[BestIdx] == 1) {
-        for (unsigned J : ByL[Cands[BestIdx].IL])
-          if (J != static_cast<unsigned>(BestIdx))
-            Val[J] = 0;
-        for (unsigned J : ByR[Cands[BestIdx].IR])
-          if (J != static_cast<unsigned>(BestIdx))
-            Val[J] = 0;
+      if (Batch.empty())
+        break;
+      OddFixes += Batch.size();
+      for (unsigned Idx : Batch) {
+        if (Cands[Idx].Rank > 0.0) {
+          Flow.addSymEdge(Src, posN(Idx), INF_CAP * 4);
+          Val[Idx] = 1;
+          for (unsigned J : ByL[Cands[Idx].IL])
+            if (J != Idx)
+              Val[J] = 0;
+          for (unsigned J : ByR[Cands[Idx].IR])
+            if (J != Idx)
+              Val[J] = 0;
+        } else {
+          Flow.addSymEdge(posN(Idx), Snk, INF_CAP * 4);
+          Val[Idx] = 0;
+        }
       }
+      Flow.maxFlow(Src, Snk);
+      for (unsigned Idx : Undec) {
+        if (Val[Idx] != -1)
+          continue;
+        int P = posN(Idx), M = negN(Idx);
+        if (Flow.inSourceSide(P) && !Flow.inSourceSide(M))
+          Val[Idx] = 1;
+        else if (Flow.inSourceSide(M) && !Flow.inSourceSide(P))
+          Val[Idx] = 0;
+      }
+    }
+
+    // Final deterministic Rank-ordered independent-set resolution if any remain
+    for (unsigned Idx : Undec) {
+      if (Val[Idx] != -1)
+        continue;
+      ++OddFixes;
+      if (Cands[Idx].Rank <= 0.0) {
+        Val[Idx] = 0;
+        continue;
+      }
+      bool Clash = false;
+      for (unsigned J : ByL[Cands[Idx].IL])
+        if (Val[J] == 1)
+          Clash = true;
+      for (unsigned J : ByR[Cands[Idx].IR])
+        if (Val[J] == 1)
+          Clash = true;
+      if (!Clash) {
+        for (unsigned J = 0; J < K && !Clash; ++J)
+          if (Val[J] == 1 && hasConflictPair(Idx, J))
+            Clash = true;
+      }
+      Val[Idx] = Clash ? 0 : 1;
     }
   }
 
@@ -1027,10 +1079,80 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
     return Cyc;
   };
 
+  auto isContractedAcyclic = [&]() -> bool {
+    if (++DfsGen == 0) {
+      std::fill(GrayGen.begin(), GrayGen.end(), 0);
+      std::fill(BlackGen.begin(), BlackGen.end(), 0);
+      DfsGen = 1;
+    }
+    auto canonR = [&](unsigned V) -> unsigned {
+      return (PartnerR[V] >= 0) ? static_cast<unsigned>(PartnerR[V]) : (NL + V);
+    };
+    SmallVector<std::pair<unsigned, bool>, 128> Stk;
+    for (unsigned Root = 0; Root < NL + NR; ++Root) {
+      if (Root >= NL && PartnerR[Root - NL] >= 0)
+        continue;
+      if (BlackGen[Root] == DfsGen)
+        continue;
+      Stk.push_back({Root, true});
+      while (!Stk.empty()) {
+        auto Top = Stk.pop_back_val();
+        unsigned C = Top.first;
+        if (!Top.second) {
+          GrayGen[C] = 0;
+          BlackGen[C] = DfsGen;
+          continue;
+        }
+        if (BlackGen[C] == DfsGen)
+          continue;
+        if (GrayGen[C] == DfsGen)
+          return false;
+        GrayGen[C] = DfsGen;
+        Stk.push_back({C, false});
+        auto visit = [&](unsigned Next) -> bool {
+          if (GrayGen[Next] == DfsGen)
+            return false;
+          if (BlackGen[Next] != DfsGen)
+            Stk.push_back({Next, true});
+          return true;
+        };
+        if (C < NL) {
+          for (unsigned S : DDGL.Succs[C])
+            if (!visit(S))
+              return false;
+          if (PartnerL[C] >= 0)
+            for (unsigned S : DDGR.Succs[static_cast<unsigned>(PartnerL[C])])
+              if (!visit(canonR(S)))
+                return false;
+        } else {
+          for (unsigned S : DDGR.Succs[C - NL])
+            if (!visit(canonR(S)))
+              return false;
+        }
+      }
+    }
+    return true;
+  };
+
   SmallVector<PairKey, 64> M0;
-  for (const auto &P : Selected)
-    if (!createsCycle(P.first, P.second))
-      M0.push_back(P);
+  SmallVector<PairKey, 64> UniqueSel;
+  UniqueSel.reserve(Selected.size());
+  for (const auto &P : Selected) {
+    if (PartnerL[P.first] < 0 && PartnerR[P.second] < 0) {
+      PartnerL[P.first] = static_cast<int>(P.second);
+      PartnerR[P.second] = static_cast<int>(P.first);
+      UniqueSel.push_back(P);
+    }
+  }
+  if (!UniqueSel.empty() && isContractedAcyclic()) {
+    M0 = std::move(UniqueSel);
+  } else {
+    std::fill(PartnerL.begin(), PartnerL.end(), -1);
+    std::fill(PartnerR.begin(), PartnerR.end(), -1);
+    for (const auto &P : UniqueSel)
+      if (!createsCycle(P.first, P.second))
+        M0.push_back(P);
+  }
 
   // Topological recovery of free candidates unlocked by commutative swap or
   // >=3-cycle conflict fallback (strictly non-speculative against M0).
@@ -1063,6 +1185,8 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
     for (const auto &P : M0)
       recordM0Ops(P.first, P.second);
 
+    SmallVector<PairKey, 16> Extra;
+    DenseSet<ValPair> BaseNeeded = NeededByM0;
     for (unsigned UL = 0; UL < NL; ++UL) {
       if (PartnerL[UL] >= 0 || ByL[UL].empty())
         continue;
@@ -1095,20 +1219,32 @@ solveQPBOMatching(const BasicBlock *LeftBB, const BasicBlock *RightBB,
         if (Net > BestGain + 1e-9 ||
             (std::abs(Net - BestGain) <= 1e-9 && BestCand >= 0 &&
              Cands[CIdx].Rank > Cands[BestCand].Rank)) {
-          if (!createsCycle(UL, VR)) {
-            PartnerL[UL] = -1;
-            PartnerR[VR] = -1;
-            BestGain = Net;
-            BestCand = static_cast<int>(CIdx);
-          }
+          BestGain = Net;
+          BestCand = static_cast<int>(CIdx);
         }
       }
       if (BestCand >= 0) {
         unsigned VR = Cands[BestCand].IR;
-        if (!createsCycle(UL, VR)) {
-          M0.push_back({UL, VR});
-          recordM0Ops(UL, VR);
+        PartnerL[UL] = static_cast<int>(VR);
+        PartnerR[VR] = static_cast<int>(UL);
+        Extra.push_back({UL, VR});
+        recordM0Ops(UL, VR);
+      }
+    }
+    if (!Extra.empty()) {
+      if (isContractedAcyclic()) {
+        M0.append(Extra.begin(), Extra.end());
+      } else {
+        for (const auto &EP : Extra) {
+          PartnerL[EP.first] = -1;
+          PartnerR[EP.second] = -1;
         }
+        NeededByM0 = std::move(BaseNeeded);
+        for (const auto &EP : Extra)
+          if (!createsCycle(EP.first, EP.second)) {
+            M0.push_back(EP);
+            recordM0Ops(EP.first, EP.second);
+          }
       }
     }
   }
