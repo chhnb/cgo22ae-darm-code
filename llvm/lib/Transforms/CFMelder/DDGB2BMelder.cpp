@@ -245,6 +245,11 @@ static cl::opt<bool> EnableMWBMSeedMatch(
     cl::desc("Use Sub-DAG-weighted Hungarian Maximum-Weight Bipartite Matching "
              "with anchor-respecting acyclic chain growing"));
 
+static cl::opt<bool> EnableFrankWolfeQAP(
+    "darm-qap-fw", cl::init(true), cl::Hidden,
+    cl::desc("Solve Acyclic-QAP matching via bidirectional Frank-Wolfe "
+             "iterative linear assignment (bucketed Hungarian, zero decay constants)"));
+
 } // namespace llvm
 
 //===----------------------------------------------------------------------===//
@@ -1323,7 +1328,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       return 0;
     };
 
-    if (!UseMWBM) {
+    if (!EnableFrankWolfeQAP && !UseMWBM) {
       for (const auto &P : MergePhiSeedSet) {
         Instruction *InstL = DDGL.Insts[P.first];
         Instruction *InstR = DDGR.Insts[P.second];
@@ -1347,7 +1352,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     return false;
   };
 
-  if (!UseMWBM) {
+  if (EnableFrankWolfeQAP) {
+    // Handled directly by Bidirectional Frank-Wolfe Acyclic-QAP solver below.
+  } else if (!UseMWBM) {
     for (unsigned IL = 0; IL < NL; ++IL) {
       Instruction *InstL = DDGL.Insts[IL];
       if (!isHighValueSeed(InstL))
@@ -1578,18 +1585,16 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     Seeds.append(FallbackSeeds.begin(), FallbackSeeds.end());
   }
 
-  // Grow operand-consistent sub-DAGs backward from each unclaimed seed
-  unsigned AuditSeedContend = 0;
-  unsigned AuditGrowContend = 0;
-  unsigned AuditChainsOk = 0;
-  unsigned AuditDeadlocks = 0;
-  SmallVector<bool, 32> ClaimedL(NL, false), ClaimedR(NR, false);
   // Exact contracted-DAG acyclicity tracker for PreferredPairs:
   // Contracting (u, v) merges u in DDGL and v in DDGR into canonical node u;
   // an unpaired Right node v has canonical ID NL + v. Because the previously
   // accepted contracted graph is acyclic by induction, any cycle introduced by
   // a candidate chain MUST pass through a node in ChainPairs, so 3-color DFS
   // starting from ChainPairs is both necessary and sufficient.
+  unsigned AuditSeedContend = 0;
+  unsigned AuditGrowContend = 0;
+  unsigned AuditChainsOk = 0;
+  unsigned AuditDeadlocks = 0;
   SmallVector<int, 32> AcycPartnerL(NL, -1), AcycPartnerR(NR, -1);
   SmallVector<uint32_t, 64> DfsGrayGen(NL + NR, 0), DfsBlackGen(NL + NR, 0);
   uint32_t DfsGen = 0;
@@ -1669,6 +1674,687 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     }
     return HasCycle;
   };
+
+  if (EnableFrankWolfeQAP) {
+    //===------------------------------------------------------------------===//
+    // Branch A: Exact Acyclic-QAP Relaxation via Bidirectional Frank-Wolfe
+    //           (Iterative Reweighted Bucketed Hungarian, zero decay constants)
+    //
+    // Objective:
+    //   F(X) = sum_{u,v} c_{u,v} X_{u,v}
+    //        + sum_{u,v} sum_k Sel_{u,k} * X_{u,v} * X_{op_k(u), op_k(v)}
+    // where c_{u,v} = Ben(u,v) + Coalesce(u,v) + MergePhiBonus(u,v)
+    //               - sum_{k: op_k(u) != op_k(v)} Sel_{u,k} - eps * PosDiff.
+    //===------------------------------------------------------------------===//
+    auto opSelectCost = [&](const Value *V) -> double {
+      if (V->getType()->isIntegerTy(1))
+        return 0.5 * CostSelectUnit;
+      return CostSelectUnit * std::max(1, getVGPRSlots(V->getType(), DL));
+    };
+
+    auto isMismatchedExtSelect = [&](const Instruction *U,
+                                     const Instruction *V) -> bool {
+      if (!isa<SelectInst>(U) || !isa<SelectInst>(V))
+        return false;
+      if (U->getOperand(0) == V->getOperand(0))
+        return false;
+      auto *CL = dyn_cast<Instruction>(U->getOperand(0));
+      auto *CR = dyn_cast<Instruction>(V->getOperand(0));
+      if (!CL || !CR || CL->getParent() != LeftBB ||
+          CR->getParent() != RightBB || !canMatchInstructions(CL, CR))
+        return true;
+      return false;
+    };
+
+    // 1. Partition ALL block instructions into (Opcode, Type*) compatibility
+    //    buckets so Hungarian linear assignment is exact and O(sum_c N_c^2 M_c).
+    using BucketKey = std::pair<unsigned, const Type *>;
+    std::map<BucketKey, unsigned> BucketMap;
+    struct FWBucket {
+      SmallVector<unsigned, 32> NodesL;
+      SmallVector<unsigned, 32> NodesR;
+      unsigned Rows = 0, Cols = 0;
+      bool UseHungarian = false;
+      std::vector<uint8_t> Compat;
+      std::vector<double> LinearC;
+      std::vector<double> OptimisticC;
+      std::vector<double> Grad;
+    };
+    SmallVector<FWBucket, 16> Buckets;
+    SmallVector<std::pair<int, unsigned>, 64> LocL(NL, {-1, 0});
+    SmallVector<std::pair<int, unsigned>, 64> LocR(NR, {-1, 0});
+
+    for (unsigned IL = 0; IL < NL; ++IL) {
+      BucketKey BK{DDGL.Insts[IL]->getOpcode(), DDGL.Insts[IL]->getType()};
+      auto It = BucketMap.find(BK);
+      unsigned BIdx;
+      if (It == BucketMap.end()) {
+        BIdx = Buckets.size();
+        BucketMap[BK] = BIdx;
+        Buckets.emplace_back();
+      } else {
+        BIdx = It->second;
+      }
+      LocL[IL] = {static_cast<int>(BIdx),
+                  static_cast<unsigned>(Buckets[BIdx].NodesL.size())};
+      Buckets[BIdx].NodesL.push_back(IL);
+    }
+    for (unsigned IR = 0; IR < NR; ++IR) {
+      BucketKey BK{DDGR.Insts[IR]->getOpcode(), DDGR.Insts[IR]->getType()};
+      auto It = BucketMap.find(BK);
+      if (It == BucketMap.end())
+        continue;
+      unsigned BIdx = It->second;
+      LocR[IR] = {static_cast<int>(BIdx),
+                  static_cast<unsigned>(Buckets[BIdx].NodesR.size())};
+      Buckets[BIdx].NodesR.push_back(IR);
+    }
+
+    // Precompute in-block SSA operand & user adjacency for O(1) sparse scatter
+    struct OpEdge {
+      unsigned DefIdx;
+      unsigned Slot;
+      double SelCost;
+    };
+    struct UserEdge {
+      unsigned UserIdx;
+      unsigned Slot;
+      double SelCost;
+    };
+    SmallVector<SmallVector<OpEdge, 3>, 64> InOpsL(NL), InOpsR(NR);
+    SmallVector<SmallVector<UserEdge, 4>, 64> InUsersL(NL), InUsersR(NR);
+    for (unsigned IL = 0; IL < NL; ++IL) {
+      Instruction *U = DDGL.Insts[IL];
+      DenseSet<unsigned> SeenDef;
+      for (unsigned K = 0; K < U->getNumOperands(); ++K) {
+        if (auto *OpI = dyn_cast<Instruction>(U->getOperand(K))) {
+          if (OpI->getParent() == LeftBB) {
+            unsigned DIdx = DDGL.InstToIdx[OpI];
+            double SC = opSelectCost(OpI);
+            InOpsL[IL].push_back({DIdx, K, SC});
+            if (SeenDef.insert(DIdx).second)
+              InUsersL[DIdx].push_back({IL, K, SC});
+          }
+        }
+      }
+    }
+    for (unsigned IR = 0; IR < NR; ++IR) {
+      Instruction *V = DDGR.Insts[IR];
+      DenseSet<unsigned> SeenDef;
+      for (unsigned K = 0; K < V->getNumOperands(); ++K) {
+        if (auto *OpI = dyn_cast<Instruction>(V->getOperand(K))) {
+          if (OpI->getParent() == RightBB) {
+            unsigned DIdx = DDGR.InstToIdx[OpI];
+            double SC = opSelectCost(OpI);
+            InOpsR[IR].push_back({DIdx, K, SC});
+            if (SeenDef.insert(DIdx).second)
+              InUsersR[DIdx].push_back({IR, K, SC});
+          }
+        }
+      }
+    }
+
+    // 2. Initialize exact LinearC, BaseGain, and optimistic Iter-0 upper bound
+    //    Also index external (non-in-block) operands for exact select-caching
+    //    submodular amortization: a select(cond, a, b) reused by k merged pairs
+    //    costs Sel(a, b) ONCE total, not k times.
+    SmallVector<uint8_t, 64> CanSpecL(NL, 0), CanSpecR(NR, 0);
+    for (unsigned IL = 0; IL < NL; ++IL)
+      CanSpecL[IL] = canSafelySpeculate(DDGL.Insts[IL]) ? 1 : 0;
+    for (unsigned IR = 0; IR < NR; ++IR)
+      CanSpecR[IR] = canSafelySpeculate(DDGR.Insts[IR]) ? 1 : 0;
+
+    DenseMap<const Value *, SmallVector<std::pair<unsigned, unsigned>, 4>>
+        ExtUsersL, ExtUsersR;
+    DenseMap<const Value *, unsigned> ExtCountL, ExtCountR;
+    auto isInBlockInst = [](const Value *V, const BasicBlock *BB) -> bool {
+      auto *I = dyn_cast<Instruction>(V);
+      return I && I->getParent() == BB;
+    };
+    for (unsigned IL = 0; IL < NL; ++IL) {
+      Instruction *U = DDGL.Insts[IL];
+      DenseSet<const Value *> SeenV;
+      for (unsigned K = 0; K < U->getNumOperands(); ++K) {
+        Value *Op = U->getOperand(K);
+        if (isa<UndefValue>(Op) || isInBlockInst(Op, LeftBB))
+          continue;
+        ExtUsersL[Op].push_back({IL, K});
+        if (SeenV.insert(Op).second)
+          ExtCountL[Op]++;
+      }
+    }
+    for (unsigned IR = 0; IR < NR; ++IR) {
+      Instruction *V = DDGR.Insts[IR];
+      DenseSet<const Value *> SeenV;
+      for (unsigned K = 0; K < V->getNumOperands(); ++K) {
+        Value *Op = V->getOperand(K);
+        if (isa<UndefValue>(Op) || isInBlockInst(Op, RightBB))
+          continue;
+        ExtUsersR[Op].push_back({IR, K});
+        if (SeenV.insert(Op).second)
+          ExtCountR[Op]++;
+      }
+    }
+
+    for (auto &B : Buckets) {
+      B.Rows = B.NodesL.size();
+      B.Cols = B.NodesR.size();
+      if (B.Rows == 0 || B.Cols == 0)
+        continue;
+      unsigned MinD = std::min(B.Rows, B.Cols);
+      unsigned MaxD = std::max(B.Rows, B.Cols);
+      // Cap dense matrix size only on extreme >1400x1400 single-opcode buckets
+      if (static_cast<uint64_t>(B.Rows) * B.Cols > 2000000ULL) {
+        B.Rows = 0;
+        B.Cols = 0;
+        continue;
+      }
+      B.UseHungarian =
+          (static_cast<uint64_t>(MinD) * MinD * MaxD <= 16000000ULL);
+      size_t Sz = static_cast<size_t>(B.Rows) * B.Cols;
+      B.Compat.assign(Sz, 0);
+      B.LinearC.assign(Sz, -1e6);
+      B.OptimisticC.assign(Sz, -1e6);
+      B.Grad.assign(Sz, -1e6);
+
+      for (unsigned I = 0; I < B.Rows; ++I) {
+        unsigned IL = B.NodesL[I];
+        Instruction *U = DDGL.Insts[IL];
+        unsigned NumOps = U->getNumOperands();
+        bool Comm2 = (isCommutativeBinOp(U) && NumOps == 2);
+        for (unsigned J = 0; J < B.Cols; ++J) {
+          unsigned IR = B.NodesR[J];
+          Instruction *V = DDGR.Insts[IR];
+          if (!canMatchInstructions(U, V) || isMismatchedExtSelect(U, V))
+            continue;
+          size_t Cell = static_cast<size_t>(I) * B.Cols + J;
+          B.Compat[Cell] = 1;
+
+          // Exact marginal linear benefit matching computePlanNetGain:
+          // merging (U, V) earns DivBenefit + CoalesceBonus AND avoids the
+          // SpecCost penalty of speculating U and V independently.
+          double Base = getPairBenefit(U, V) + getCoalescingBonus(U, V);
+          if (CanSpecL[IL])
+            Base += CostSpecFactor * getInstructionBenefit(U);
+          if (CanSpecR[IR])
+            Base += CostSpecFactor * getInstructionBenefit(V);
+          if (MergePhiSeedSet.count({IL, IR})) {
+            Base += opSelectCost(U);
+          }
+          double PosDiff = std::abs(static_cast<double>(IL) / std::max(1u, NL) -
+                                    static_cast<double>(IR) / std::max(1u, NR));
+          Base -= 0.02 * PosDiff;
+
+          auto calcPenalties = [&](bool Swap) -> std::pair<double, double> {
+            double FullSel = 0.0, OptSel = 0.0;
+            DenseSet<std::pair<const Value *, const Value *>> SeenOp;
+            for (unsigned K = 0; K < NumOps; ++K) {
+              Value *OpL = U->getOperand(K);
+              Value *OpR = V->getOperand((Swap && Comm2) ? (1 - K) : K);
+              if (OpL == OpR || isa<UndefValue>(OpL) || isa<UndefValue>(OpR))
+                continue;
+              if (!SeenOp.insert({OpL, OpR}).second)
+                continue;
+              double SC = opSelectCost(OpL);
+              FullSel += SC;
+              auto *OpIL = dyn_cast<Instruction>(OpL);
+              auto *OpIR = dyn_cast<Instruction>(OpR);
+              bool CanMatchOps =
+                  (OpIL && OpIR && OpIL->getParent() == LeftBB &&
+                   OpIR->getParent() == RightBB &&
+                   canMatchInstructions(OpIL, OpIR) &&
+                   !isMismatchedExtSelect(OpIL, OpIR));
+              if (!CanMatchOps) {
+                // External operand pair reused across multiple instructions
+                // only pays a single cached select amortized over its uses.
+                unsigned Mult = 1;
+                if (!isInBlockInst(OpL, LeftBB) &&
+                    !isInBlockInst(OpR, RightBB)) {
+                  Mult = std::max(1u, std::min(ExtCountL.lookup(OpL),
+                                               ExtCountR.lookup(OpR)));
+                }
+                OptSel += SC / static_cast<double>(Mult);
+              }
+            }
+            return {FullSel, OptSel};
+          };
+
+          auto P0 = calcPenalties(false);
+          double BestFull = P0.first, BestOpt = P0.second;
+          if (Comm2) {
+            auto P1 = calcPenalties(true);
+            BestFull = std::min(BestFull, P1.first);
+            BestOpt = std::min(BestOpt, P1.second);
+          }
+          B.LinearC[Cell] = Base - BestFull;
+          B.OptimisticC[Cell] = Base - BestOpt;
+        }
+      }
+    }
+
+    // Exact linear assignment oracle across all buckets
+    auto solveLinearOracle = [&](bool UseOptimistic) -> SmallVector<PairKey, 64> {
+      SmallVector<PairKey, 64> Matching;
+      for (const auto &B : Buckets) {
+        if (B.Rows == 0 || B.Cols == 0)
+          continue;
+        const std::vector<double> &Mat = UseOptimistic ? B.OptimisticC : B.Grad;
+        if (B.UseHungarian) {
+          auto Matches = solveMaxWeightBipartiteMatching(B.Rows, B.Cols, Mat);
+          for (const auto &M : Matches) {
+            size_t Cell = static_cast<size_t>(M.first) * B.Cols + M.second;
+            if (B.Compat[Cell] && Mat[Cell] > 1e-9)
+              Matching.push_back({B.NodesL[M.first], B.NodesR[M.second]});
+          }
+        } else {
+          // Fast greedy fallback only for huge buckets (> 16M Hungarian ops)
+          struct EdgeC {
+            unsigned I, J;
+            double W;
+          };
+          SmallVector<EdgeC, 256> Cands;
+          for (unsigned I = 0; I < B.Rows; ++I) {
+            for (unsigned J = 0; J < B.Cols; ++J) {
+              size_t Cell = static_cast<size_t>(I) * B.Cols + J;
+              if (B.Compat[Cell] && Mat[Cell] > 1e-9)
+                Cands.push_back({I, J, Mat[Cell]});
+            }
+          }
+          std::sort(Cands.begin(), Cands.end(),
+                    [](const EdgeC &A, const EdgeC &B) { return A.W > B.W; });
+          SmallVector<bool, 64> UsedI(B.Rows, false), UsedJ(B.Cols, false);
+          for (const auto &E : Cands) {
+            if (!UsedI[E.I] && !UsedJ[E.J]) {
+              UsedI[E.I] = true;
+              UsedJ[E.J] = true;
+              Matching.push_back({B.NodesL[E.I], B.NodesR[E.J]});
+            }
+          }
+        }
+      }
+      return Matching;
+    };
+
+    // Exact sparse bidirectional QAP gradient:
+    //   Grad[u, v] = LinearC[u, v]
+    //              + sum_k Sel_k * X[op_k(u), op_k(v)]          (forward pull)
+    //              + sum_{u',v' in Users} Sel * X[u', v']       (backward pull)
+    auto computeSparseGrad = [&](const DenseMap<PairKey, double> &XMap) {
+      for (auto &B : Buckets)
+        if (B.Rows > 0 && B.Cols > 0)
+          B.Grad = B.LinearC;
+
+      for (const auto &Entry : XMap) {
+        unsigned IL = Entry.first.first;
+        unsigned IR = Entry.first.second;
+        double XVal = Entry.second;
+        if (XVal <= 1e-9)
+          continue;
+
+        // 1. Forward pull: (IL, IR) saves SelectCost for its matched users
+        for (const auto &UL : InUsersL[IL]) {
+          int BIdxL = LocL[UL.UserIdx].first;
+          if (BIdxL < 0 || Buckets[BIdxL].Rows == 0)
+            continue;
+          unsigned RowU = LocL[UL.UserIdx].second;
+          Instruction *UsrL = DDGL.Insts[UL.UserIdx];
+          bool Comm2 =
+              (isCommutativeBinOp(UsrL) && UsrL->getNumOperands() == 2);
+          for (const auto &UR : InUsersR[IR]) {
+            if (LocR[UR.UserIdx].first != BIdxL)
+              continue;
+            if (!Comm2 && UL.Slot != UR.Slot)
+              continue;
+            unsigned ColU = LocR[UR.UserIdx].second;
+            auto &B = Buckets[BIdxL];
+            size_t Cell = static_cast<size_t>(RowU) * B.Cols + ColU;
+            if (B.Compat[Cell])
+              B.Grad[Cell] += UL.SelCost * XVal;
+          }
+        }
+
+        // 2. Backward pull: (IL, IR) rewards matching its own operands
+        Instruction *U = DDGL.Insts[IL];
+        Instruction *V = DDGR.Insts[IR];
+        unsigned NumOps = U->getNumOperands();
+        bool Comm2 = (isCommutativeBinOp(U) && NumOps == 2);
+        bool SwapOps = false;
+        if (Comm2) {
+          auto pairX = [&](unsigned KL, unsigned KR) -> double {
+            Value *OpL = U->getOperand(KL);
+            Value *OpR = V->getOperand(KR);
+            if (OpL == OpR)
+              return 2.0;
+            auto *OpIL = dyn_cast<Instruction>(OpL);
+            auto *OpIR = dyn_cast<Instruction>(OpR);
+            if (OpIL && OpIR && OpIL->getParent() == LeftBB &&
+                OpIR->getParent() == RightBB) {
+              double XV =
+                  XMap.lookup({DDGL.InstToIdx[OpIL], DDGR.InstToIdx[OpIR]});
+              double CompatTie =
+                  (canMatchInstructions(OpIL, OpIR) &&
+                   !isMismatchedExtSelect(OpIL, OpIR))
+                      ? 1e-3
+                      : 0.0;
+              return XV + CompatTie;
+            }
+            return 0.0;
+          };
+          if (pairX(0, 1) + pairX(1, 0) > pairX(0, 0) + pairX(1, 1) + 1e-9)
+            SwapOps = true;
+        }
+        DenseSet<PairKey> SeenOpPair;
+        for (unsigned K = 0; K < NumOps; ++K) {
+          Value *OpL = U->getOperand(K);
+          Value *OpR = V->getOperand((SwapOps && Comm2) ? (1 - K) : K);
+          if (OpL == OpR)
+            continue;
+          auto *OpIL = dyn_cast<Instruction>(OpL);
+          auto *OpIR = dyn_cast<Instruction>(OpR);
+          if (!OpIL || !OpIR || OpIL->getParent() != LeftBB ||
+              OpIR->getParent() != RightBB)
+            continue;
+          unsigned DLIdx = DDGL.InstToIdx[OpIL];
+          unsigned DRIdx = DDGR.InstToIdx[OpIR];
+          if (!SeenOpPair.insert({DLIdx, DRIdx}).second)
+            continue;
+          int BIdx = LocL[DLIdx].first;
+          if (BIdx < 0 || LocR[DRIdx].first != BIdx || Buckets[BIdx].Rows == 0)
+            continue;
+          auto &B = Buckets[BIdx];
+          size_t Cell =
+              static_cast<size_t>(LocL[DLIdx].second) * B.Cols + LocR[DRIdx].second;
+          if (B.Compat[Cell])
+            B.Grad[Cell] += opSelectCost(OpL) * XVal;
+        }
+      }
+
+      // 3. Submodular select-caching amortization for shared external operands:
+      //    a divergent select(cond, OpL, OpR) reused across L > 1 matched pairs
+      //    costs Sel(OpL, OpR) ONCE total, refunding Sel * (1 - 1/L) per user.
+      using ValPair = std::pair<const Value *, const Value *>;
+      DenseMap<ValPair, double> ExtPairLoad;
+      for (const auto &Entry : XMap) {
+        double XVal = Entry.second;
+        if (XVal <= 1e-9)
+          continue;
+        Instruction *U = DDGL.Insts[Entry.first.first];
+        Instruction *V = DDGR.Insts[Entry.first.second];
+        unsigned NumOps = U->getNumOperands();
+        bool Comm2 = (isCommutativeBinOp(U) && NumOps == 2);
+        bool SwapOps = false;
+        if (Comm2) {
+          auto scoreExt = [&](unsigned KL, unsigned KR) -> double {
+            Value *A = U->getOperand(KL), *B = V->getOperand(KR);
+            if (A == B)
+              return 2.0;
+            if (isInBlockInst(A, LeftBB) && isInBlockInst(B, RightBB)) {
+              auto *IA = cast<Instruction>(A), *IB = cast<Instruction>(B);
+              double XV =
+                  XMap.lookup({DDGL.InstToIdx[IA], DDGR.InstToIdx[IB]});
+              return XV + (canMatchInstructions(IA, IB) ? 1e-3 : 0.0);
+            }
+            return 0.0;
+          };
+          if (scoreExt(0, 1) + scoreExt(1, 0) >
+              scoreExt(0, 0) + scoreExt(1, 1) + 1e-9)
+            SwapOps = true;
+        }
+        DenseSet<ValPair> LocalSeen;
+        for (unsigned K = 0; K < NumOps; ++K) {
+          Value *OpL = U->getOperand(K);
+          Value *OpR = V->getOperand((SwapOps && Comm2) ? (1 - K) : K);
+          if (OpL == OpR || isa<UndefValue>(OpL) || isa<UndefValue>(OpR))
+            continue;
+          if (isInBlockInst(OpL, LeftBB) || isInBlockInst(OpR, RightBB))
+            continue;
+          if (LocalSeen.insert({OpL, OpR}).second)
+            ExtPairLoad[{OpL, OpR}] += XVal;
+        }
+      }
+      for (const auto &KV : ExtPairLoad) {
+        double Load = KV.second;
+        if (Load <= 1.0 + 1e-6)
+          continue;
+        const Value *OpL = KV.first.first;
+        const Value *OpR = KV.first.second;
+        auto ItL = ExtUsersL.find(OpL);
+        auto ItR = ExtUsersR.find(OpR);
+        if (ItL == ExtUsersL.end() || ItR == ExtUsersR.end())
+          continue;
+        double Refund = opSelectCost(OpL) * (1.0 - 1.0 / Load);
+        DenseSet<PairKey> Refunded;
+        for (const auto &UL : ItL->second) {
+          int BIdxL = LocL[UL.first].first;
+          if (BIdxL < 0 || Buckets[BIdxL].Rows == 0)
+            continue;
+          unsigned RowU = LocL[UL.first].second;
+          Instruction *UsrL = DDGL.Insts[UL.first];
+          bool Comm2 =
+              (isCommutativeBinOp(UsrL) && UsrL->getNumOperands() == 2);
+          for (const auto &UR : ItR->second) {
+            if (LocR[UR.first].first != BIdxL)
+              continue;
+            if (!Comm2 && UL.second != UR.second)
+              continue;
+            if (!Refunded.insert({UL.first, UR.first}).second)
+              continue;
+            auto &B = Buckets[BIdxL];
+            size_t Cell =
+                static_cast<size_t>(RowU) * B.Cols + LocR[UR.first].second;
+            if (B.Compat[Cell])
+              B.Grad[Cell] += Refund;
+          }
+        }
+      }
+    };
+
+    // Exact discrete QAP + Select-Caching objective evaluator F(M)
+    auto evalDiscreteQAP = [&](const SmallVectorImpl<PairKey> &M) -> double {
+      DenseSet<PairKey> MSet(M.begin(), M.end());
+      DenseSet<std::pair<const Value *, const Value *>> ExtSelCache;
+      double Total = 0.0;
+      for (const auto &P : M) {
+        unsigned IL = P.first, IR = P.second;
+        Instruction *U = DDGL.Insts[IL];
+        Instruction *V = DDGR.Insts[IR];
+        double Base = getPairBenefit(U, V) + getCoalescingBonus(U, V);
+        if (CanSpecL[IL])
+          Base += CostSpecFactor * getInstructionBenefit(U);
+        if (CanSpecR[IR])
+          Base += CostSpecFactor * getInstructionBenefit(V);
+        if (MergePhiSeedSet.count({IL, IR}))
+          Base += opSelectCost(U);
+        double PosDiff = std::abs(static_cast<double>(IL) / std::max(1u, NL) -
+                                  static_cast<double>(IR) / std::max(1u, NR));
+        Base -= 0.02 * PosDiff;
+
+        unsigned NumOps = U->getNumOperands();
+        bool Comm2 = (isCommutativeBinOp(U) && NumOps == 2);
+        auto evalSelCost = [&](bool Swap, bool Commit) -> double {
+          double Cost = 0.0;
+          DenseSet<std::pair<const Value *, const Value *>> LocalSeen;
+          for (unsigned K = 0; K < NumOps; ++K) {
+            Value *OpL = U->getOperand(K);
+            Value *OpR = V->getOperand((Swap && Comm2) ? (1 - K) : K);
+            if (OpL == OpR || isa<UndefValue>(OpL) || isa<UndefValue>(OpR))
+              continue;
+            if (!LocalSeen.insert({OpL, OpR}).second)
+              continue;
+            auto *OpIL = dyn_cast<Instruction>(OpL);
+            auto *OpIR = dyn_cast<Instruction>(OpR);
+            if (OpIL && OpIR && OpIL->getParent() == LeftBB &&
+                OpIR->getParent() == RightBB) {
+              if (MSet.count({DDGL.InstToIdx[OpIL], DDGR.InstToIdx[OpIR]}))
+                continue;
+            }
+            if (ExtSelCache.count({OpL, OpR}))
+              continue;
+            if (Commit)
+              ExtSelCache.insert({OpL, OpR});
+            Cost += opSelectCost(OpL);
+          }
+          return Cost;
+        };
+        bool BestSwap = false;
+        double C0 = evalSelCost(false, false);
+        if (Comm2 && evalSelCost(true, false) + 1e-9 < C0)
+          BestSwap = true;
+        Total += Base - evalSelCost(BestSwap, true);
+      }
+      return Total;
+    };
+
+    // 3. Frank-Wolfe iterations (starting from optimistic linear bound X^(0))
+    SmallVector<PairKey, 64> P0 = solveLinearOracle(/*UseOptimistic=*/true);
+    DenseMap<PairKey, double> XMap;
+    for (const auto &P : P0)
+      XMap[P] = 1.0;
+
+    SmallVector<PairKey, 64> BestM = P0;
+    double BestObj = evalDiscreteQAP(P0);
+    SmallVector<PairKey, 64> PrevP = P0;
+
+    const unsigned MaxFWIter = 8;
+    for (unsigned Iter = 1; Iter <= MaxFWIter; ++Iter) {
+      computeSparseGrad(XMap);
+      SmallVector<PairKey, 64> Pt = solveLinearOracle(/*UseOptimistic=*/false);
+      double ObjT = evalDiscreteQAP(Pt);
+      if (ObjT > BestObj + 1e-6) {
+        BestObj = ObjT;
+        BestM = Pt;
+      }
+      if (Pt == PrevP)
+        break;
+      PrevP = Pt;
+
+      double Alpha = 2.0 / static_cast<double>(Iter + 1);
+      if (Alpha >= 1.0 - 1e-9) {
+        XMap.clear();
+        for (const auto &P : Pt)
+          XMap[P] = 1.0;
+      } else {
+        for (auto &KV : XMap)
+          KV.second *= (1.0 - Alpha);
+        for (const auto &P : Pt)
+          XMap[P] += Alpha;
+      }
+    }
+    // Final rounded projection from the converged fractional matrix XMap
+    computeSparseGrad(XMap);
+    SmallVector<PairKey, 64> PFinal = solveLinearOracle(/*UseOptimistic=*/false);
+    if (evalDiscreteQAP(PFinal) > BestObj + 1e-6)
+      BestM = std::move(PFinal);
+
+    // 4. Connected-component decomposition + exact 3-color DFS acyclic projection
+    DenseMap<PairKey, unsigned> PairToIdx;
+    unsigned NM = BestM.size();
+    for (unsigned K = 0; K < NM; ++K)
+      PairToIdx[BestM[K]] = K;
+
+    SmallVector<SmallVector<unsigned, 4>, 64> CompAdj(NM);
+    for (unsigned K = 0; K < NM; ++K) {
+      unsigned IL = BestM[K].first, IR = BestM[K].second;
+      Instruction *U = DDGL.Insts[IL];
+      Instruction *V = DDGR.Insts[IR];
+      unsigned NumOps = U->getNumOperands();
+      bool Comm2 = (isCommutativeBinOp(U) && NumOps == 2);
+      auto connect = [&](bool Swap) {
+        for (unsigned OpK = 0; OpK < NumOps; ++OpK) {
+          auto *OpIL = dyn_cast<Instruction>(U->getOperand(OpK));
+          auto *OpIR =
+              dyn_cast<Instruction>(V->getOperand((Swap && Comm2) ? (1 - OpK)
+                                                                  : OpK));
+          if (OpIL && OpIR && OpIL->getParent() == LeftBB &&
+              OpIR->getParent() == RightBB) {
+            auto It =
+                PairToIdx.find({DDGL.InstToIdx[OpIL], DDGR.InstToIdx[OpIR]});
+            if (It != PairToIdx.end() && It->second != K) {
+              CompAdj[K].push_back(It->second);
+              CompAdj[It->second].push_back(K);
+            }
+          }
+        }
+      };
+      connect(false);
+      if (Comm2)
+        connect(true);
+    }
+
+    struct FWComp {
+      SmallVector<PairKey, 16> Pairs;
+      double NetGain = 0.0;
+    };
+    SmallVector<FWComp, 32> Comps;
+    SmallVector<bool, 64> Vis(NM, false);
+    for (unsigned K = 0; K < NM; ++K) {
+      if (Vis[K])
+        continue;
+      FWComp C;
+      SmallVector<unsigned, 16> Q;
+      Q.push_back(K);
+      Vis[K] = true;
+      while (!Q.empty()) {
+        unsigned Cur = Q.pop_back_val();
+        C.Pairs.push_back(BestM[Cur]);
+        for (unsigned Nb : CompAdj[Cur]) {
+          if (!Vis[Nb]) {
+            Vis[Nb] = true;
+            Q.push_back(Nb);
+          }
+        }
+      }
+      C.NetGain = evalDiscreteQAP(C.Pairs);
+      if (C.NetGain > 0.0)
+        Comps.push_back(std::move(C));
+    }
+
+    std::sort(Comps.begin(), Comps.end(),
+              [](const FWComp &A, const FWComp &B) {
+                return A.NetGain > B.NetGain;
+              });
+
+    for (const auto &C : Comps) {
+      if (!chainCreatesCycle(C.Pairs)) {
+        AuditChainsOk++;
+        double Bonus = std::min(6.0, 2.5 + C.NetGain * 0.25);
+        for (const auto &P : C.Pairs) {
+          PreferredPairs.insert(P);
+          PreferredPartnerL[P.first] = P.second;
+          PreferredPartnerR[P.second] = P.first;
+          AffinityBonus[P] = std::max(AffinityBonus.lookup(P), Bonus);
+        }
+      } else {
+        // Component has a cycle (internal or against higher-gain component):
+        // peel acyclic pairs in descending individual benefit order.
+        SmallVector<std::pair<double, PairKey>, 16> Ranked;
+        for (const auto &P : C.Pairs) {
+          double B = getPairBenefit(DDGL.Insts[P.first], DDGR.Insts[P.second]) +
+                     getCoalescingBonus(DDGL.Insts[P.first],
+                                        DDGR.Insts[P.second]);
+          Ranked.push_back({B, P});
+        }
+        std::sort(Ranked.begin(), Ranked.end(),
+                  [](const std::pair<double, PairKey> &A,
+                     const std::pair<double, PairKey> &B) {
+                    return A.first > B.first;
+                  });
+        for (const auto &RP : Ranked) {
+          SmallVector<PairKey, 1> Single{RP.second};
+          if (!chainCreatesCycle(Single)) {
+            AuditChainsOk++;
+            PreferredPairs.insert(RP.second);
+            PreferredPartnerL[RP.second.first] = RP.second.second;
+            PreferredPartnerR[RP.second.second] = RP.second.first;
+            AffinityBonus[RP.second] =
+                std::max(AffinityBonus.lookup(RP.second), 2.5);
+          }
+        }
+      }
+    }
+  } else {
+  // Grow operand-consistent sub-DAGs backward from each unclaimed seed
+  SmallVector<bool, 32> ClaimedL(NL, false), ClaimedR(NR, false);
 
   for (const auto &Seed : Seeds) {
     if (ClaimedL[Seed.IdxL] || ClaimedR[Seed.IdxR]) {
@@ -1808,6 +2494,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       }
     }
   }
+  } // end else (!EnableFrankWolfeQAP)
 
   // 3. Step 2B: Dual Ready-Queue Co-Scheduling
   SmallVector<unsigned, 32> RemInDegL = DDGL.InDegree;
