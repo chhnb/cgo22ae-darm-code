@@ -1,6 +1,7 @@
 #include "DDGB2BMelder.h"
 #include "AcyclicQAPMatcher.h"
 #include "DualFlowMatcher.h"
+#include "LagrangianFlowMatcher.h"
 #include "CFMelderUtils.h"
 #include "InstructionMatch.h"
 #include "llvm/ADT/DenseSet.h"
@@ -18,9 +19,12 @@
 #include "llvm/Transforms/Utils/Local.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <map>
+#include <unistd.h>
 #include <vector>
 
 using namespace llvm;
@@ -161,6 +165,42 @@ static cl::opt<bool> UseDualFlowMatcher(
 static cl::opt<bool> DumpDualFlowGraph(
     "darm-flow-dump", cl::init(false), cl::Hidden,
     cl::desc("Dump directed s-t Min-Cut flow graph and cut decisions"));
+
+static cl::opt<std::string> ExternalILPSolver(
+    "darm-ilp-solver", cl::init(""), cl::Hidden,
+    cl::desc("Path to external exact Stage-1 MILP solver command (offline eval)"));
+
+static cl::opt<double> ILPSpecAlpha(
+    "darm-ilp-spec-alpha", cl::init(0.25), cl::Hidden,
+    cl::desc("SpecCost coefficient alpha_spec in Stage-1 ILP objective"));
+
+static cl::opt<std::string> ILPLogPath(
+    "darm-ilp-log", cl::init(""), cl::Hidden,
+    cl::desc("Optional JSONL file to append per-block ILP certificates"));
+
+static cl::opt<double> ILPTimeLimit(
+    "darm-ilp-time-limit", cl::init(8.0), cl::Hidden,
+    cl::desc("Per-block time limit in seconds for external Stage-1 ILP solver"));
+
+static cl::opt<unsigned> ILPMaxCands(
+    "darm-ilp-max-cands", cl::init(25000), cl::Hidden,
+    cl::desc("Max candidate count |C| for ILP (larger blocks fall back to QAP-FW)"));
+
+static cl::opt<bool> UseLagrangianFlowMatcher(
+    "darm-use-lagrangian", cl::init(false), cl::Hidden,
+    cl::desc("Use Route-1 Lagrangian Relaxation (Dinic s-t MinCut + Polyak subgradient)"));
+
+static cl::opt<bool> AuditLagrangianCert(
+    "darm-lag-audit", cl::init(false), cl::Hidden,
+    cl::desc("Emit LAG_CERT primal/dual optimality gap certificates per block"));
+
+static cl::opt<double> LagrangianSpecAlpha(
+    "darm-lag-spec-alpha", cl::init(0.0), cl::Hidden,
+    cl::desc("SpecCost coefficient alpha_spec in LagrangianFlowMatcher"));
+
+static cl::opt<unsigned> LagrangianMaxIters(
+    "darm-lag-iters", cl::init(40), cl::Hidden,
+    cl::desc("Max Polyak subgradient iterations in LagrangianFlowMatcher"));
 
 } // namespace llvm
 
@@ -1209,10 +1249,249 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     }
   }
 
-  // Stage 1: Global B2B Matching — Dual-Flow (Alignment + Directed Dinic s-t
-  //          Min-Cut) or Acyclic-QAP (Frank-Wolfe / Exact B&B Oracle).
+  // Stage 1: Global B2B Matching — External Exact MILP (offline oracle),
+  //          Dual-Flow (Alignment + Directed Dinic s-t Min-Cut), or
+  //          Acyclic-QAP (Frank-Wolfe / Exact B&B Oracle).
   darm_qap::AcyclicQAPResult QAPRes;
-  if (UseDualFlowMatcher && !EnableExactQAPOracle) {
+  bool UsedExternalILP = false;
+  if (!ExternalILPSolver.empty() && NL > 0 && NR > 0) {
+    auto isInlineConst = [](const Value *V) -> bool {
+      if (auto *CI = dyn_cast<ConstantInt>(V)) {
+        if (CI->getBitWidth() <= 64) {
+          int64_t SVal = CI->getSExtValue();
+          return SVal >= -16 && SVal <= 64;
+        }
+        return false;
+      }
+      if (auto *CFP = dyn_cast<ConstantFP>(V)) {
+        if (CFP->isZero())
+          return true;
+        const APFloat &APF = CFP->getValueAPF();
+        if (APF.isNaN() || APF.isInfinity())
+          return false;
+        double D = 0.0;
+        if (CFP->getType()->isFloatTy())
+          D = static_cast<double>(APF.convertToFloat());
+        else if (CFP->getType()->isDoubleTy())
+          D = APF.convertToDouble();
+        else
+          return false;
+        double A = std::abs(D);
+        return A == 0.5 || A == 1.0 || A == 2.0 || A == 4.0;
+      }
+      return isa<ConstantPointerNull>(V);
+    };
+    auto sigmaCost = [&](const Value *A, const Value *B) -> double {
+      if (A->getType()->isIntegerTy(1))
+        return 0.5 * CostSelectUnit;
+      int Slots = std::max(1, getVGPRSlots(A->getType(), DL));
+      double Unit = CostSelectUnit;
+      if (isa<Constant>(A) && isa<Constant>(B) && !isInlineConst(A) &&
+          !isInlineConst(B))
+        Unit += 0.75 * CostSelectUnit;
+      return Unit * Slots;
+    };
+    auto isBadExtSel = [&](Instruction *U, Instruction *V) -> bool {
+      if (!isa<SelectInst>(U) || !isa<SelectInst>(V))
+        return false;
+      if (U->getOperand(0) == V->getOperand(0))
+        return false;
+      auto *CL = dyn_cast<Instruction>(U->getOperand(0));
+      auto *CR = dyn_cast<Instruction>(V->getOperand(0));
+      return !(CL && CR && CL->getParent() == LeftBB &&
+               CR->getParent() == RightBB && canMatchInstructions(CL, CR));
+    };
+
+    // Build exact candidate set C = {(u, v, o)} and pair set P
+    struct ILPCand {
+      unsigned U, V, O;
+      double B;
+      SmallVector<unsigned, 4> Reqs;
+    };
+    struct ILPSelect {
+      double Sigma;
+      int ProdU, ProdV;
+      bool IsExit;
+    };
+    DenseSet<PairKey> PairSetP;
+    SmallVector<std::pair<unsigned, unsigned>, 128> CompatPairs;
+    for (unsigned U = 0; U < NL; ++U) {
+      for (unsigned V = 0; V < NR; ++V) {
+        if (canMatchInstructions(DDGL.Insts[U], DDGR.Insts[V]) &&
+            !isBadExtSel(DDGL.Insts[U], DDGR.Insts[V])) {
+          PairSetP.insert({U, V});
+          CompatPairs.push_back({U, V});
+        }
+      }
+    }
+
+    if (CompatPairs.size() <= ILPMaxCands && !CompatPairs.empty()) {
+      DenseMap<darm_qap::ValPair, unsigned> SelToIdx;
+      SmallVector<ILPSelect, 64> Selects;
+      auto getOrAddSel = [&](const Value *A, const Value *B,
+                             bool IsExit) -> unsigned {
+        auto It = SelToIdx.find({A, B});
+        if (It != SelToIdx.end()) {
+          if (IsExit)
+            Selects[It->second].IsExit = true;
+          return It->second;
+        }
+        int PU = -1, PV = -1;
+        auto *IA = dyn_cast<Instruction>(A);
+        auto *IB = dyn_cast<Instruction>(B);
+        if (IA && IB && IA->getParent() == LeftBB &&
+            IB->getParent() == RightBB) {
+          unsigned IU = DDGL.InstToIdx.lookup(IA);
+          unsigned IV = DDGR.InstToIdx.lookup(IB);
+          if (PairSetP.count({IU, IV})) {
+            PU = static_cast<int>(IU);
+            PV = static_cast<int>(IV);
+          }
+        }
+        unsigned Id = Selects.size();
+        SelToIdx[{A, B}] = Id;
+        Selects.push_back({sigmaCost(A, B), PU, PV, IsExit});
+        return Id;
+      };
+
+      // Register exit PHI pairs E
+      for (const auto &EP : MergePhiSeedSet)
+        getOrAddSel(DDGL.Insts[EP.first], DDGR.Insts[EP.second],
+                    /*IsExit=*/true);
+
+      SmallVector<ILPCand, 128> Cands;
+      for (const auto &PK : CompatPairs) {
+        unsigned U = PK.first, V = PK.second;
+        Instruction *IU = DDGL.Insts[U], *IV = DDGR.Insts[V];
+        double Wu = getInstructionBenefit(IU);
+        double Wv = getInstructionBenefit(IV);
+        bool SpecU = canSafelySpeculate(IU);
+        bool SpecV = canSafelySpeculate(IV);
+        double PosPen =
+            1e-4 * std::abs(double(U) / double(NL) - double(V) / double(NR));
+        double BaseB = std::min(Wu, Wv) + getCoalescingBonus(IU, IV) +
+                       ILPSpecAlpha * ((SpecU ? Wu : 0.0) + (SpecV ? Wv : 0.0)) -
+                       PosPen;
+        unsigned MaxO =
+            (isCommutativeBinOp(IU) && IU->getNumOperands() == 2) ? 2 : 1;
+        for (unsigned O = 0; O < MaxO; ++O) {
+          ILPCand C{U, V, O, BaseB, {}};
+          DenseSet<darm_qap::ValPair> Seen;
+          unsigned NumOps = IU->getNumOperands();
+          for (unsigned K = 0; K < NumOps; ++K) {
+            Value *OpL = IU->getOperand(K);
+            Value *OpR = IV->getOperand((O == 1 && NumOps == 2) ? (1 - K) : K);
+            if (OpL == OpR || isa<UndefValue>(OpL) || isa<UndefValue>(OpR) ||
+                FreeExtSelects.count({OpL, OpR}))
+              continue;
+            if (!Seen.insert({OpL, OpR}).second)
+              continue;
+            C.Reqs.push_back(getOrAddSel(OpL, OpR, /*IsExit=*/false));
+          }
+          Cands.push_back(std::move(C));
+        }
+      }
+
+      static unsigned ILPCallSeq = 0;
+      std::string Prefix = "/tmp/darm_ilp_" + std::to_string(getpid()) + "_" +
+                           std::to_string(++ILPCallSeq);
+      std::string InPath = Prefix + ".json";
+      std::string OutPath = Prefix + ".out";
+
+      {
+        std::ofstream JF(InPath);
+        JF << "{\"fn\":\"" << LeftBB->getParent()->getName().str()
+           << "\",\"L\":\"" << LeftBB->getName().str() << "\",\"R\":\""
+           << RightBB->getName().str() << "\",\"NL\":" << NL << ",\"NR\":" << NR
+           << ",\"edgesL\":[";
+        bool First = true;
+        for (unsigned U = 0; U < NL; ++U)
+          for (unsigned S : DDGL.Succs[U]) {
+            if (!First)
+              JF << ",";
+            JF << "[" << U << "," << S << "]";
+            First = false;
+          }
+        JF << "],\"edgesR\":[";
+        First = true;
+        for (unsigned V = 0; V < NR; ++V)
+          for (unsigned S : DDGR.Succs[V]) {
+            if (!First)
+              JF << ",";
+            JF << "[" << V << "," << S << "]";
+            First = false;
+          }
+        JF << "],\"cands\":[";
+        for (size_t I = 0; I < Cands.size(); ++I) {
+          if (I > 0)
+            JF << ",";
+          JF << "{\"u\":" << Cands[I].U << ",\"v\":" << Cands[I].V
+             << ",\"o\":" << Cands[I].O << ",\"b\":" << Cands[I].B
+             << ",\"reqs\":[";
+          for (size_t R = 0; R < Cands[I].Reqs.size(); ++R) {
+            if (R > 0)
+              JF << ",";
+            JF << Cands[I].Reqs[R];
+          }
+          JF << "]}";
+        }
+        JF << "],\"selects\":[";
+        for (size_t I = 0; I < Selects.size(); ++I) {
+          if (I > 0)
+            JF << ",";
+          JF << "{\"sigma\":" << Selects[I].Sigma << ",\"prod\":";
+          if (Selects[I].ProdU >= 0)
+            JF << "[" << Selects[I].ProdU << "," << Selects[I].ProdV << "]";
+          else
+            JF << "null";
+          JF << ",\"is_exit\":" << (Selects[I].IsExit ? "true" : "false")
+             << "}";
+        }
+        JF << "]}\n";
+      }
+
+      std::string Cmd = ExternalILPSolver + " \"" + InPath + "\" \"" + OutPath +
+                        "\" \"" + ILPLogPath.getValue() + "\" " +
+                        std::to_string(ILPTimeLimit.getValue());
+      int RC = std::system(Cmd.c_str());
+      if (RC == 0) {
+        std::ifstream OF(OutPath);
+        double Obj = 0.0;
+        if (OF >> Obj) {
+          QAPRes.QAPObjective = Obj;
+          unsigned U, V;
+          while (OF >> U >> V)
+            QAPRes.Matching.push_back({U, V});
+          QAPRes.AcyclicComponents = QAPRes.Matching.size();
+          UsedExternalILP = true;
+        }
+      }
+      std::remove(InPath.c_str());
+      std::remove(OutPath.c_str());
+    }
+  }
+
+  if (UsedExternalILP) {
+    // Already solved via exact external MILP oracle
+  } else if (UseLagrangianFlowMatcher && !EnableExactQAPOracle) {
+    darm_qap::LagrangianFlowConfig LagCfg;
+    LagCfg.CostSelectUnit = CostSelectUnit;
+    LagCfg.SpecAlpha = LagrangianSpecAlpha;
+    LagCfg.MaxIters = LagrangianMaxIters;
+    LagCfg.AuditCert = AuditLagrangianCert;
+    QAPRes = darm_qap::solveLagrangianFlow(
+        LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, LagCfg,
+        [&](Instruction *U, Instruction *V) {
+          return canMatchInstructions(U, V);
+        },
+        [&](const Instruction *I) { return isCommutativeBinOp(I); },
+        [&](const Instruction *I) { return getInstructionBenefit(I); },
+        [&](const Instruction *U, const Instruction *V) {
+          return getCoalescingBonus(U, V);
+        },
+        [&](const Instruction *I) { return canSafelySpeculate(I); },
+        [&](Type *Ty) { return getVGPRSlots(Ty, DL); });
+  } else if (UseDualFlowMatcher && !EnableExactQAPOracle) {
     darm_qap::DualFlowConfig DFCfg;
     DFCfg.CostSelectUnit = CostSelectUnit;
     DFCfg.DumpFlowGraph = DumpDualFlowGraph;
@@ -2461,9 +2740,13 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       raw_string_ostream OS(*AuditOut);
       OS << "AUDIT_DDG fn=" << LeftBB->getParent()->getName()
          << " algo="
-         << (EnableExactQAPOracle
-                 ? "qap-exact"
-                 : (UseDualFlowMatcher ? "dualflow" : "qap-fw"))
+         << (UsedExternalILP
+                 ? "ilp-exact"
+                 : (EnableExactQAPOracle
+                        ? "qap-exact"
+                        : (UseLagrangianFlowMatcher
+                               ? "lag-flow"
+                               : (UseDualFlowMatcher ? "dualflow" : "qap-fw"))))
          << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
          << " NL=" << NL << " NR=" << NR
          << " merged=" << Plan.Cost.NumMerged
