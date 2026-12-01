@@ -19,6 +19,7 @@ Modes:
 import argparse
 import collections
 import json
+import math
 import multiprocessing as mp
 import os
 import subprocess
@@ -705,6 +706,159 @@ def solve_instance(data, time_limit=8.0):
     return matched_pairs, stats
 
 
+def compute_seg_kinds(nl, nr, g_l, g_r, h_l, h_r, H_val):
+    """Classify each branch layer k = 0..H-1 as '1way-L', '1way-R', '2way', or 'empty'."""
+    kinds = []
+    for k in range(H_val):
+        has_l = any(g_l[u] == 1 and h_l[u] == k for u in range(nl))
+        has_r = any(g_r[v] == 1 and h_r[v] == k for v in range(nr))
+        if has_l and has_r:
+            kinds.append("2way")
+        elif has_l:
+            kinds.append("1way-L")
+        elif has_r:
+            kinds.append("1way-R")
+        else:
+            kinds.append("empty")
+    return kinds
+
+
+def compute_exact_accel_bounds(data, u_to_cands, v_to_cands, kappa1, kappa2):
+    """
+    Compute exact, zero-heuristic lower bounds (A2) and forced guard masks (A3):
+      - A3: nonSpec nodes with zero candidates are forced g=1, propagated forward
+            along edgesL/edgesR ONLY to successors that also have zero candidates.
+      - A2: forced_L / forced_R -> strict H_min in {0, 1} and strict 2-way C_min.
+    """
+    nl, nr = data["NL"], data["NR"]
+    non_spec_l = data.get("nonSpecL", [0] * nl)
+    non_spec_r = data.get("nonSpecR", [0] * nr)
+    edges_l = data["edgesL"]
+    edges_r = data["edgesR"]
+
+    fixed_g_l = [bool(non_spec_l[u] and not u_to_cands.get(u)) for u in range(nl)]
+    fixed_g_r = [bool(non_spec_r[v] and not v_to_cands.get(v)) for v in range(nr)]
+    forced_l = any(fixed_g_l)
+    forced_r = any(fixed_g_r)
+
+    changed = True
+    while changed:
+        changed = False
+        for a, w in edges_l:
+            if fixed_g_l[a] and not u_to_cands.get(w) and not fixed_g_l[w]:
+                fixed_g_l[w] = True
+                changed = True
+        for a, w in edges_r:
+            if fixed_g_r[a] and not v_to_cands.get(w) and not fixed_g_r[w]:
+                fixed_g_r[w] = True
+                changed = True
+
+    h_min = 1 if (forced_l or forced_r) else 0
+    if not forced_l and not forced_r:
+        c_min_2way = 0.0
+    elif forced_l and forced_r:
+        c_min_2way = min(kappa2, 2.0 * kappa1)
+    else:
+        c_min_2way = kappa1
+
+    return {
+        "fixed_g_l": fixed_g_l,
+        "fixed_g_r": fixed_g_r,
+        "forced_l": forced_l,
+        "forced_r": forced_r,
+        "h_min": h_min,
+        "c_min_2way": c_min_2way,
+        "num_fixed_g": sum(fixed_g_l) + sum(fixed_g_r),
+    }
+
+
+def _make_plan_and_stats_from_derived(
+    data, derived, status_str, t0, lp_ub, mip_dual, cuts, used_topo,
+    ws_obj, ws_h, ws_source, is_2way=False, extra_stats=None
+):
+    nl, nr = data["NL"], data["NR"]
+    cands, selects = data["cands"], data["selects"]
+    chosen = derived["chosen_cands"]
+    pairs_with_o = [
+        {"u": cands[i]["u"], "v": cands[i]["v"], "o": cands[i]["o"], "idx": i}
+        for i in chosen
+    ]
+    seg_kinds = compute_seg_kinds(
+        nl, nr, derived["gL"], derived["gR"], derived["hL"], derived["hR"], derived["H"]
+    )
+    ms = (time.perf_counter() - t0) * 1000.0
+    obj_val = derived["obj_full_2way"] if is_2way else derived["obj_full"]
+    obj_true = (
+        derived["obj_stage1"]
+        - (
+            float(data.get("costSplit1Way", 4.0)) * derived["n_1way"]
+            + float(data.get("costSplit2Way", 7.0)) * derived["n_2way"]
+            if is_2way
+            else float(data.get("costSplit1Way", 4.0)) * derived["H"]
+        )
+        + (float(data.get("costSplit2Way", 7.0)) if data.get("isCanonicalDiamond", True) else 0.0)
+    )
+    plan = {
+        "fn": data.get("fn", ""),
+        "L": data.get("L", ""),
+        "R": data.get("R", ""),
+        "NL": nl,
+        "NR": nr,
+        "chosen_cands": list(chosen),
+        "pairs": pairs_with_o,
+        "y": list(derived["y"]),
+        "ys": [s for s, val in enumerate(derived["y"]) if val],
+        "gL": list(derived["gL"]),
+        "gR": list(derived["gR"]),
+        "g_L": list(derived["gL"]),
+        "g_R": list(derived["gR"]),
+        "hL": list(derived["hL"]),
+        "hR": list(derived["hR"]),
+        "h_L": list(derived["hL"]),
+        "h_R": list(derived["hR"]),
+        "H": derived["H"],
+        "n_1way": derived["n_1way"],
+        "n_2way": derived["n_2way"],
+        "seg_kinds": seg_kinds,
+        "status": status_str,
+        "obj_full": round(obj_val, 8),
+        "obj_true": round(obj_true, 8),
+    }
+    if is_2way:
+        plan["obj_full_2way"] = round(obj_val, 8)
+    stats = {
+        "fn": data.get("fn", ""),
+        "L": data.get("L", ""),
+        "R": data.get("R", ""),
+        "NL": nl,
+        "NR": nr,
+        "num_c": len(cands),
+        "num_s": len(selects),
+        "status": status_str,
+        "obj_full": round(obj_val, 8),
+        "obj_true": round(obj_true, 8),
+        "H": derived["H"],
+        "n_1way": derived["n_1way"],
+        "n_2way": derived["n_2way"],
+        "seg_kinds": seg_kinds,
+        "lp_ub": round(lp_ub, 8),
+        "mip_dual": round(mip_dual, 8),
+        "cuts": cuts,
+        "used_topo": used_topo,
+        "matched": len(chosen),
+        "ws_obj": round(ws_obj, 8) if ws_obj is not None else None,
+        "ws_H": ws_h,
+        "ws_source": ws_source,
+        "ms": round(ms, 2),
+    }
+    if is_2way:
+        stats["obj_full_2way"] = round(obj_val, 8)
+        stats["ws_obj_2way"] = round(ws_obj, 8) if ws_obj is not None else None
+    if extra_stats:
+        stats.update(extra_stats)
+    return plan, stats
+
+
 def solve_instance_with_guard(
     data,
     time_limit=60.0,
@@ -713,6 +867,8 @@ def solve_instance_with_guard(
     kappa0=None,
     hmax=None,
     eps_g=1e-6,
+    old_ref=None,
+    use_accel=True,
 ):
     """
     Full ILP solver (--with-guard): matching x_m + select y_s + guard g_w +
@@ -745,26 +901,11 @@ def solve_instance_with_guard(
     # Handle empty candidate set analytically
     if num_c == 0:
         sol0 = derive_full_solution(data, [], kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g)
-        ms = (time.perf_counter() - t0) * 1000.0
-        plan = {
-            "fn": data.get("fn", ""), "L": data.get("L", ""), "R": data.get("R", ""),
-            "NL": nl, "NR": nr, "chosen_cands": [], "pairs": [],
-            "y": sol0["y"], "gL": sol0["gL"], "gR": sol0["gR"],
-            "hL": sol0["hL"], "hR": sol0["hR"], "H": sol0["H"],
-            "status": "EMPTY", "obj_full": round(sol0["obj_full"], 8),
-        }
-        stats = {
-            "fn": data.get("fn", ""), "L": data.get("L", ""), "R": data.get("R", ""),
-            "NL": nl, "NR": nr, "num_c": 0, "num_s": num_s,
-            "status": "EMPTY", "obj_full": round(sol0["obj_full"], 8),
-            "H": sol0["H"], "lp_ub": round(sol0["obj_full"], 8),
-            "mip_dual": round(sol0["obj_full"], 8),
-            "cuts": 0, "used_topo": False, "matched": 0,
-            "ws_obj": round(sol0["obj_full"], 8), "ws_H": sol0["H"],
-            "ms": round(ms, 2),
-        }
-        return plan, stats
-
+        return _make_plan_and_stats_from_derived(
+            data, sol0, "EMPTY", t0, sol0["obj_full"], sol0["obj_full"],
+            0, False, sol0["obj_full"], sol0["H"], "empty", is_2way=False,
+            extra_stats={"a1_active": False, "a1_skip_reason": "empty", "num_fixed_g": 0},
+        )
 
     pair_to_cands = collections.defaultdict(list)
     u_to_cands = collections.defaultdict(list)
@@ -775,14 +916,51 @@ def solve_instance_with_guard(
         u_to_cands[u].append(idx)
         v_to_cands[v].append(idx)
 
+    # Exact A2 lower bounds & A3 forced guards
+    kappa2_val = float(data.get("costSplit2Way", 7.0))
+    accel = compute_exact_accel_bounds(data, u_to_cands, v_to_cands, kappa, kappa2_val)
+    fixed_g_l = accel["fixed_g_l"] if use_accel else [False] * nl
+    fixed_g_r = accel["fixed_g_r"] if use_accel else [False] * nr
+
+    # Evaluate old ILP reference if provided and strictly Optimal (no Timeout, no CYC_REPAIR)
+    old_eval = None
+    a1_skip_reason = "accel_disabled" if not use_accel else "no_old_ref"
+    if use_accel and old_ref is not None:
+        st_old = old_ref.get("status", "")
+        if st_old in ("Optimal", "Optimal+TOPO", "EMPTY"):
+            oe = derive_full_solution(
+                data, old_ref.get("chosen_cands", []),
+                kappa=kappa, kappa2=kappa2_val, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+            )
+            if oe is not None and oe["feasible_hmax"]:
+                ok_o, _ = verify_full_solution(data, oe, hmax=hmax)
+                if ok_o:
+                    old_eval = oe
+                    a1_skip_reason = ""
+                else:
+                    a1_skip_reason = "old_infeasible"
+            else:
+                a1_skip_reason = "old_exceeds_hmax"
+        else:
+            a1_skip_reason = f"old_status={st_old}"
+
+    # A2: Exact segment lower bound check -> Optimal(bound) without invoking HiGHS!
+    if use_accel and old_eval is not None and old_eval["H"] <= accel["h_min"]:
+        return _make_plan_and_stats_from_derived(
+            data, old_eval, "Optimal(bound)", t0, old_eval["obj_full"], old_eval["obj_full"],
+            0, False, old_eval["obj_full"], old_eval["H"], "old_ilp", is_2way=False,
+            extra_stats={
+                "a1_active": False, "a1_skip_reason": "closed_by_a2",
+                "h_min": accel["h_min"], "h_cap": old_eval["H"],
+                "num_fixed_g": accel["num_fixed_g"],
+            },
+        )
+
+    # A1: Cutoff H <= H_old - 1 (exact, since any solution with H >= H_old has B <= B* and C >= C_old)
+    a1_active = bool(use_accel and old_eval is not None and old_eval["H"] > accel["h_min"])
+    h_cap = min(hmax, old_eval["H"] - 1) if a1_active else hmax
+
     # Variable index layout:
-    #   x:   0 .. num_c - 1
-    #   y:   num_c .. num_c + num_s - 1
-    #   gL:  g_l_base .. g_l_base + nl - 1
-    #   gR:  g_r_base .. g_r_base + nr - 1
-    #   hL:  h_l_base .. h_l_base + nl - 1
-    #   hR:  h_r_base .. h_r_base + nr - 1
-    #   H:   h_var
     g_l_base = num_c + num_s
     g_r_base = g_l_base + nl
     h_l_base = g_r_base + nr
@@ -791,10 +969,10 @@ def solve_instance_with_guard(
     total_vars = h_var + 1
     inf = highspy.kHighsInf
 
-    # Build best feasible warm start from candidate lists (e.g., [old_ILP, LagFlow]),
-    # falling back to empty matching if none fits H <= HMAX.
-    ws = None
-    ws_source = "none"
+    # Build best feasible warm start overall (ws_overall) AND best feasible for HiGHS subproblem (ws_sub)
+    ws_overall = old_eval
+    ws_source = "old_ilp" if old_eval is not None else "none"
+    ws_sub = None
     ws_pool = []
     if warm_start_cands is not None:
         if isinstance(warm_start_cands, dict):
@@ -805,20 +983,27 @@ def solve_instance_with_guard(
         if cand_list is None:
             continue
         ws_try = derive_full_solution(
-            data, cand_list, kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+            data, cand_list, kappa=kappa, kappa2=kappa2_val, kappa0=kappa0, hmax=hmax, eps_g=eps_g
         )
         if ws_try is not None and ws_try["feasible_hmax"]:
             ok, _ = verify_full_solution(data, ws_try, hmax=hmax)
-            if ok and (ws is None or ws_try["obj_full"] > ws["obj_full"] + 1e-9):
-                ws = ws_try
-                ws_source = src_name
-    if ws is None:
+            if ok:
+                if ws_overall is None or ws_try["obj_full"] > ws_overall["obj_full"] + 1e-9:
+                    ws_overall = ws_try
+                    ws_source = src_name
+                if ws_try["H"] <= h_cap and max(ws_try["hL"] + ws_try["hR"] + [0]) <= h_cap:
+                    if ws_sub is None or ws_try["obj_full"] > ws_sub["obj_full"] + 1e-9:
+                        ws_sub = ws_try
+    if ws_overall is None:
         ws_empty = derive_full_solution(
-            data, [], kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+            data, [], kappa=kappa, kappa2=kappa2_val, kappa0=kappa0, hmax=hmax, eps_g=eps_g
         )
         if ws_empty is not None and ws_empty["feasible_hmax"]:
-            ws = ws_empty
+            ws_overall = ws_empty
             ws_source = "empty"
+            if ws_empty["H"] <= h_cap:
+                ws_sub = ws_empty
+    ws = ws_overall
 
     def build_model(is_mip=True, remaining_tl=None):
         h = highspy.Highs()
@@ -832,9 +1017,18 @@ def solve_instance_with_guard(
 
         lowers = [0.0] * total_vars
         uppers = (
-            [1.0] * (num_c + num_s + nl + nr)
-            + [float(hmax)] * (nl + nr + 1)
+            [1.0] * (num_c + num_s)
+            + ([0.0] * (nl + nr) if h_cap == 0 else [1.0] * (nl + nr))
+            + [float(h_cap)] * (nl + nr + 1)
         )
+        # A3: Pre-fix g_w = 1 for zero-candidate nonSpec nodes & their zero-candidate descendants
+        for u in range(nl):
+            if fixed_g_l[u]:
+                lowers[g_l_base + u] = 1.0
+        for v in range(nr):
+            if fixed_g_r[v]:
+                lowers[g_r_base + v] = 1.0
+
         costs = (
             [float(c["b"]) for c in cands]
             + [-float(s["sigma"]) for s in selects]
@@ -897,10 +1091,8 @@ def solve_instance_with_guard(
             cols = [g_l_base + u] + idxs
             vals = [1.0] * len(cols)
             if non_spec_l[u]:
-                # G1 + G3 together: g_u + mu_u == 1
                 h.addRow(1.0, 1.0, len(cols), cols, vals)
             elif idxs:
-                # G3 only: g_u + mu_u <= 1
                 h.addRow(-inf, 1.0, len(cols), cols, vals)
         for v in range(nr):
             idxs = v_to_cands.get(v, [])
@@ -912,47 +1104,49 @@ def solve_instance_with_guard(
                 h.addRow(-inf, 1.0, len(cols), cols, vals)
 
         # (G2) Edge a->w: g_w - g_a + mu_w >= 0
-        # (L1) Edge a->b: h_b - h_a >= 0
-        # (L3) Edge a->b: h_b - h_a - HMAX * g_a + HMAX * g_b >= 1 - HMAX
-        m_h = float(hmax)
+        # When h_cap == 0, g_w == 0 and h_w == 0 for all w, so L1-L4 are vacuous.
+        m_h = float(h_cap)
         for a, b in edges_l:
             b_idxs = u_to_cands.get(b, [])
             g2_cols = [g_l_base + b, g_l_base + a] + b_idxs
             g2_vals = [1.0, -1.0] + [1.0] * len(b_idxs)
             h.addRow(0.0, inf, len(g2_cols), g2_cols, g2_vals)
-            h.addRow(0.0, inf, 2, [h_l_base + b, h_l_base + a], [1.0, -1.0])
-            h.addRow(
-                1.0 - m_h, inf, 4,
-                [h_l_base + b, h_l_base + a, g_l_base + a, g_l_base + b],
-                [1.0, -1.0, -m_h, m_h],
-            )
+            if h_cap >= 1:
+                h.addRow(0.0, inf, 2, [h_l_base + b, h_l_base + a], [1.0, -1.0])
+                h.addRow(
+                    1.0 - m_h, inf, 4,
+                    [h_l_base + b, h_l_base + a, g_l_base + a, g_l_base + b],
+                    [1.0, -1.0, -m_h, m_h],
+                )
         for a, b in edges_r:
             b_idxs = v_to_cands.get(b, [])
             g2_cols = [g_r_base + b, g_r_base + a] + b_idxs
             g2_vals = [1.0, -1.0] + [1.0] * len(b_idxs)
             h.addRow(0.0, inf, len(g2_cols), g2_cols, g2_vals)
-            h.addRow(0.0, inf, 2, [h_r_base + b, h_r_base + a], [1.0, -1.0])
-            h.addRow(
-                1.0 - m_h, inf, 4,
-                [h_r_base + b, h_r_base + a, g_r_base + a, g_r_base + b],
-                [1.0, -1.0, -m_h, m_h],
-            )
+            if h_cap >= 1:
+                h.addRow(0.0, inf, 2, [h_r_base + b, h_r_base + a], [1.0, -1.0])
+                h.addRow(
+                    1.0 - m_h, inf, 4,
+                    [h_r_base + b, h_r_base + a, g_r_base + a, g_r_base + b],
+                    [1.0, -1.0, -m_h, m_h],
+                )
 
-        # (L2) Merged pair (u,v): h_u - h_v + HMAX * X_uv <= HMAX and symmetric
-        for (u, v), p_idxs in pair_to_cands.items():
-            cols1 = [h_l_base + u, h_r_base + v] + p_idxs
-            vals1 = [1.0, -1.0] + [m_h] * len(p_idxs)
-            h.addRow(-inf, m_h, len(cols1), cols1, vals1)
-            cols2 = [h_r_base + v, h_l_base + u] + p_idxs
-            vals2 = [1.0, -1.0] + [m_h] * len(p_idxs)
-            h.addRow(-inf, m_h, len(cols2), cols2, vals2)
+        if h_cap >= 1:
+            # (L2) Merged pair (u,v): |h_u - h_v| <= h_cap * (1 - X_uv)
+            for (u, v), p_idxs in pair_to_cands.items():
+                cols1 = [h_l_base + u, h_r_base + v] + p_idxs
+                vals1 = [1.0, -1.0] + [m_h] * len(p_idxs)
+                h.addRow(-inf, m_h, len(cols1), cols1, vals1)
+                cols2 = [h_r_base + v, h_l_base + u] + p_idxs
+                vals2 = [1.0, -1.0] + [m_h] * len(p_idxs)
+                h.addRow(-inf, m_h, len(cols2), cols2, vals2)
 
-        # (L4) All w: H - h_w - (HMAX + 1) * g_w >= -HMAX
-        m_h1 = float(hmax + 1)
-        for u in range(nl):
-            h.addRow(-m_h, inf, 3, [h_var, h_l_base + u, g_l_base + u], [1.0, -1.0, -m_h1])
-        for v in range(nr):
-            h.addRow(-m_h, inf, 3, [h_var, h_r_base + v, g_r_base + v], [1.0, -1.0, -m_h1])
+            # (L4) All w: H - h_w - (h_cap + 1) * g_w >= -h_cap
+            m_h1 = float(h_cap + 1)
+            for u in range(nl):
+                h.addRow(-m_h, inf, 3, [h_var, h_l_base + u, g_l_base + u], [1.0, -1.0, -m_h1])
+            for v in range(nr):
+                h.addRow(-m_h, inf, 3, [h_var, h_r_base + v, g_r_base + v], [1.0, -1.0, -m_h1])
 
         return h
 
@@ -976,16 +1170,51 @@ def solve_instance_with_guard(
         return h_t
 
     def apply_warm_start(h_mod, with_topo=False):
-        if ws is None:
+        if ws_sub is None:
             return
         sol_obj = highspy.HighsSolution()
-        sol_obj.col_value = ws["col_guard_topo"] if with_topo else ws["col_guard"]
+        sol_obj.col_value = ws_sub["col_guard_topo"] if with_topo else ws_sub["col_guard"]
         h_mod.setSolution(sol_obj)
 
-    # 1. Root LP relaxation bound
+    def _obj_true_of(ch_cands, y_v, H_v):
+        return (
+            sum(float(cands[i]["b"]) for i in ch_cands)
+            - sum(float(selects[s]["sigma"]) * y_v[s] for s in range(num_s))
+            + exit_const
+            - kappa * H_v
+            + kappa0
+        )
+
+    old_obj_true = (
+        _obj_true_of(old_eval["chosen_cands"], old_eval["y"], old_eval["H"])
+        if old_eval is not None
+        else None
+    )
+
+    # 1. Root LP relaxation bound (if LP itself is infeasible under A1, old_eval is immediately proved Optimal(cutoff)!)
     h_lp = build_model(is_mip=False)
     h_lp.run()
+    lp_st = h_lp.getModelStatus()
+    if a1_active and lp_st == highspy.HighsModelStatus.kInfeasible:
+        return _make_plan_and_stats_from_derived(
+            data, old_eval, "Optimal(cutoff)", t0, old_eval["obj_full"], old_eval["obj_full"],
+            0, False, old_eval["obj_full"], old_eval["H"], "old_ilp", is_2way=False,
+            extra_stats={
+                "a1_active": True, "a1_skip_reason": "", "cutoff_by": "lp_infeasible",
+                "h_min": accel["h_min"], "h_cap": h_cap, "num_fixed_g": accel["num_fixed_g"],
+            },
+        )
     lp_ub = h_lp.getObjectiveValue() + obj_offset
+    if a1_active and lp_st == highspy.HighsModelStatus.kOptimal and lp_ub <= old_eval["obj_full"] + 1e-7:
+        # Even the LP relaxation of H <= H_old - 1 cannot beat old_eval!
+        return _make_plan_and_stats_from_derived(
+            data, old_eval, "Optimal(cutoff)", t0, lp_ub, lp_ub,
+            0, False, old_eval["obj_full"], old_eval["H"], "old_ilp", is_2way=False,
+            extra_stats={
+                "a1_active": True, "a1_skip_reason": "", "cutoff_by": "lp_bound",
+                "h_min": accel["h_min"], "h_cap": h_cap, "num_fixed_g": accel["num_fixed_g"],
+            },
+        )
 
     # 2. Full MILP with lazy cycle cuts (auto-upgrading to +TOPO at cuts >= 3 if NL+NR <= 120)
     h = build_model(is_mip=True)
@@ -999,6 +1228,7 @@ def solve_instance_with_guard(
     best_obj = ws["obj_full"] if ws is not None else 0.0
     mip_dual = lp_ub
     raw_status = None
+    sub_infeasible = False
 
     for _ in range(32):
         elapsed = time.perf_counter() - t0
@@ -1009,6 +1239,11 @@ def solve_instance_with_guard(
         h.setOptionValue("time_limit", max(0.1, rem))
         h.run()
         raw_status = h.getModelStatus()
+        if raw_status == highspy.HighsModelStatus.kInfeasible:
+            sub_infeasible = True
+            status_str = "Infeasible"
+            sol_vec = None
+            break
         status_str = _normalize_status(h, raw_status, used_topo)
         info = h.getInfo()
         sol_vec = h.getSolution().col_value
@@ -1036,7 +1271,6 @@ def solve_instance_with_guard(
         if not cyc_pairs:
             break
 
-        # If we already timed out with a cycle, stop looping and go to CYC_REPAIR
         if raw_status == highspy.HighsModelStatus.kTimeLimit:
             break
 
@@ -1052,6 +1286,17 @@ def solve_instance_with_guard(
         for a, b in cyc_pairs:
             cols.extend(pair_to_cands[(a, b)])
         h.addRow(-inf, float(len(cyc_pairs) - 1), len(cols), cols, [1.0] * len(cols))
+
+    # Handle A1 cutoff infeasibility immediately -> Optimal(cutoff)
+    if a1_active and sub_infeasible:
+        return _make_plan_and_stats_from_derived(
+            data, old_eval, "Optimal(cutoff)", t0, lp_ub, old_eval["obj_full"],
+            cuts, used_topo, old_eval["obj_full"], old_eval["H"], "old_ilp", is_2way=False,
+            extra_stats={
+                "a1_active": True, "a1_skip_reason": "", "cutoff_by": "mip_infeasible",
+                "h_min": accel["h_min"], "h_cap": h_cap, "num_fixed_g": accel["num_fixed_g"],
+            },
+        )
 
     # Guarantee acyclic output even if HiGHS hit time_limit before resolving a cut
     repaired = False
@@ -1070,11 +1315,11 @@ def solve_instance_with_guard(
     if repaired:
         status_str += "+CYC_REPAIR"
         derived = derive_full_solution(
-            data, chosen_cands, kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+            data, chosen_cands, kappa=kappa, kappa2=kappa2_val, kappa0=kappa0, hmax=hmax, eps_g=eps_g
         )
         if derived is None or not derived["feasible_hmax"]:
             derived = ws if ws is not None else derive_full_solution(
-                data, [], kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+                data, [], kappa=kappa, kappa2=kappa2_val, kappa0=kappa0, hmax=hmax, eps_g=eps_g
             )
             chosen_cands = list(derived["chosen_cands"])
             status_str += "+WS_FALLBACK"
@@ -1092,7 +1337,7 @@ def solve_instance_with_guard(
         H_val = int(round(sol_vec[h_var]))
     else:
         derived = derive_full_solution(
-            data, [], kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+            data, [], kappa=kappa, kappa2=kappa2_val, kappa0=kappa0, hmax=hmax, eps_g=eps_g
         )
         chosen_cands = []
         y_vec = derived["y"]
@@ -1101,8 +1346,24 @@ def solve_instance_with_guard(
         H_val = derived["H"]
         best_obj = derived["obj_full"]
 
-    # Hard invariant: returned solution must NEVER be worse than the feasible warm start!
-    # (Especially important after Timeout or CYC_REPAIR.)
+    # Under A1, if MIP solved to Optimal (no Timeout, no CYC_REPAIR) and <= old_eval,
+    # then old_eval is proved globally optimal -> Optimal(cutoff)!
+    cur_obj_true = _obj_true_of(chosen_cands, y_vec, H_val)
+    if (
+        a1_active
+        and status_str in ("Optimal", "Optimal+TOPO")
+        and cur_obj_true <= old_obj_true + 1e-7
+    ):
+        return _make_plan_and_stats_from_derived(
+            data, old_eval, "Optimal(cutoff)", t0, lp_ub, mip_dual,
+            cuts, used_topo, old_eval["obj_full"], old_eval["H"], "old_ilp", is_2way=False,
+            extra_stats={
+                "a1_active": True, "a1_skip_reason": "", "cutoff_by": "mip_dominated",
+                "h_min": accel["h_min"], "h_cap": h_cap, "num_fixed_g": accel["num_fixed_g"],
+            },
+        )
+
+    # Hard invariant: returned solution must NEVER be worse than the best known warm start!
     if ws is not None and best_obj < ws["obj_full"] - 1e-7:
         chosen_cands = list(ws["chosen_cands"])
         y_vec = list(ws["y"])
@@ -1110,6 +1371,7 @@ def solve_instance_with_guard(
         h_l, h_r = list(ws["hL"]), list(ws["hR"])
         H_val = ws["H"]
         best_obj = ws["obj_full"]
+        cur_obj_true = _obj_true_of(chosen_cands, y_vec, H_val)
         if "+WS_KEPT" not in status_str:
             status_str += "+WS_KEPT"
 
@@ -1131,6 +1393,9 @@ def solve_instance_with_guard(
     if not ok:
         raise RuntimeError(f"Full ILP constraint violation ({reason}) on {data.get('fn')}:{data.get('L')}")
 
+    seg_kinds = compute_seg_kinds(nl, nr, g_l, g_r, h_l, h_r, H_val)
+    n_2way = sum(1 for k in seg_kinds if k == "2way")
+    n_1way = sum(1 for k in seg_kinds if k in ("1way-L", "1way-R"))
     ms = (time.perf_counter() - t0) * 1000.0
     pairs_with_o = [
         {"u": cands[i]["u"], "v": cands[i]["v"], "o": cands[i]["o"], "idx": i}
@@ -1145,13 +1410,16 @@ def solve_instance_with_guard(
         "chosen_cands": chosen_cands,
         "pairs": pairs_with_o,
         "y": y_vec,
-        "gL": g_l,
-        "gR": g_r,
-        "hL": h_l,
-        "hR": h_r,
+        "ys": [s for s, val in enumerate(y_vec) if val],
+        "gL": g_l, "gR": g_r, "g_L": g_l, "g_R": g_r,
+        "hL": h_l, "hR": h_r, "h_L": h_l, "h_R": h_r,
         "H": H_val,
+        "n_1way": n_1way,
+        "n_2way": n_2way,
+        "seg_kinds": seg_kinds,
         "status": status_str,
         "obj_full": round(best_obj, 8),
+        "obj_true": round(cur_obj_true, 8),
     }
     stats = {
         "fn": data.get("fn", ""),
@@ -1163,7 +1431,11 @@ def solve_instance_with_guard(
         "num_s": num_s,
         "status": status_str,
         "obj_full": round(best_obj, 8),
+        "obj_true": round(cur_obj_true, 8),
         "H": H_val,
+        "n_1way": n_1way,
+        "n_2way": n_2way,
+        "seg_kinds": seg_kinds,
         "lp_ub": round(lp_ub, 8),
         "mip_dual": round(mip_dual, 8),
         "cuts": cuts,
@@ -1172,6 +1444,11 @@ def solve_instance_with_guard(
         "ws_obj": round(ws["obj_full"], 8) if ws is not None else None,
         "ws_H": ws["H"] if ws is not None else None,
         "ws_source": ws_source,
+        "a1_active": a1_active,
+        "a1_skip_reason": a1_skip_reason,
+        "h_min": accel["h_min"],
+        "h_cap": h_cap,
+        "num_fixed_g": accel["num_fixed_g"],
         "ms": round(ms, 2),
     }
     return plan, stats
@@ -1186,12 +1463,16 @@ def solve_instance_with_guard_2way(
     kappa0=None,
     hmax=None,
     eps_g=1e-6,
+    old_ref=None,
+    use_accel=True,
 ):
     """
     Phase-2 Full ILP (Section 3.4): distinguishes 1-way (kappa1=4) vs 2-way (kappa2=7)
     guard segment costs using layer indicator variables lambda_{w,k} and per-layer
-    side indicators aL_k, aR_k, b_k for k = 0..K-1 (K = min(HMAX, nonSpecL + nonSpecR)).
+    side indicators aL_k, aR_k, b_k for k = 0..K-1.
     Single-layer cost = kappa1*(aL_k + aR_k) - (2*kappa1 - kappa2)*b_k.
+    Supports exact A1 (split-cost cutoff <= C_old - delta & H <= floor((C_old-delta)/kappa1)),
+    A2 (strict lower bound C_min -> Optimal(bound)), and A3 (zero-candidate forced g=1).
     """
     t0 = time.perf_counter()
     nl = data["NL"]
@@ -1215,14 +1496,15 @@ def solve_instance_with_guard_2way(
 
     num_c = len(cands)
     num_s = len(selects)
-    k_eff = min(hmax, sum(non_spec_l) + sum(non_spec_r))
+    k_eff_full = min(hmax, sum(non_spec_l) + sum(non_spec_r))
     vars_1way = num_c + num_s + 2 * (nl + nr) + 1
 
-    # If no nonSpec instructions exist (K=0), 2-way model is identical to 1-way (H=0)
-    if k_eff == 0 or num_c == 0:
+    # If no nonSpec instructions exist (K=0) or no candidates, delegate to 1-way
+    if k_eff_full == 0 or num_c == 0:
         plan, st = solve_instance_with_guard(
             data, time_limit=time_limit, warm_start_cands=warm_start_cands,
-            kappa=kappa1, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+            kappa=kappa1, kappa0=kappa0, hmax=hmax, eps_g=eps_g,
+            old_ref=old_ref, use_accel=use_accel,
         )
         d0 = derive_full_solution(
             data, plan["chosen_cands"], kappa=kappa1, kappa2=kappa2, kappa0=kappa0, hmax=hmax, eps_g=eps_g
@@ -1233,7 +1515,7 @@ def solve_instance_with_guard_2way(
         st["n_1way"] = d0["n_1way"]
         st["n_2way"] = d0["n_2way"]
         st["obj_full_2way"] = round(d0["obj_full_2way"], 8)
-        st["K_layers"] = k_eff
+        st["K_layers"] = k_eff_full
         st["vars_1way"] = vars_1way
         st["vars_2way"] = vars_1way
         return plan, st
@@ -1250,13 +1532,101 @@ def solve_instance_with_guard_2way(
         u_to_cands[u].append(idx)
         v_to_cands[v].append(idx)
 
-    # Variable layout:
-    #   [0 .. vars_1way-1]: x, y, gL, gR, hL, hR, H
-    #   lamL: nl * k_eff
-    #   lamR: nr * k_eff
-    #   aL:   k_eff
-    #   aR:   k_eff
-    #   b:    k_eff
+    # Exact A2 lower bounds & A3 forced guards
+    accel = compute_exact_accel_bounds(data, u_to_cands, v_to_cands, kappa1, kappa2)
+    fixed_g_l = accel["fixed_g_l"] if use_accel else [False] * nl
+    fixed_g_r = accel["fixed_g_r"] if use_accel else [False] * nr
+
+    old_eval = None
+    a1_skip_reason = "accel_disabled" if not use_accel else "no_old_ref"
+    if use_accel and old_ref is not None:
+        st_old = old_ref.get("status", "")
+        if st_old in ("Optimal", "Optimal+TOPO", "EMPTY"):
+            oe = derive_full_solution(
+                data, old_ref.get("chosen_cands", []),
+                kappa=kappa1, kappa2=kappa2, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+            )
+            if oe is not None and oe["feasible_hmax"]:
+                ok_o, _ = verify_full_solution(data, oe, hmax=hmax)
+                if ok_o:
+                    old_eval = oe
+                    a1_skip_reason = ""
+                else:
+                    a1_skip_reason = "old_infeasible"
+            else:
+                a1_skip_reason = "old_exceeds_hmax"
+        else:
+            a1_skip_reason = f"old_status={st_old}"
+
+    # A2 (2-way): if C_old already equals strict C_min_2way, return Optimal(bound) immediately!
+    c_old = (
+        kappa1 * old_eval["n_1way"] + kappa2 * old_eval["n_2way"]
+        if old_eval is not None
+        else None
+    )
+    if use_accel and old_eval is not None and c_old <= accel["c_min_2way"] + 1e-9:
+        return _make_plan_and_stats_from_derived(
+            data, old_eval, "Optimal(bound)", t0, old_eval["obj_full_2way"], old_eval["obj_full_2way"],
+            0, False, old_eval["obj_full_2way"], old_eval["H"], "old_ilp", is_2way=True,
+            extra_stats={
+                "a1_active": False, "a1_skip_reason": "closed_by_a2",
+                "c_min_2way": accel["c_min_2way"], "c_old": c_old,
+                "K_layers": k_eff_full, "vars_1way": vars_1way, "vars_2way": vars_1way,
+                "num_fixed_g": accel["num_fixed_g"],
+            },
+        )
+
+    # A1 (2-way): split cost <= C_old - delta and H <= floor((C_old - delta) / kappa1)
+    delta = 1e-6
+    a1_active = bool(use_accel and old_eval is not None and c_old > accel["c_min_2way"] + 1e-9)
+    c_cap = (c_old - delta) if a1_active else None
+    h_cap = (
+        min(k_eff_full, int(math.floor(c_cap / kappa1)))
+        if a1_active
+        else k_eff_full
+    )
+    k_eff = h_cap
+
+    # Special exact case: h_cap == 0 under A1 (only H == 0 has split cost < C_old!)
+    # Run branchless subproblem (g=0, h=0, H=0) via 1-way solver with h_cap=0!
+    if a1_active and k_eff == 0:
+        plan_bl, st_bl = solve_instance_with_guard(
+            data, time_limit=time_limit, warm_start_cands=warm_start_cands,
+            kappa=kappa1, kappa0=kappa0, hmax=hmax, eps_g=eps_g,
+            old_ref={"status": "Optimal", "chosen_cands": old_eval["chosen_cands"]},
+            use_accel=True,
+        )
+        # Note: in 1-way solver with H_old == 1, h_cap == 0 automatically!
+        # Re-evaluate chosen solution under exact 2-way objective vs old_eval!
+        d_bl = derive_full_solution(
+            data, plan_bl["chosen_cands"], kappa=kappa1, kappa2=kappa2, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+        )
+        bl_true = d_bl["obj_stage1"] - (kappa1 * d_bl["n_1way"] + kappa2 * d_bl["n_2way"]) + kappa0
+        old_true = old_eval["obj_stage1"] - c_old + kappa0
+        if st_bl["status"] in ("Optimal", "Optimal+TOPO") and bl_true > old_true + 1e-7:
+            return _make_plan_and_stats_from_derived(
+                data, d_bl, st_bl["status"], t0, st_bl["lp_ub"], st_bl["mip_dual"],
+                st_bl["cuts"], st_bl["used_topo"], old_eval["obj_full_2way"], old_eval["H"], "old_ilp",
+                is_2way=True,
+                extra_stats={
+                    "a1_active": True, "a1_skip_reason": "", "c_min_2way": accel["c_min_2way"],
+                    "c_old": c_old, "K_layers": 0, "vars_1way": vars_1way, "vars_2way": vars_1way,
+                    "num_fixed_g": accel["num_fixed_g"],
+                },
+            )
+        st_final = "Optimal(cutoff)" if ("Timeout" not in st_bl["status"]) else st_bl["status"]
+        return _make_plan_and_stats_from_derived(
+            data, old_eval, st_final, t0, st_bl["lp_ub"], st_bl["mip_dual"],
+            st_bl["cuts"], st_bl["used_topo"], old_eval["obj_full_2way"], old_eval["H"], "old_ilp",
+            is_2way=True,
+            extra_stats={
+                "a1_active": True, "a1_skip_reason": "", "c_min_2way": accel["c_min_2way"],
+                "c_old": c_old, "K_layers": 0, "vars_1way": vars_1way, "vars_2way": vars_1way,
+                "num_fixed_g": accel["num_fixed_g"],
+            },
+        )
+
+    # Variable layout (with tightened k_eff = h_cap >= 1):
     g_l_base = num_c + num_s
     g_r_base = g_l_base + nl
     h_l_base = g_r_base + nr
@@ -1270,9 +1640,25 @@ def solve_instance_with_guard_2way(
     total_vars = b_base + k_eff
     inf = highspy.kHighsInf
 
-    # Build best feasible warm start ranked by exact 2-way objective
-    ws = None
-    ws_source = "none"
+    def _build_col_2way(d_sol, with_topo=False):
+        lam_l_f = []
+        for u in range(nl):
+            for k in range(k_eff):
+                lam_l_f.append(1.0 if (d_sol["gL"][u] and d_sol["hL"][u] == k) else 0.0)
+        lam_r_f = []
+        for v in range(nr):
+            for k in range(k_eff):
+                lam_r_f.append(1.0 if (d_sol["gR"][v] and d_sol["hR"][v] == k) else 0.0)
+        al_f = [1.0 if any(d_sol["gL"][u] and d_sol["hL"][u] == k for u in range(nl)) else 0.0 for k in range(k_eff)]
+        ar_f = [1.0 if any(d_sol["gR"][v] and d_sol["hR"][v] == k for v in range(nr)) else 0.0 for k in range(k_eff)]
+        bk_f = [1.0 if (al_f[k] > 0.5 and ar_f[k] > 0.5) else 0.0 for k in range(k_eff)]
+        vec = d_sol["col_guard"] + lam_l_f + lam_r_f + al_f + ar_f + bk_f
+        return (vec + d_sol["tL"] + d_sol["tR"]) if with_topo else vec
+
+    # Build best feasible warm start overall (ws) AND subproblem-feasible warm start (ws_sub)
+    ws = old_eval
+    ws_source = "old_ilp" if old_eval is not None else "none"
+    ws_sub = None
     ws_pool = []
     if warm_start_cands is not None:
         if isinstance(warm_start_cands, dict):
@@ -1285,11 +1671,20 @@ def solve_instance_with_guard_2way(
         ws_try = derive_full_solution(
             data, cand_list, kappa=kappa1, kappa2=kappa2, kappa0=kappa0, hmax=hmax, eps_g=eps_g
         )
-        if ws_try is not None and ws_try["feasible_hmax"] and ws_try["H"] <= k_eff:
+        if ws_try is not None and ws_try["feasible_hmax"]:
             ok, _ = verify_full_solution(data, ws_try, hmax=hmax)
-            if ok and (ws is None or ws_try["obj_full_2way"] > ws["obj_full_2way"] + 1e-9):
-                ws = ws_try
-                ws_source = src_name
+            if ok:
+                if ws is None or ws_try["obj_full_2way"] > ws["obj_full_2way"] + 1e-9:
+                    ws = ws_try
+                    ws_source = src_name
+                c_try = kappa1 * ws_try["n_1way"] + kappa2 * ws_try["n_2way"]
+                if (
+                    ws_try["H"] <= k_eff
+                    and max(ws_try["hL"] + ws_try["hR"] + [0]) <= k_eff
+                    and (not a1_active or c_try <= c_cap + 1e-9)
+                ):
+                    if ws_sub is None or ws_try["obj_full_2way"] > ws_sub["obj_full_2way"] + 1e-9:
+                        ws_sub = ws_try
     if ws is None:
         ws_empty = derive_full_solution(
             data, [], kappa=kappa1, kappa2=kappa2, kappa0=kappa0, hmax=hmax, eps_g=eps_g
@@ -1297,6 +1692,9 @@ def solve_instance_with_guard_2way(
         if ws_empty is not None and ws_empty["feasible_hmax"]:
             ws = ws_empty
             ws_source = "empty"
+            c_emp = kappa1 * ws_empty["n_1way"] + kappa2 * ws_empty["n_2way"]
+            if ws_empty["H"] <= k_eff and (not a1_active or c_emp <= c_cap + 1e-9):
+                ws_sub = ws_empty
 
     def build_model(is_mip=True, remaining_tl=None):
         h = highspy.Highs()
@@ -1309,6 +1707,12 @@ def solve_instance_with_guard_2way(
         h.changeObjectiveSense(highspy.ObjSense.kMaximize)
 
         lowers = [0.0] * total_vars
+        for u in range(nl):
+            if fixed_g_l[u]:
+                lowers[g_l_base + u] = 1.0
+        for v in range(nr):
+            if fixed_g_r[v]:
+                lowers[g_r_base + v] = 1.0
         uppers = (
             [1.0] * (num_c + num_s + nl + nr)
             + [float(k_eff)] * (nl + nr + 1)
@@ -1318,7 +1722,7 @@ def solve_instance_with_guard_2way(
             [float(c["b"]) for c in cands]
             + [-float(s["sigma"]) for s in selects]
             + [-float(eps_g)] * (nl + nr)
-            + [0.0] * (nl + nr + 1)  # hL, hR, H (split cost carried by aL, aR, b)
+            + [0.0] * (nl + nr + 1)
             + [0.0] * ((nl + nr) * k_eff)
             + [-float(kappa1)] * k_eff
             + [-float(kappa1)] * k_eff
@@ -1481,6 +1885,20 @@ def solve_instance_with_guard_2way(
         h_vals = [1.0] + [-1.0] * k_eff + [-1.0] * k_eff + [1.0] * k_eff
         h.addRow(0.0, 0.0, len(h_cols), h_cols, h_vals)
 
+        # A1 (2-way): exact split cost <= C_old - delta
+        if a1_active and c_cap is not None:
+            sc_cols = (
+                [al_base + k for k in range(k_eff)]
+                + [ar_base + k for k in range(k_eff)]
+                + [b_base + k for k in range(k_eff)]
+            )
+            sc_vals = (
+                [float(kappa1)] * k_eff
+                + [float(kappa1)] * k_eff
+                + [-float(2.0 * kappa1 - kappa2)] * k_eff
+            )
+            h.addRow(-inf, float(c_cap), len(sc_cols), sc_cols, sc_vals)
+
         return h
 
     def build_model_with_topo(remaining_tl=None):
@@ -1503,15 +1921,53 @@ def solve_instance_with_guard_2way(
         return h_t
 
     def apply_warm_start(h_mod, with_topo=False):
-        if ws is None:
+        if ws_sub is None:
             return
         sol_obj = highspy.HighsSolution()
-        sol_obj.col_value = ws["col_2way_topo"] if with_topo else ws["col_2way"]
+        sol_obj.col_value = _build_col_2way(ws_sub, with_topo=with_topo)
         h_mod.setSolution(sol_obj)
+
+    def _obj_true_2w(ch_cands, y_v, n1, n2):
+        return (
+            sum(float(cands[i]["b"]) for i in ch_cands)
+            - sum(float(selects[s]["sigma"]) * y_v[s] for s in range(num_s))
+            + exit_const
+            - (kappa1 * n1 + kappa2 * n2)
+            + kappa0
+        )
+
+    old_obj_true = (
+        _obj_true_2w(old_eval["chosen_cands"], old_eval["y"], old_eval["n_1way"], old_eval["n_2way"])
+        if old_eval is not None
+        else None
+    )
 
     h_lp = build_model(is_mip=False)
     h_lp.run()
+    lp_st = h_lp.getModelStatus()
+    if a1_active and lp_st == highspy.HighsModelStatus.kInfeasible:
+        return _make_plan_and_stats_from_derived(
+            data, old_eval, "Optimal(cutoff)", t0, old_eval["obj_full_2way"], old_eval["obj_full_2way"],
+            0, False, old_eval["obj_full_2way"], old_eval["H"], "old_ilp", is_2way=True,
+            extra_stats={
+                "a1_active": True, "a1_skip_reason": "", "cutoff_by": "lp_infeasible",
+                "c_min_2way": accel["c_min_2way"], "c_old": c_old,
+                "K_layers": k_eff, "vars_1way": vars_1way, "vars_2way": total_vars,
+                "num_fixed_g": accel["num_fixed_g"],
+            },
+        )
     lp_ub = h_lp.getObjectiveValue() + obj_offset
+    if a1_active and lp_st == highspy.HighsModelStatus.kOptimal and lp_ub <= old_eval["obj_full_2way"] + 1e-7:
+        return _make_plan_and_stats_from_derived(
+            data, old_eval, "Optimal(cutoff)", t0, lp_ub, lp_ub,
+            0, False, old_eval["obj_full_2way"], old_eval["H"], "old_ilp", is_2way=True,
+            extra_stats={
+                "a1_active": True, "a1_skip_reason": "", "cutoff_by": "lp_bound",
+                "c_min_2way": accel["c_min_2way"], "c_old": c_old,
+                "K_layers": k_eff, "vars_1way": vars_1way, "vars_2way": total_vars,
+                "num_fixed_g": accel["num_fixed_g"],
+            },
+        )
 
     h = build_model(is_mip=True)
     apply_warm_start(h, with_topo=False)
@@ -1524,6 +1980,7 @@ def solve_instance_with_guard_2way(
     best_obj = ws["obj_full_2way"] if ws is not None else 0.0
     mip_dual = lp_ub
     raw_status = None
+    sub_infeasible = False
 
     for _ in range(32):
         elapsed = time.perf_counter() - t0
@@ -1534,13 +1991,18 @@ def solve_instance_with_guard_2way(
         h.setOptionValue("time_limit", max(0.1, rem))
         h.run()
         raw_status = h.getModelStatus()
+        if raw_status == highspy.HighsModelStatus.kInfeasible:
+            sub_infeasible = True
+            status_str = "Infeasible"
+            sol_vec = None
+            break
         status_str = _normalize_status(h, raw_status, used_topo)
         info = h.getInfo()
         sol_vec = h.getSolution().col_value
         if not sol_vec or len(sol_vec) < total_vars:
             if ws is not None:
                 chosen_cands = list(ws["chosen_cands"])
-                sol_vec = ws["col_2way"]
+                sol_vec = None
                 best_obj = ws["obj_full_2way"]
                 status_str += "+WS_FALLBACK"
             else:
@@ -1575,6 +2037,18 @@ def solve_instance_with_guard_2way(
         for a, b_idx in cyc_pairs:
             cols.extend(pair_to_cands[(a, b_idx)])
         h.addRow(-inf, float(len(cyc_pairs) - 1), len(cols), cols, [1.0] * len(cols))
+
+    if a1_active and sub_infeasible:
+        return _make_plan_and_stats_from_derived(
+            data, old_eval, "Optimal(cutoff)", t0, lp_ub, old_eval["obj_full_2way"],
+            cuts, used_topo, old_eval["obj_full_2way"], old_eval["H"], "old_ilp", is_2way=True,
+            extra_stats={
+                "a1_active": True, "a1_skip_reason": "", "cutoff_by": "mip_infeasible",
+                "c_min_2way": accel["c_min_2way"], "c_old": c_old,
+                "K_layers": k_eff, "vars_1way": vars_1way, "vars_2way": total_vars,
+                "num_fixed_g": accel["num_fixed_g"],
+            },
+        )
 
     repaired = False
     while True:
@@ -1618,6 +2092,14 @@ def solve_instance_with_guard_2way(
         b_k = [1 if sol_vec[b_base + k] > 0.5 else 0 for k in range(k_eff)]
         n_2way = sum(b_k)
         n_1way = sum(a_l) + sum(a_r) - 2 * n_2way
+    elif ws is not None and "+WS_FALLBACK" in status_str:
+        chosen_cands = list(ws["chosen_cands"])
+        y_vec = list(ws["y"])
+        g_l, g_r = list(ws["gL"]), list(ws["gR"])
+        h_l, h_r = list(ws["hL"]), list(ws["hR"])
+        H_val = ws["H"]
+        n_1way, n_2way = ws["n_1way"], ws["n_2way"]
+        best_obj = ws["obj_full_2way"]
     else:
         derived = derive_full_solution(
             data, [], kappa=kappa1, kappa2=kappa2, kappa0=kappa0, hmax=hmax, eps_g=eps_g
@@ -1630,6 +2112,23 @@ def solve_instance_with_guard_2way(
         n_1way, n_2way = derived["n_1way"], derived["n_2way"]
         best_obj = derived["obj_full_2way"]
 
+    cur_obj_true = _obj_true_2w(chosen_cands, y_vec, n_1way, n_2way)
+    if (
+        a1_active
+        and status_str in ("Optimal", "Optimal+TOPO")
+        and cur_obj_true <= old_obj_true + 1e-7
+    ):
+        return _make_plan_and_stats_from_derived(
+            data, old_eval, "Optimal(cutoff)", t0, lp_ub, mip_dual,
+            cuts, used_topo, old_eval["obj_full_2way"], old_eval["H"], "old_ilp", is_2way=True,
+            extra_stats={
+                "a1_active": True, "a1_skip_reason": "", "cutoff_by": "mip_dominated",
+                "c_min_2way": accel["c_min_2way"], "c_old": c_old,
+                "K_layers": k_eff, "vars_1way": vars_1way, "vars_2way": total_vars,
+                "num_fixed_g": accel["num_fixed_g"],
+            },
+        )
+
     # Hard lower-bound invariant: never worse than feasible warm start
     if ws is not None and best_obj < ws["obj_full_2way"] - 1e-7:
         chosen_cands = list(ws["chosen_cands"])
@@ -1639,6 +2138,7 @@ def solve_instance_with_guard_2way(
         H_val = ws["H"]
         n_1way, n_2way = ws["n_1way"], ws["n_2way"]
         best_obj = ws["obj_full_2way"]
+        cur_obj_true = _obj_true_2w(chosen_cands, y_vec, n_1way, n_2way)
         if "+WS_KEPT" not in status_str:
             status_str += "+WS_KEPT"
 
@@ -1658,6 +2158,7 @@ def solve_instance_with_guard_2way(
     if not ok:
         raise RuntimeError(f"Full 2-way ILP constraint violation ({reason}) on {data.get('fn')}:{data.get('L')}")
 
+    seg_kinds = compute_seg_kinds(nl, nr, g_l, g_r, h_l, h_r, H_val)
     ms = (time.perf_counter() - t0) * 1000.0
     pairs_with_o = [
         {"u": cands[i]["u"], "v": cands[i]["v"], "o": cands[i]["o"], "idx": i}
@@ -1672,15 +2173,17 @@ def solve_instance_with_guard_2way(
         "chosen_cands": chosen_cands,
         "pairs": pairs_with_o,
         "y": y_vec,
-        "gL": g_l,
-        "gR": g_r,
-        "hL": h_l,
-        "hR": h_r,
+        "ys": [s for s, val in enumerate(y_vec) if val],
+        "gL": g_l, "gR": g_r, "g_L": g_l, "g_R": g_r,
+        "hL": h_l, "hR": h_r, "h_L": h_l, "h_R": h_r,
         "H": H_val,
         "n_1way": n_1way,
         "n_2way": n_2way,
+        "seg_kinds": seg_kinds,
         "status": status_str,
+        "obj_full": round(best_obj, 8),
         "obj_full_2way": round(best_obj, 8),
+        "obj_true": round(cur_obj_true, 8),
     }
     stats = {
         "fn": data.get("fn", ""),
@@ -1691,10 +2194,13 @@ def solve_instance_with_guard_2way(
         "num_c": num_c,
         "num_s": num_s,
         "status": status_str,
+        "obj_full": round(best_obj, 8),
         "obj_full_2way": round(best_obj, 8),
+        "obj_true": round(cur_obj_true, 8),
         "H": H_val,
         "n_1way": n_1way,
         "n_2way": n_2way,
+        "seg_kinds": seg_kinds,
         "lp_ub": round(lp_ub, 8),
         "mip_dual": round(mip_dual, 8),
         "cuts": cuts,
@@ -1702,9 +2208,14 @@ def solve_instance_with_guard_2way(
         "matched": len(chosen_cands),
         "ws_obj_2way": round(ws["obj_full_2way"], 8) if ws is not None else None,
         "ws_source": ws_source,
+        "a1_active": a1_active,
+        "a1_skip_reason": a1_skip_reason,
+        "c_min_2way": accel["c_min_2way"],
+        "c_old": c_old,
         "K_layers": k_eff,
         "vars_1way": vars_1way,
         "vars_2way": total_vars,
+        "num_fixed_g": accel["num_fixed_g"],
         "ms": round(ms, 2),
     }
     return plan, stats
