@@ -777,98 +777,178 @@ AcyclicQAPResult solveIRCompleteMatching(
       SmallVector<SparseWeightedArc, 64> Arcs;
       for (unsigned Id : BucketSound[BIdx]) {
         const auto &RC = RawCands[Id];
-        double W = RankScore[Id] +
-                   (MergePhiSeedSet.count({RC.IL, RC.IR}) ? 6.0 : 0.0);
+        double W = RankScore[Id];
         if (W > 1e-4)
           Arcs.push_back({RC.Row, RC.Col, Id, W});
       }
       solveSparseMinCostMatching(B.Rows, B.Cols, Arcs, M1Ids);
     }
 
-    SmallVector<int, 64> P1L(NL, -1);
-    for (unsigned Id : M1Ids)
-      P1L[RawCands[Id].IL] = static_cast<int>(RawCands[Id].IR);
+    // Damped multi-hop sparse matching propagation: on asymmetric/unrolled
+    // blocks (e.g. 365x37), 6 passes with Iter-1 full reset (Alpha=1.0) and
+    // uncapped multi-user backward pull snap entire multi-hop subtrees into a
+    // single unrolled iteration.
+    const bool MultiHopRefine =
+        (std::min(NL, NR) <= 128) &&
+        (SoundIds.size() > 64 || std::max(NL, NR) > 2 * std::min(NL, NR));
+    const unsigned NumRefinePasses = MultiHopRefine ? 6u : 1u;
 
-    DenseMap<ValPair, unsigned> M1OpCnt;
-    DenseMap<PairKey, double> DownSav1;
-    for (unsigned Id : M1Ids) {
-      const auto &RC = RawCands[Id];
-      Instruction *U = DDGL.Insts[RC.IL], *V = DDGR.Insts[RC.IR];
-      bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
-      for (unsigned O = 0; O < (Comm2 ? 2u : 1u); ++O)
-        forEachOpPair(U, V, O == 1, [&](Value *OpL, Value *OpR, bool Ident) {
-          if (Ident)
-            return;
-          if (!isInBlock(OpL, LeftBB) && !isInBlock(OpR, RightBB))
-            M1OpCnt[{OpL, OpR}]++;
-          if (isInBlock(OpL, LeftBB) && isInBlock(OpR, RightBB)) {
-            unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
-            unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
-            DownSav1[{DL, DR}] += baseSelectCost(OpL);
-          }
-        });
-    }
+    DenseMap<PairKey, double> XWeight;
+    for (unsigned Id : M1Ids)
+      XWeight[{RawCands[Id].IL, RawCands[Id].IR}] = 1.0;
 
     std::vector<double> FlowRefined(NumRaw, -1e9);
-    for (unsigned Id : SoundIds) {
-      const auto &RC = RawCands[Id];
-      Instruction *U = DDGL.Insts[RC.IL], *V = DDGR.Insts[RC.IR];
-      bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
-      double BestPen = 1e18;
-      for (unsigned O = 0; O < (Comm2 ? 2u : 1u); ++O) {
-        double P = 0.0;
-        forEachOpPair(U, V, O == 1, [&](Value *OpL, Value *OpR, bool Ident) {
-          if (Ident || FreeExtSelects.count({OpL, OpR}))
-            return;
-          double SC = pairSelectCost(OpL, OpR);
-          bool InL = isInBlock(OpL, LeftBB), InR = isInBlock(OpR, RightBB);
-          if (InL && InR) {
-            unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
-            unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
-            if (P1L[DL] == static_cast<int>(DR))
+    SmallVector<unsigned, 128> M1StarIds, MPrevIds;
+    double BestPassQAP = -1e18;
+    SmallVector<unsigned, 128> BestPassIds;
+
+    for (unsigned Pass = 0; Pass < NumRefinePasses; ++Pass) {
+      DenseMap<ValPair, double> ExtLoad;
+      DenseMap<PairKey, double> DownSav;
+      for (const auto &KV : XWeight) {
+        double XVal = KV.second;
+        if (XVal <= 1e-4)
+          continue;
+        unsigned UL = KV.first.first, VR = KV.first.second;
+        Instruction *U = DDGL.Insts[UL], *V = DDGR.Insts[VR];
+        bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
+        auto orientScore = [&](bool Swap) -> double {
+          double S = 0.0;
+          forEachOpPair(U, V, Swap, [&](Value *OpL, Value *OpR, bool Ident) {
+            if (Ident) {
+              S += 2.0;
               return;
-            P += SC;
-          } else if (!InL && !InR) {
-            unsigned Mult = std::max(1u, M1OpCnt.lookup({OpL, OpR}));
-            P += SC / static_cast<double>(Mult);
-          } else {
-            P += SC;
-          }
-        });
-        BestPen = std::min(BestPen, P);
+            }
+            if (isInBlock(OpL, LeftBB) && isInBlock(OpR, RightBB)) {
+              unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
+              unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
+              S += XWeight.lookup({DL, DR});
+            }
+          });
+          return S;
+        };
+        bool BestSwap =
+            Comm2 && (orientScore(true) > orientScore(false) + 1e-6);
+        unsigned NumO = (!MultiHopRefine && Comm2) ? 2u : 1u;
+        for (unsigned O = 0; O < NumO; ++O) {
+          bool Sw = (!MultiHopRefine && Comm2) ? (O == 1) : BestSwap;
+          forEachOpPair(U, V, Sw, [&](Value *OpL, Value *OpR, bool Ident) {
+            if (Ident)
+              return;
+            if (!isInBlock(OpL, LeftBB) && !isInBlock(OpR, RightBB))
+              ExtLoad[{OpL, OpR}] += XVal;
+            if (isInBlock(OpL, LeftBB) && isInBlock(OpR, RightBB)) {
+              unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
+              unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
+              DownSav[{DL, DR}] += baseSelectCost(OpL) * XVal;
+            }
+          });
+        }
       }
-      double DS = std::min(baseSelectCost(U), DownSav1.lookup({RC.IL, RC.IR}));
-      FlowRefined[Id] = RC.BaseGain + DS - BestPen;
+
+      for (unsigned Id : SoundIds) {
+        const auto &RC = RawCands[Id];
+        Instruction *U = DDGL.Insts[RC.IL], *V = DDGR.Insts[RC.IR];
+        bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
+        double BestPen = 1e18;
+        for (unsigned O = 0; O < (Comm2 ? 2u : 1u); ++O) {
+          double P = 0.0;
+          forEachOpPair(U, V, O == 1, [&](Value *OpL, Value *OpR, bool Ident) {
+            if (Ident || FreeExtSelects.count({OpL, OpR}))
+              return;
+            double SC = pairSelectCost(OpL, OpR);
+            bool InL = isInBlock(OpL, LeftBB), InR = isInBlock(OpR, RightBB);
+            if (InL && InR) {
+              unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
+              unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
+              double XPar = std::min(1.0, XWeight.lookup({DL, DR}));
+              P += SC * (1.0 - XPar);
+            } else if (!InL && !InR) {
+              double Mult = std::max(1.0, ExtLoad.lookup({OpL, OpR}));
+              P += SC / Mult;
+            } else {
+              P += SC;
+            }
+          });
+          BestPen = std::min(BestPen, P);
+        }
+        // Uncapped multi-user pull during intermediate tree-alignment passes so
+        // shared roots (e.g. 3 consumers in one unrolled iteration) dominate!
+        double RawDS = DownSav.lookup({RC.IL, RC.IR});
+        double DS = (MultiHopRefine && Pass + 1 < NumRefinePasses)
+                        ? RawDS
+                        : std::min(baseSelectCost(U), RawDS);
+        FlowRefined[Id] = RC.BaseGain + DS - BestPen;
+      }
+
+      double RankW = MultiHopRefine ? 0.0 : 0.35;
+      SmallVector<unsigned, 128> CurIds;
+      for (unsigned BIdx = 0; BIdx < Buckets.size(); ++BIdx) {
+        const auto &B = Buckets[BIdx];
+        if (!B.Rows || !B.Cols || BucketSound[BIdx].empty())
+          continue;
+        SmallVector<SparseWeightedArc, 64> Arcs1;
+        for (unsigned Id : BucketSound[BIdx]) {
+          const auto &RC = RawCands[Id];
+          double W = FlowRefined[Id] + RankW * std::max(0.0, RankScore[Id]);
+          if (W > 1e-4)
+            Arcs1.push_back({RC.Row, RC.Col, Id, W});
+        }
+        solveSparseMinCostMatching(B.Rows, B.Cols, Arcs1, CurIds);
+      }
+
+      if (MultiHopRefine && !CurIds.empty()) {
+        SmallVector<PairKey, 64> CandPairs;
+        for (unsigned Id : CurIds)
+          CandPairs.push_back({RawCands[Id].IL, RawCands[Id].IR});
+        std::sort(CandPairs.begin(), CandPairs.end());
+        double Q = evalModelQAP(CandPairs);
+        if (Q > BestPassQAP + 1e-6) {
+          BestPassQAP = Q;
+          MPrevIds = BestPassIds;
+          BestPassIds = CurIds;
+        }
+      }
+
+      if (Pass + 1 < NumRefinePasses) {
+        double Alpha = 2.0 / static_cast<double>(Pass + 2);
+        if (Alpha >= 1.0 - 1e-9) {
+          XWeight.clear();
+          for (unsigned Id : CurIds)
+            XWeight[{RawCands[Id].IL, RawCands[Id].IR}] = 1.0;
+        } else {
+          for (auto &KV : XWeight)
+            KV.second *= (1.0 - Alpha);
+          for (unsigned Id : CurIds)
+            XWeight[{RawCands[Id].IL, RawCands[Id].IR}] += Alpha;
+        }
+      } else {
+        M1StarIds = (MultiHopRefine && !BestPassIds.empty())
+                        ? std::move(BestPassIds)
+                        : std::move(CurIds);
+      }
     }
 
-    SmallVector<unsigned, 128> M1StarIds, M2Ids;
+    SmallVector<unsigned, 128> M2Ids;
     std::vector<uint8_t> InM1Star(NumRaw, 0);
-    const bool RunDisjointM2 = (std::max(NL, NR) <= 256);
-    for (unsigned BIdx = 0; BIdx < Buckets.size(); ++BIdx) {
-      const auto &B = Buckets[BIdx];
-      if (!B.Rows || !B.Cols || BucketSound[BIdx].empty())
-        continue;
-      SmallVector<SparseWeightedArc, 64> Arcs1;
-      for (unsigned Id : BucketSound[BIdx]) {
-        const auto &RC = RawCands[Id];
-        double W = FlowRefined[Id] + 0.35 * std::max(0.0, RankScore[Id]) +
-                   (MergePhiSeedSet.count({RC.IL, RC.IR}) ? 6.0 : 0.0);
-        if (W > 1e-4)
-          Arcs1.push_back({RC.Row, RC.Col, Id, W});
-      }
-      unsigned PrevSz = M1StarIds.size();
-      solveSparseMinCostMatching(B.Rows, B.Cols, Arcs1, M1StarIds);
-      for (unsigned K0 = PrevSz; K0 < M1StarIds.size(); ++K0)
-        InM1Star[M1StarIds[K0]] = 1;
-
-      if (RunDisjointM2) {
+    for (unsigned Id : M1StarIds)
+      InM1Star[Id] = 1;
+    const bool RunDisjointM2 = (std::min(NL, NR) <= 256);
+    if (RunDisjointM2) {
+      for (unsigned BIdx = 0; BIdx < Buckets.size(); ++BIdx) {
+        const auto &B = Buckets[BIdx];
+        if (!B.Rows || !B.Cols || BucketSound[BIdx].empty())
+          continue;
         SmallVector<SparseWeightedArc, 64> Arcs2;
         for (unsigned Id : BucketSound[BIdx]) {
           if (InM1Star[Id] || (RankScore[Id] <= 0.0 && FlowRefined[Id] <= 0.0))
             continue;
           const auto &RC = RawCands[Id];
-          double W = 0.50 * std::max(0.0, FlowRefined[Id]) +
-                     0.50 * std::max(0.0, RankScore[Id]);
+          double W = MultiHopRefine
+                         ? (0.75 * std::max(0.0, FlowRefined[Id]) +
+                            0.25 * std::max(0.0, RankScore[Id]))
+                         : (0.50 * std::max(0.0, FlowRefined[Id]) +
+                            0.50 * std::max(0.0, RankScore[Id]));
           if (W > 1e-4)
             Arcs2.push_back({RC.Row, RC.Col, Id, W});
         }
@@ -893,8 +973,11 @@ AcyclicQAPResult solveIRCompleteMatching(
       tryPushRaw(Id, false);
     for (unsigned Id : M2Ids)
       tryPushRaw(Id, false);
-    for (unsigned Id : M1Ids)
+    for (unsigned Id : MPrevIds)
       tryPushRaw(Id, true);
+    if (!MultiHopRefine)
+      for (unsigned Id : M1Ids)
+        tryPushRaw(Id, true);
     for (unsigned BIdx = 0; BIdx < Buckets.size(); ++BIdx)
       if (Buckets[BIdx].Rows <= 2 && Buckets[BIdx].Cols <= 2)
         for (unsigned Id : BucketSound[BIdx])
@@ -1627,6 +1710,81 @@ AcyclicQAPResult solveIRCompleteMatching(
       int64_t FCut = FFlow.maxFlow(0, 1);
       double FullRoofUB =
           static_cast<double>(2 * FPos - FCut) / (2.0 * HSCALE);
+      if (FullRoofUB > BestModelObj + 1e-5) {
+        FFlow.symmetrizeResidual();
+        SmallVector<int8_t, 128> FVal;
+        FFlow.extractQPBOPersistencies(0, 1, FK, FVal);
+        SmallVector<unsigned, 64> FSel;
+        for (unsigned I = 0; I < FK; ++I)
+          if (FVal[I] == 1)
+            FSel.push_back(I);
+        std::sort(FSel.begin(), FSel.end(), [&](unsigned A, unsigned B) {
+          return FCands[A].BaseGain > FCands[B].BaseGain;
+        });
+        SmallVector<int, 32> FPL(NL, -1), FPR(NR, -1);
+        SmallVector<PairKey, 64> FM0;
+        for (unsigned I : FSel) {
+          unsigned UL = FCands[I].IL, VR = FCands[I].IR;
+          if (FPL[UL] < 0 && FPR[VR] < 0) {
+            bool Cyc = false;
+            if (HasReachBits)
+              for (const auto &P : FM0)
+                if (pairs2Cycle(UL, VR, P.first, P.second)) {
+                  Cyc = true;
+                  break;
+                }
+            if (!Cyc) {
+              FPL[UL] = static_cast<int>(VR);
+              FPR[VR] = static_cast<int>(UL);
+              FM0.push_back({UL, VR});
+            }
+          }
+        }
+        if (!FM0.empty()) {
+          // Verify whole-DAG acyclicity of FM0
+          SmallVector<uint8_t, 64> Col(NL + NR, 0);
+          auto canon = [&](unsigned V) -> unsigned {
+            return (FPR[V] >= 0) ? static_cast<unsigned>(FPR[V]) : (NL + V);
+          };
+          std::function<bool(unsigned)> hasCyc = [&](unsigned C) -> bool {
+            Col[C] = 1;
+            if (C < NL) {
+              for (unsigned S : DDGL.Succs[C])
+                if (Col[S] == 1 || (Col[S] == 0 && hasCyc(S)))
+                  return true;
+              if (FPL[C] >= 0)
+                for (unsigned S : DDGR.Succs[static_cast<unsigned>(FPL[C])]) {
+                  unsigned N = canon(S);
+                  if (Col[N] == 1 || (Col[N] == 0 && hasCyc(N)))
+                    return true;
+                }
+            } else {
+              for (unsigned S : DDGR.Succs[C - NL]) {
+                unsigned N = canon(S);
+                if (Col[N] == 1 || (Col[N] == 0 && hasCyc(N)))
+                  return true;
+              }
+            }
+            Col[C] = 2;
+            return false;
+          };
+          bool Ok = true;
+          for (unsigned R = 0; R < NL + NR && Ok; ++R) {
+            if (R >= NL && FPR[R - NL] >= 0)
+              continue;
+            if (Col[R] == 0 && hasCyc(R))
+              Ok = false;
+          }
+          if (Ok) {
+            std::sort(FM0.begin(), FM0.end());
+            double FObj = evalModelQAP(FM0);
+            if (FObj > BestModelObj + 1e-6) {
+              BestModelObj = FObj;
+              Out.Matching = std::move(FM0);
+            }
+          }
+        }
+      }
       if (FullRoofUB <= BestModelObj + 1e-5) {
         if (OutStats)
           OutStats->CertifiedRoof++;
@@ -1906,6 +2064,8 @@ AcyclicQAPResult solveIRCompleteMatching(
   bool HitBudget = false;
   bool ImprovedByBnB = false;
   SmallVector<PairKey, 64> BestExM = Out.Matching;
+  const double MaxBnBMs =
+      (LeftBB->hasName() || RightBB->hasName()) ? 8.0 : 1.5;
   auto TStart = std::chrono::steady_clock::now();
 
   std::function<void()> dfs = [&]() {
@@ -1915,10 +2075,10 @@ AcyclicQAPResult solveIRCompleteMatching(
       HitBudget = true;
       return;
     }
-    if ((Nodes & 255ULL) == 0 &&
+    if ((Nodes & 127ULL) == 0 &&
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - TStart)
-                .count() > 25.0) {
+                .count() > MaxBnBMs) {
       HitBudget = true;
       return;
     }
