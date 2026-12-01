@@ -576,6 +576,7 @@ def solve_instance(data, time_limit=8.0):
     cuts = 0
     used_topo = False
     matched_pairs = []
+    chosen_cands = []
     status_str = "UNKNOWN"
     best_obj = 0.0
     mip_dual = lp_ub
@@ -588,10 +589,12 @@ def solve_instance(data, time_limit=8.0):
         sol = h.getSolution().col_value
         if not sol or len(sol) < total_vars:
             matched_pairs = []
+            chosen_cands = []
             best_obj = 0.0
             break
 
         matched_pairs = []
+        chosen_cands = []
         seen_pairs = set()
         for idx, c in enumerate(cands):
             if sol[idx] > 0.5:
@@ -599,6 +602,7 @@ def solve_instance(data, time_limit=8.0):
                 if pk not in seen_pairs:
                     seen_pairs.add(pk)
                     matched_pairs.append(pk)
+                    chosen_cands.append(idx)
 
         best_obj = h.getObjectiveValue() + exit_const
         mip_dual = info.mip_dual_bound + exit_const if hasattr(info, "mip_dual_bound") else lp_ub
@@ -627,6 +631,7 @@ def solve_instance(data, time_limit=8.0):
         }
         drop = min(cyc_pairs, key=lambda pk: pair_best_b[pk])
         matched_pairs = [p for p in matched_pairs if p != drop]
+        chosen_cands = [i for i in chosen_cands if (cands[i]["u"], cands[i]["v"]) != drop]
         status_str += "+CYC_REPAIR"
 
     ms = (time.perf_counter() - t0) * 1000.0
@@ -643,6 +648,7 @@ def solve_instance(data, time_limit=8.0):
         "cuts": cuts,
         "used_topo": used_topo,
         "matched": len(matched_pairs),
+        "chosen_cands": chosen_cands,
         "ms": round(ms, 2),
     }
     return matched_pairs, stats
@@ -1099,13 +1105,16 @@ def _batch_worker(task):
 
     # 1. Solve old Stage-1 ILP (without guard)
     old_pairs, old_stats = solve_instance(data, time_limit=old_tl)
+    old_cands = old_stats.get("chosen_cands", [])
+    old_eval = derive_full_solution(data, old_cands)
 
-    # 2. LagFlow warm start
-    ws_cands = get_lagflow_warm_start_cands(data, lag_bin) if lag_bin else None
+    # 2. LagFlow warm start & unified full-objective evaluation
+    ws_cands = get_lagflow_warm_start_cands(data, lag_bin) if lag_bin else []
+    lag_eval = derive_full_solution(data, ws_cands)
 
     # 3. Solve full ILP (--with-guard)
     plan, full_stats = solve_instance_with_guard(
-        data, time_limit=tl_full, warm_start_cands=ws_cands
+        data, time_limit=tl_full, warm_start_cands=ws_cands if lag_bin else None
     )
 
     if plan_dir:
@@ -1114,10 +1123,22 @@ def _batch_worker(task):
         plan["bench"] = bench
         plan["source_json"] = base
         plan["old_pairs"] = [[u, v] for u, v in old_pairs]
+        plan["old_chosen_cands"] = old_cands
+        plan["lag_chosen_cands"] = ws_cands
         plan["obj_old"] = old_stats["obj"]
+        plan["old_H"] = old_eval["H"] if old_eval else None
+        plan["old_obj_full"] = round(old_eval["obj_full"], 8) if old_eval else None
+        plan["lag_H"] = lag_eval["H"] if lag_eval else None
+        plan["lag_obj_full"] = round(lag_eval["obj_full"], 8) if lag_eval else None
         plan["status_old"] = old_stats["status"]
         with open(os.path.join(plan_dir, bench, base), "w") as pf:
             json.dump(plan, pf)
+
+    lp_ub = full_stats["lp_ub"]
+    obj_full = full_stats["obj_full"]
+    lp_gap_abs = lp_ub - obj_full
+    lp_gap_pct = (lp_gap_abs / max(1e-9, abs(lp_ub))) * 100.0 if abs(lp_ub) > 1e-6 else 0.0
+    is_timeout = "Timeout" in full_stats["status"]
 
     row = {
         "bench": bench,
@@ -1128,19 +1149,31 @@ def _batch_worker(task):
         "NL": nl,
         "NR": nr,
         "num_c": full_stats["num_c"],
+        "non_spec_l": sum(data.get("nonSpecL", [])),
+        "non_spec_r": sum(data.get("nonSpecR", [])),
+        "is_canon": bool(data.get("isCanonicalDiamond", True)),
         "status": full_stats["status"],
+        "is_timeout": is_timeout,
         "status_old": old_stats["status"],
         "obj_old": old_stats["obj"],
-        "obj_full": full_stats["obj_full"],
+        "old_H": old_eval["H"] if old_eval else None,
+        "old_obj_full": round(old_eval["obj_full"], 8) if old_eval else None,
+        "lag_obj_stage1": round(lag_eval["obj_stage1"], 8) if lag_eval else None,
+        "lag_H": lag_eval["H"] if lag_eval else None,
+        "lag_obj_full": round(lag_eval["obj_full"], 8) if lag_eval else None,
+        "obj_full": obj_full,
         "H": full_stats["H"],
-        "lp_ub": full_stats["lp_ub"],
+        "lp_ub": lp_ub,
         "mip_dual": full_stats["mip_dual"],
+        "lp_gap_abs": round(lp_gap_abs, 6),
+        "lp_gap_pct": round(lp_gap_pct, 3),
         "ms": full_stats["ms"],
         "ms_old": old_stats["ms"],
         "cuts": full_stats["cuts"],
         "used_topo": full_stats["used_topo"],
-        "ws_obj": full_stats["ws_obj"],
-        "ws_H": full_stats["ws_H"],
+        "matched_old": len(old_cands),
+        "matched_lag": len(ws_cands),
+        "matched_full": full_stats["matched"],
     }
     return row
 
