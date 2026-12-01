@@ -225,6 +225,8 @@ struct Stage1Select {
 struct Stage1Instance {
   std::string Fn, L, R;
   unsigned NL = 0, NR = 0;
+  std::vector<uint8_t> NonSpecL; // 1 iff !canSafelySpeculate (exact Stage-2 set)
+  std::vector<uint8_t> NonSpecR;
   std::vector<std::pair<unsigned, unsigned>> EdgesL;
   std::vector<std::pair<unsigned, unsigned>> EdgesR;
   std::vector<Stage1Cand> Cands;
@@ -233,6 +235,7 @@ struct Stage1Instance {
 
 struct Stage1LagConfig {
   unsigned MaxIters = 50;
+  bool ForceNonSpec = false; // Branchless variant: equality (=1) on NonSpec insts
   bool AuditCert = false;
 };
 
@@ -243,7 +246,8 @@ struct Stage1LagResult {
   double DualUB = 0.0;
   unsigned Iters = 0;
   unsigned CycCuts = 0;
-  bool Certified = true;
+  bool Feasible = true;
+  bool Certified = false;
 };
 
 inline uint64_t packPair(unsigned U, unsigned V) {
@@ -304,8 +308,21 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
   if (NL == 0 || NR == 0 || NumC == 0) {
     Out.DualUB = 0.0;
     Out.PrimalObj = 0.0;
+    Out.Feasible = !Cfg.ForceNonSpec;
+    Out.Certified = Out.Feasible;
     return Out;
   }
+
+  // Normalize NonSpec masks (default all-0 if caller omitted them)
+  std::vector<uint8_t> NonSpecL =
+      (Inst.NonSpecL.size() == NL) ? Inst.NonSpecL : std::vector<uint8_t>(NL, 0);
+  std::vector<uint8_t> NonSpecR =
+      (Inst.NonSpecR.size() == NR) ? Inst.NonSpecR : std::vector<uint8_t>(NR, 0);
+  unsigned NumNSL = 0, NumNSR = 0;
+  for (uint8_t F : NonSpecL)
+    NumNSL += F ? 1 : 0;
+  for (uint8_t F : NonSpecR)
+    NumNSR += F ? 1 : 0;
 
   // 1. Build pair index P and pair -> candidate indices mapping
   std::unordered_map<uint64_t, unsigned> PairToIdx;
@@ -329,6 +346,56 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     PairCands[PIdx].push_back(M);
   }
   const unsigned NumP = Pairs.size();
+
+  // Branchless feasibility pre-check:
+  // Equal non-spec counts is necessary but NOT sufficient — run exact bipartite
+  // maximum-cardinality matching restricted to compatible (NonSpecL, NonSpecR)
+  // pairs and require MaxCard == NumNSL.
+  if (Cfg.ForceNonSpec) {
+    if (NumNSL == 0 || NumNSL != NumNSR) {
+      Out.Feasible = false;
+      Out.Certified = false;
+      return Out;
+    }
+    std::vector<int> NSLIdx(NL, -1), NSRIdx(NR, -1);
+    unsigned CurL = 0, CurR = 0;
+    for (unsigned U = 0; U < NL; ++U)
+      if (NonSpecL[U])
+        NSLIdx[U] = static_cast<int>(CurL++);
+    for (unsigned V = 0; V < NR; ++V)
+      if (NonSpecR[V])
+        NSRIdx[V] = static_cast<int>(CurR++);
+    // Exact max-cardinality bipartite matching via Dinic unit-capacity network
+    DinicSolver CardFlow(static_cast<int>(2 + NumNSL + NumNSR));
+    for (unsigned I = 0; I < NumNSL; ++I)
+      CardFlow.addEdge(0, static_cast<int>(2 + I), 1);
+    for (unsigned J = 0; J < NumNSR; ++J)
+      CardFlow.addEdge(static_cast<int>(2 + NumNSL + J), 1, 1);
+    for (const auto &P : Pairs) {
+      if (NSLIdx[P.first] >= 0 && NSRIdx[P.second] >= 0)
+        CardFlow.addEdge(static_cast<int>(2 + NSLIdx[P.first]),
+                         static_cast<int>(2 + NumNSL + NSRIdx[P.second]), 1);
+    }
+    int64_t MaxCard = CardFlow.maxFlow(0, 1);
+    if (MaxCard < static_cast<int64_t>(NumNSL)) {
+      Out.Feasible = false;
+      Out.Certified = false;
+      return Out;
+    }
+  }
+
+  auto coversAllNonSpec = [&](const std::vector<unsigned> &CandsChosen) -> bool {
+    if (!Cfg.ForceNonSpec)
+      return true;
+    unsigned CovL = 0, CovR = 0;
+    for (unsigned CIdx : CandsChosen) {
+      if (NonSpecL[Inst.Cands[CIdx].U])
+        CovL++;
+      if (NonSpecR[Inst.Cands[CIdx].V])
+        CovR++;
+    }
+    return CovL == NumNSL && CovR == NumNSR;
+  };
 
   // Resolve producer pair index for each select s in S
   std::vector<int> SelProdPair(NumS, -1);
@@ -573,16 +640,24 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
 
   struct PrimalSol {
     std::vector<unsigned> ChosenCands;
-    double ExactObj = 0.0;
+    double ExactObj = -1e18;
+    bool Valid = false;
   };
 
   // Exact evaluation + optimal subset pruning on a fixed acyclic 1-to-1
   // skeleton via 1-shot Dinic s-t Min-Cut using UNMODIFIED exact b(m), sigma(s).
+  // When ForceNonSpec=true, non-speculatable skeleton nodes are locked on S.
   auto evaluateSkeletonExact =
       [&](const std::vector<unsigned> &SkelCandIdxs) -> PrimalSol {
     PrimalSol Best;
+    if (!Cfg.ForceNonSpec) {
+      Best.ExactObj = 0.0;
+      Best.Valid = true;
+    }
     const unsigned K = SkelCandIdxs.size();
     if (K == 0)
+      return Best;
+    if (Cfg.ForceNonSpec && !coversAllNonSpec(SkelCandIdxs))
       return Best;
 
     std::vector<unsigned> ChosenCand = SkelCandIdxs;
@@ -612,12 +687,19 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
 
       DinicSolver Flow(static_cast<int>(2 + K + ActiveSels.size()));
       for (unsigned I = 0; I < K; ++I) {
-        double B = Inst.Cands[ChosenCand[I]].B;
-        if (B > 1e-10)
-          Flow.addEdge(0, static_cast<int>(2 + I), toCap(B));
-        else if (B < -1e-10)
-          Flow.addEdge(static_cast<int>(2 + I), 1, toCap(-B));
-        for (unsigned SIdx : Inst.Cands[ChosenCand[I]].Reqs)
+        const auto &CandObj = Inst.Cands[ChosenCand[I]];
+        bool MustKeep =
+            Cfg.ForceNonSpec && (NonSpecL[CandObj.U] || NonSpecR[CandObj.V]);
+        if (MustKeep) {
+          Flow.addEdge(0, static_cast<int>(2 + I), INF);
+        } else {
+          double B = CandObj.B;
+          if (B > 1e-10)
+            Flow.addEdge(0, static_cast<int>(2 + I), toCap(B));
+          else if (B < -1e-10)
+            Flow.addEdge(static_cast<int>(2 + I), 1, toCap(-B));
+        }
+        for (unsigned SIdx : CandObj.Reqs)
           Flow.addEdge(static_cast<int>(2 + I),
                        static_cast<int>(ActiveSelNode[SIdx]), INF);
       }
@@ -647,12 +729,15 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
           ActiveMergedPairs.insert(CandPairIdx[ChosenCand[I]]);
         }
       }
-      double Obj = computeExactObjective(Inst, KeptCands);
-      if (Obj > Best.ExactObj + 1e-9 ||
-          (Pass == 0 && !KeptCands.empty() && Best.ChosenCands.empty() &&
-           Obj >= Best.ExactObj - 1e-9)) {
-        Best.ExactObj = Obj;
-        Best.ChosenCands = std::move(KeptCands);
+      if (coversAllNonSpec(KeptCands)) {
+        double Obj = computeExactObjective(Inst, KeptCands);
+        if (!Best.Valid || Obj > Best.ExactObj + 1e-9 ||
+            (Pass == 0 && !KeptCands.empty() && Best.ChosenCands.empty() &&
+             Obj >= Best.ExactObj - 1e-9)) {
+          Best.Valid = true;
+          Best.ExactObj = Obj;
+          Best.ChosenCands = std::move(KeptCands);
+        }
       }
       if (Pass == 1)
         break;
@@ -754,7 +839,9 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     return evaluateSkeletonExact(Skel);
   };
 
-  // General Primal Builder B: Bucketed Hungarian on x_bar + exact cycle removal
+  // General Primal Builder B: Bucketed Hungarian restricted to active vertices
+  // (AvgX > 1e-3) and skipping huge dense buckets (R*C > 4096, where O(|C|logN)
+  // NW already runs in <1ms) + exact cycle removal.
   auto extractHungarianPrimal =
       [&](const std::vector<double> &CandScores) -> PrimalSol {
     std::vector<unsigned> RawCands;
@@ -762,20 +849,45 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     std::vector<double> RawScore;
 
     for (const auto &B : Buckets) {
-      unsigned R = B.NodesL.size(), C = B.NodesR.size();
+      // Collect only active rows/cols with at least one positive candidate score
+      std::vector<unsigned> ActL, ActR;
+      std::unordered_map<unsigned, unsigned> LToRow, RToCol;
+      for (unsigned U : B.NodesL) {
+        for (unsigned PIdx : PairsOfL[U]) {
+          bool Pos = false;
+          for (unsigned CIdx : PairCands[PIdx])
+            if (CandScores[CIdx] > 1e-6) {
+              Pos = true;
+              break;
+            }
+          if (!Pos)
+            continue;
+          unsigned V = Pairs[PIdx].second;
+          if (!LToRow.count(U)) {
+            LToRow[U] = ActL.size();
+            ActL.push_back(U);
+          }
+          if (!RToCol.count(V)) {
+            RToCol[V] = ActR.size();
+            ActR.push_back(V);
+          }
+        }
+      }
+      unsigned R = ActL.size(), C = ActR.size();
       if (R == 0 || C == 0)
         continue;
+      if (static_cast<size_t>(R) * C > 4096)
+        continue; // Huge dense bucket: handled cleanly by O(|C|logNR) NW
+
       std::vector<double> W(static_cast<size_t>(R) * C, -1e9);
       std::vector<unsigned> BestC(static_cast<size_t>(R) * C, 0);
-      bool AnyPos = false;
-      for (unsigned I = 0; I < R; ++I) {
-        unsigned U = B.NodesL[I];
-        for (unsigned J = 0; J < C; ++J) {
-          unsigned V = B.NodesR[J];
-          auto It = PairToIdx.find(packPair(U, V));
-          if (It == PairToIdx.end())
+      for (unsigned U : ActL) {
+        unsigned I = LToRow[U];
+        for (unsigned PIdx : PairsOfL[U]) {
+          auto ItC = RToCol.find(Pairs[PIdx].second);
+          if (ItC == RToCol.end())
             continue;
-          unsigned PIdx = It->second;
+          unsigned J = ItC->second;
           double BS = -1e9;
           unsigned BC = PairCands[PIdx][0];
           for (unsigned CIdx : PairCands[PIdx]) {
@@ -784,19 +896,16 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
               BC = CIdx;
             }
           }
-          if (BS > 1e-9) {
+          if (BS > 1e-6) {
             W[static_cast<size_t>(I) * C + J] = BS;
             BestC[static_cast<size_t>(I) * C + J] = BC;
-            AnyPos = true;
           }
         }
       }
-      if (!AnyPos)
-        continue;
       auto BM = solveHungarian(R, C, W);
       for (const auto &P : BM) {
         size_t Cell = static_cast<size_t>(P.first) * C + P.second;
-        if (W[Cell] > 1e-9) {
+        if (W[Cell] > 1e-6) {
           unsigned CIdx = BestC[Cell];
           RawCands.push_back(CIdx);
           RawPairs.push_back(CandPairIdx[CIdx]);
@@ -828,12 +937,24 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
   };
 
   // 2. Initial feasible primal via universal NW on raw b(m)
+  //    (In branchless mode, prioritize covering all NonSpec pairs inside NW score)
   PrimalSol BestPrimal;
+  if (!Cfg.ForceNonSpec) {
+    BestPrimal.ExactObj = 0.0;
+    BestPrimal.Valid = true;
+  }
   {
     std::vector<double> InitScores(NumC, 0.0);
-    for (unsigned M = 0; M < NumC; ++M)
-      InitScores[M] = std::max(0.0, Inst.Cands[M].B);
-    BestPrimal = extractNWPrimal(InitScores);
+    for (unsigned M = 0; M < NumC; ++M) {
+      double Base = std::max(0.0, Inst.Cands[M].B);
+      if (Cfg.ForceNonSpec && NonSpecL[Inst.Cands[M].U] &&
+          NonSpecR[Inst.Cands[M].V])
+        Base += 10000.0;
+      InitScores[M] = Base;
+    }
+    PrimalSol InitNW = extractNWPrimal(InitScores);
+    if (InitNW.Valid && (!BestPrimal.Valid || InitNW.ExactObj > BestPrimal.ExactObj + 1e-9))
+      BestPrimal = std::move(InitNW);
   }
 
   // 3. Lagrangian Relaxation Main Loop (100% unpruned -> exact valid LagUB!)
@@ -897,7 +1018,13 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     return static_cast<int>(2 + PairCands[PIdx][0]);
   };
 
-  for (unsigned Iter = 0; Iter < Cfg.MaxIters; ++Iter) {
+  // Cap iterations on giant unrolled blocks (>20k cands) while keeping DualUB
+  // 100% mathematically valid and Certified strictly honest (DualUB-Primal<=1e-3)
+  const unsigned EffMaxIters =
+      (NumC > 20000) ? std::min(Cfg.MaxIters, 10u) : Cfg.MaxIters;
+  bool DivergedInfeasible = false;
+
+  for (unsigned Iter = 0; Iter < EffMaxIters; ++Iter) {
     ItersRun = Iter + 1;
 
     for (unsigned M = 0; M < NumC; ++M) {
@@ -952,25 +1079,14 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     int64_t MinCut = Flow.maxFlow(0, 1);
     auto InS = Flow.minCutSourceSide(0);
 
-    // Compute exact Lagrangian dual value directly in double precision from InS
-    // (guarantees zero integer-rounding drift on LagUB!)
-    double InnerExact = 0.0;
-    for (unsigned M = 0; M < NumC; ++M)
-      if (InS[2 + M])
-        InnerExact += ReducedB[M];
-    for (unsigned CI = 0; CI < NumComm; ++CI)
-      if (InS[CommBase + CI])
-        InnerExact -= Nu[CI];
-    for (unsigned SIdx = 0; SIdx < NumS; ++SIdx) {
-      int CNode = static_cast<int>(SelBase + SIdx);
-      int Target = (SelProdPair[SIdx] >= 0)
-                       ? prodNodeOf(static_cast<unsigned>(SelProdPair[SIdx]))
-                       : 1;
-      if (InS[CNode] && !InS[Target])
-        InnerExact -= Inst.Selects[SIdx].Sigma;
-    }
+    // Compute strictly valid upper bound on the unrounded inner maximization:
+    // Each of the (NumC + NumComm + NumS) weighted edges has rounding error
+    // <= 0.5 / SCALE, so max_x f(x) <= max_x f_rounded(x) + RoundSlack.
+    const double RoundSlack =
+        0.5 * static_cast<double>(NumC + NumComm + NumS) /
+        static_cast<double>(SCALE);
     double InnerScaled = static_cast<double>(TotalSrc - MinCut) / SCALE;
-    double InnerMax = std::max(InnerExact, InnerScaled);
+    double InnerMax = InnerScaled + RoundSlack;
 
     double DualConst = CycleConst;
     for (unsigned U = 0; U < NL; ++U)
@@ -1009,14 +1125,26 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
       }
     }
 
+    // Divergence guard for infeasible branchless equality + acyclicity (C2)
+    if (Cfg.ForceNonSpec && DualVal < -1e4) {
+      DivergedInfeasible = true;
+      break;
+    }
+
     // Check if dual iterate is already (C1) & (Comm) feasible
     bool C1Feas = true;
-    for (unsigned U = 0; U < NL && C1Feas; ++U)
+    for (unsigned U = 0; U < NL && C1Feas; ++U) {
       if (DegL[U] > 1)
         C1Feas = false;
-    for (unsigned V = 0; V < NR && C1Feas; ++V)
+      if (Cfg.ForceNonSpec && NonSpecL[U] && DegL[U] != 1)
+        C1Feas = false;
+    }
+    for (unsigned V = 0; V < NR && C1Feas; ++V) {
       if (DegR[V] > 1)
         C1Feas = false;
+      if (Cfg.ForceNonSpec && NonSpecR[V] && DegR[V] != 1)
+        C1Feas = false;
+    }
     bool CommFeas = true;
     for (unsigned CI = 0; CI < NumComm && CommFeas; ++CI) {
       unsigned PIdx = CommProdPairs[CI];
@@ -1033,7 +1161,8 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
       auto Cyc = findCyclePairs(DualPairs);
       if (Cyc.empty()) {
         double Obj = computeExactObjective(Inst, DualCands);
-        if (Obj > BestPrimal.ExactObj + 1e-7) {
+        if (!BestPrimal.Valid || Obj > BestPrimal.ExactObj + 1e-7) {
+          BestPrimal.Valid = true;
           BestPrimal.ExactObj = Obj;
           BestPrimal.ChosenCands = DualCands;
         }
@@ -1046,38 +1175,46 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     }
 
     // Periodic general primal recovery: x_bar-guided NW + Bucketed Hungarian
-    if (Iter == 0 || (Iter % 3 == 2) || Iter + 1 == Cfg.MaxIters) {
+    if (Iter == 0 || (Iter % 3 == 2) || Iter + 1 == EffMaxIters) {
       std::vector<double> XBarScore(NumC, 0.0);
       for (unsigned M = 0; M < NumC; ++M) {
         double Freq = 0.75 * AvgX[M] + 0.25 * (InS[2 + M] ? 1.0 : 0.0);
-        XBarScore[M] = Freq * (1.0 + std::max(0.0, Inst.Cands[M].B)) +
-                       0.02 * std::max(0.0, ReducedB[M]);
+        double Sc = Freq * (1.0 + std::max(0.0, Inst.Cands[M].B)) +
+                    0.02 * std::max(0.0, ReducedB[M]);
+        if (Cfg.ForceNonSpec && NonSpecL[Inst.Cands[M].U] &&
+            NonSpecR[Inst.Cands[M].V])
+          Sc += 10000.0;
+        XBarScore[M] = Sc;
       }
       PrimalSol NWR = extractNWPrimal(XBarScore);
-      if (NWR.ExactObj > BestPrimal.ExactObj + 1e-7)
+      if (NWR.Valid && (!BestPrimal.Valid || NWR.ExactObj > BestPrimal.ExactObj + 1e-7))
         BestPrimal = std::move(NWR);
       PrimalSol HGR = extractHungarianPrimal(XBarScore);
-      if (HGR.ExactObj > BestPrimal.ExactObj + 1e-7)
+      if (HGR.Valid && (!BestPrimal.Valid || HGR.ExactObj > BestPrimal.ExactObj + 1e-7))
         BestPrimal = std::move(HGR);
     }
 
-    if (BestPrimal.ExactObj >= BestDual - 1e-4)
+    if (BestPrimal.Valid && BestPrimal.ExactObj >= BestDual - 1e-4)
       break;
 
     // Camerini-Fratta-Maffioli Deflected Subgradient update
+    // Note: equality constraints (ForceNonSpec on NonSpec insts) have
+    // unconstrained multipliers Lambda/Mu in R (subgradient always active!).
     std::vector<double> GradL(NL, 0.0), GradR(NR, 0.0);
     std::vector<double> CommGrad(NumComm, 0.0);
     double DotGD = 0.0, NormD2 = 0.0;
     for (unsigned U = 0; U < NL; ++U) {
       double G = static_cast<double>(DegL[U] - 1);
-      if (G > 0.0 || Lambda[U] > 1e-10)
+      bool IsEq = Cfg.ForceNonSpec && NonSpecL[U];
+      if (IsEq || G > 0.0 || Lambda[U] > 1e-10)
         GradL[U] = G;
       DotGD += GradL[U] * DirL[U];
       NormD2 += DirL[U] * DirL[U];
     }
     for (unsigned V = 0; V < NR; ++V) {
       double H = static_cast<double>(DegR[V] - 1);
-      if (H > 0.0 || Mu[V] > 1e-10)
+      bool IsEq = Cfg.ForceNonSpec && NonSpecR[V];
+      if (IsEq || H > 0.0 || Mu[V] > 1e-10)
         GradR[V] = H;
       DotGD += GradR[V] * DirR[V];
       NormD2 += DirR[V] * DirR[V];
@@ -1130,23 +1267,44 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     if (Norm2 < 1e-10)
       break;
 
-    double Gap = std::max(0.05, DualVal - BestPrimal.ExactObj);
+    double TargetObj = BestPrimal.Valid ? BestPrimal.ExactObj : (DualVal - 20.0);
+    double Gap = std::max(0.05, DualVal - TargetObj);
     double Step = Rho * Gap / Norm2;
 
-    for (unsigned U = 0; U < NL; ++U)
-      Lambda[U] = std::max(0.0, Lambda[U] + Step * DirL[U]);
-    for (unsigned V = 0; V < NR; ++V)
-      Mu[V] = std::max(0.0, Mu[V] + Step * DirR[V]);
+    double MaxAbsMult = 0.0;
+    for (unsigned U = 0; U < NL; ++U) {
+      double NVal = Lambda[U] + Step * DirL[U];
+      Lambda[U] = (Cfg.ForceNonSpec && NonSpecL[U]) ? NVal : std::max(0.0, NVal);
+      MaxAbsMult = std::max(MaxAbsMult, std::abs(Lambda[U]));
+    }
+    for (unsigned V = 0; V < NR; ++V) {
+      double NVal = Mu[V] + Step * DirR[V];
+      Mu[V] = (Cfg.ForceNonSpec && NonSpecR[V]) ? NVal : std::max(0.0, NVal);
+      MaxAbsMult = std::max(MaxAbsMult, std::abs(Mu[V]));
+    }
     for (unsigned CI = 0; CI < NumComm; ++CI)
       Nu[CI] = std::max(0.0, Nu[CI] + Step * DirNu[CI]);
     for (size_t K = 0; K < CycleCuts.size(); ++K)
       CycleCuts[K].Gamma =
           std::max(0.0, CycleCuts[K].Gamma + Step * CycGrad[K]);
 
+    if (Cfg.ForceNonSpec && MaxAbsMult > 1e4) {
+      DivergedInfeasible = true;
+      break;
+    }
     if (Rho < 0.015)
       break;
   }
 
+  if (Cfg.ForceNonSpec && (!BestPrimal.Valid || DivergedInfeasible)) {
+    Out.Feasible = false;
+    Out.Certified = false;
+    Out.DualUB = BestDual;
+    Out.Iters = ItersRun;
+    return Out;
+  }
+
+  Out.Feasible = true;
   Out.ChosenCands = std::move(BestPrimal.ChosenCands);
   Out.Matching.reserve(Out.ChosenCands.size());
   for (unsigned CIdx : Out.ChosenCands)
@@ -1155,7 +1313,7 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
   Out.DualUB = std::max(BestDual, BestPrimal.ExactObj);
   Out.Iters = ItersRun;
   Out.CycCuts = static_cast<unsigned>(CycleCuts.size());
-  Out.Certified = true;
+  Out.Certified = (Out.DualUB - Out.PrimalObj <= 1e-3);
   return Out;
 }
 
@@ -1171,6 +1329,7 @@ struct LagrangianFlowConfig {
   double CostSelectUnit = 1.0;
   double SpecAlpha = 0.0;
   unsigned MaxIters = 50;
+  bool ForceNonSpec = false;
   bool AuditCert = false;
 };
 
@@ -1182,8 +1341,11 @@ AcyclicQAPResult solveLagrangianFlow(
     const BlockDDGT &DDGR, const DenseSet<PairKey> &MergePhiSeedSet,
     const DenseSet<ValPair> &FreeExtSelects, const LagrangianFlowConfig &Cfg,
     CanMatchFn &&canMatch, IsCommFn &&isComm2Op, InstBenFn &&getInstBen,
-    CoalesceFn &&getCoalesce, IsSpecFn &&canSpec, VGPRSlotsFn &&getVGPRSlots) {
+    CoalesceFn &&getCoalesce, IsSpecFn &&canSpec, VGPRSlotsFn &&getVGPRSlots,
+    bool *OutFeasible = nullptr) {
   AcyclicQAPResult Out;
+  if (OutFeasible)
+    *OutFeasible = false;
   const unsigned NL = DDGL.Insts.size();
   const unsigned NR = DDGR.Insts.size();
   if (NL == 0 || NR == 0)
@@ -1243,6 +1405,12 @@ AcyclicQAPResult solveLagrangianFlow(
   Inst.R = RightBB->getName().str();
   Inst.NL = NL;
   Inst.NR = NR;
+  Inst.NonSpecL.resize(NL, 0);
+  Inst.NonSpecR.resize(NR, 0);
+  for (unsigned U = 0; U < NL; ++U)
+    Inst.NonSpecL[U] = canSpec(DDGL.Insts[U]) ? 0 : 1;
+  for (unsigned V = 0; V < NR; ++V)
+    Inst.NonSpecR[V] = canSpec(DDGR.Insts[V]) ? 0 : 1;
 
   for (unsigned U = 0; U < NL; ++U)
     for (unsigned S : DDGL.Succs[U])
@@ -1329,8 +1497,11 @@ AcyclicQAPResult solveLagrangianFlow(
 
   darm_stage1::Stage1LagConfig SCfg;
   SCfg.MaxIters = Cfg.MaxIters;
+  SCfg.ForceNonSpec = Cfg.ForceNonSpec;
   SCfg.AuditCert = Cfg.AuditCert;
   auto Res = darm_stage1::solveStage1Lagrangian(Inst, SCfg);
+  if (OutFeasible)
+    *OutFeasible = Res.Feasible;
 
   if (Cfg.AuditCert) {
     double GapPct = (Res.DualUB > Res.PrimalObj && Res.DualUB > 1e-6)
@@ -1339,12 +1510,18 @@ AcyclicQAPResult solveLagrangianFlow(
     errs() << "LAG_CERT fn=" << Inst.Fn << " L=" << Inst.L << " R=" << Inst.R
            << " NL=" << NL << " NR=" << NR << " C=" << Inst.Cands.size()
            << " S=" << Inst.Selects.size() << " iters=" << Res.Iters
+           << " feas=" << (Res.Feasible ? 1 : 0)
+           << " cert=" << (Res.Certified ? 1 : 0)
+           << " bl=" << (Cfg.ForceNonSpec ? 1 : 0)
            << " primal=" << format("%.4f", Res.PrimalObj)
            << " dual=" << format("%.4f", Res.DualUB)
            << " gap_pct=" << format("%.2f", GapPct)
            << " cyc_cuts=" << Res.CycCuts
            << " merged=" << Res.Matching.size() << "\n";
   }
+
+  if (!Res.Feasible)
+    return Out;
 
   for (const auto &P : Res.Matching)
     Out.Matching.push_back({P.first, P.second});

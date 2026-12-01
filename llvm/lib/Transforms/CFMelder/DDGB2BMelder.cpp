@@ -203,8 +203,18 @@ static cl::opt<double> LagrangianSpecAlpha(
     cl::desc("SpecCost coefficient alpha_spec in LagrangianFlowMatcher"));
 
 static cl::opt<unsigned> LagrangianMaxIters(
-    "darm-lag-iters", cl::init(40), cl::Hidden,
+    "darm-lag-iters", cl::init(50), cl::Hidden,
     cl::desc("Max Polyak subgradient iterations in LagrangianFlowMatcher"));
+
+static cl::opt<bool> EnableBranchlessVariant(
+    "darm-enable-branchless-variant", cl::init(false), cl::Hidden,
+    cl::desc("Try Stage-1 branchless variant (=1 on non-spec insts) when "
+             "standard plan emits branch splits, selecting by Stage-2 NetGain"));
+
+static cl::opt<int> MaxBlockVGPRDelta(
+    "darm-max-block-vgpr-delta", cl::init(0), cl::Hidden,
+    cl::desc("If >0, reject B2B merges whose Stage-2 VGPR peak delta exceeds "
+             "this cap (used by kernel-level llc occupancy selector)"));
 
 } // namespace llvm
 
@@ -1413,7 +1423,19 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         JF << "{\"fn\":\"" << LeftBB->getParent()->getName().str()
            << "\",\"L\":\"" << LeftBB->getName().str() << "\",\"R\":\""
            << RightBB->getName().str() << "\",\"NL\":" << NL << ",\"NR\":" << NR
-           << ",\"edgesL\":[";
+           << ",\"nonSpecL\":[";
+        for (unsigned U = 0; U < NL; ++U) {
+          if (U > 0)
+            JF << ",";
+          JF << (canSafelySpeculate(DDGL.Insts[U]) ? 0 : 1);
+        }
+        JF << "],\"nonSpecR\":[";
+        for (unsigned V = 0; V < NR; ++V) {
+          if (V > 0)
+            JF << ",";
+          JF << (canSafelySpeculate(DDGR.Insts[V]) ? 0 : 1);
+        }
+        JF << "],\"edgesL\":[";
         bool First = true;
         for (unsigned U = 0; U < NL; ++U)
           for (unsigned S : DDGL.Succs[U]) {
@@ -1540,27 +1562,31 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         [&](Type *Ty) { return getVGPRSlots(Ty, DL); });
   }
 
-  DenseSet<PairKey> PreferredPairs(QAPRes.Matching.begin(),
-                                   QAPRes.Matching.end());
-  unsigned AuditChainsOk = QAPRes.AcyclicComponents;
-  unsigned AuditDeadlocks = 0;
-  std::string FinalAudit;
-  std::string *AuditOut = AuditDDGScheduler ? &FinalAudit : nullptr;
+  const B2BPlan PlanTemplate = Plan;
+  auto buildStage2Plan = [&](const darm_qap::AcyclicQAPResult &Stage1M,
+                             std::string &OutAuditStr,
+                             bool IsBranchlessChosen) -> B2BPlan {
+    B2BPlan Plan = PlanTemplate;
+    DenseSet<PairKey> PreferredPairs(Stage1M.Matching.begin(),
+                                     Stage1M.Matching.end());
+    unsigned AuditChainsOk = Stage1M.AcyclicComponents;
+    unsigned AuditDeadlocks = 0;
+    std::string *AuditOut = AuditDDGScheduler ? &OutAuditStr : nullptr;
 
-  // Stage 2: Direct Contracted-DAG Topological Scheduling on G / M*
-  // Because M* is provably acyclic by 3-color DFS, G / M* is guaranteed to be
-  // a DAG: Kahn's topological sort yields 0 deadlocks and 0 broken matches by
-  // construction, while minimizing live VGPRs and grouping BRANCH segments.
-  struct ContractNode {
-    enum KindT { CK_MERGE, CK_LEFT, CK_RIGHT } Kind;
-    unsigned IL = 0;
-    unsigned IR = 0;
-  };
-  SmallVector<ContractNode, 64> CNodes;
-  SmallVector<int, 64> NodeOfL(NL, -1), NodeOfR(NR, -1);
-  CNodes.reserve(NL + NR - QAPRes.Matching.size());
+    // Stage 2: Direct Contracted-DAG Topological Scheduling on G / M*
+    // Because M* is provably acyclic by 3-color DFS, G / M* is guaranteed to be
+    // a DAG: Kahn's topological sort yields 0 deadlocks and 0 broken matches by
+    // construction, while minimizing live VGPRs and grouping BRANCH segments.
+    struct ContractNode {
+      enum KindT { CK_MERGE, CK_LEFT, CK_RIGHT } Kind;
+      unsigned IL = 0;
+      unsigned IR = 0;
+    };
+    SmallVector<ContractNode, 64> CNodes;
+    SmallVector<int, 64> NodeOfL(NL, -1), NodeOfR(NR, -1);
+    CNodes.reserve(NL + NR - Stage1M.Matching.size());
 
-  for (const auto &P : QAPRes.Matching) {
+    for (const auto &P : Stage1M.Matching) {
     int Id = static_cast<int>(CNodes.size());
     CNodes.push_back({ContractNode::CK_MERGE, P.first, P.second});
     NodeOfL[P.first] = Id;
@@ -2753,13 +2779,16 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       raw_string_ostream OS(*AuditOut);
       OS << "AUDIT_DDG fn=" << LeftBB->getParent()->getName()
          << " algo="
-         << (UsedExternalILP
-                 ? "ilp-exact"
-                 : (EnableExactQAPOracle
-                        ? "qap-exact"
-                        : (UseLagrangianFlowMatcher
-                               ? "lag-flow"
-                               : (UseDualFlowMatcher ? "dualflow" : "qap-fw"))))
+         << (IsBranchlessChosen
+                 ? "lag-bl"
+                 : (UsedExternalILP
+                        ? "ilp-exact"
+                        : (EnableExactQAPOracle
+                               ? "qap-exact"
+                               : (UseLagrangianFlowMatcher
+                                      ? "lag-flow"
+                                      : (UseDualFlowMatcher ? "dualflow"
+                                                            : "qap-fw")))))
          << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
          << " NL=" << NL << " NR=" << NR
          << " merged=" << Plan.Cost.NumMerged
@@ -2781,6 +2810,59 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
          << " coal_br=" << CoalescibleBranchPairs
          << " unsunk_spec=" << UnsunkSpecBeforeBranch << "\n";
     }
+    }
+    return Plan;
+  };
+
+  std::string FinalAudit;
+  Plan = buildStage2Plan(QAPRes, FinalAudit, /*IsBranchlessChosen=*/false);
+
+  // Stage-1 Branchless Variant (=1 on non-speculatable instructions):
+  // If Standard produced branch splits (br_segs > 0), try the branchless
+  // variant and compare strictly by Stage-2 exact NetGain and br_segs!
+  unsigned StdBrSegs = Plan.Cost.NumBranch1Way + Plan.Cost.NumBranch2Way;
+  if (EnableBranchlessVariant && UseLagrangianFlowMatcher && !UsedExternalILP &&
+      !EnableExactQAPOracle && StdBrSegs > 0) {
+    darm_qap::LagrangianFlowConfig BLCfg;
+    BLCfg.CostSelectUnit = CostSelectUnit;
+    BLCfg.SpecAlpha = LagrangianSpecAlpha;
+    BLCfg.MaxIters = LagrangianMaxIters;
+    BLCfg.ForceNonSpec = true;
+    BLCfg.AuditCert = AuditLagrangianCert;
+    bool BLFeas = false;
+    auto BLRes = darm_qap::solveLagrangianFlow(
+        LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, BLCfg,
+        [&](Instruction *U, Instruction *V) {
+          return canMatchInstructions(U, V);
+        },
+        [&](const Instruction *I) { return isCommutativeBinOp(I); },
+        [&](const Instruction *I) { return getInstructionBenefit(I); },
+        [&](const Instruction *U, const Instruction *V) {
+          return getCoalescingBonus(U, V);
+        },
+        [&](const Instruction *I) { return canSafelySpeculate(I); },
+        [&](Type *Ty) { return getVGPRSlots(Ty, DL); }, &BLFeas);
+    if (BLFeas) {
+      std::string BLAudit;
+      B2BPlan BLPlan =
+          buildStage2Plan(BLRes, BLAudit, /*IsBranchlessChosen=*/true);
+      unsigned BLBrSegs =
+          BLPlan.Cost.NumBranch1Way + BLPlan.Cost.NumBranch2Way;
+      double StdNet = Plan.Cost.getNetGain();
+      double BLNet = BLPlan.Cost.getNetGain();
+      if (BLNet > StdNet + 1e-6 ||
+          (BLBrSegs < StdBrSegs && BLNet >= StdNet - 1e-6)) {
+        Plan = std::move(BLPlan);
+        FinalAudit = std::move(BLAudit);
+      }
+    }
+  }
+
+  // Optional VGPR-delta block cap (used by kernel-level llc occupancy selector
+  // to test skipping the highest VGPR-delta block cleanly without hacks)
+  if (MaxBlockVGPRDelta > 0 &&
+      (Plan.Cost.PeakVGPRNew - Plan.Cost.PeakVGPROrig) > MaxBlockVGPRDelta) {
+    Plan.Cost.RegPressureCost += 1e6;
   }
 
   if (DumpB2BPlan)
