@@ -186,6 +186,10 @@ static cl::opt<unsigned> ILPMaxCands(
     "darm-ilp-max-cands", cl::init(25000), cl::Hidden,
     cl::desc("Max candidate count |C| for ILP (larger blocks fall back to QAP-FW)"));
 
+static cl::opt<std::string> DumpStage1JSONDir(
+    "darm-dump-stage1-json-dir", cl::init(""), cl::Hidden,
+    cl::desc("Dump frozen Stage-1 JSON instances into this directory (without running external ILP)"));
+
 static cl::opt<bool> UseLagrangianFlowMatcher(
     "darm-use-lagrangian", cl::init(false), cl::Hidden,
     cl::desc("Use Route-1 Lagrangian Relaxation (Dinic s-t MinCut + Polyak subgradient)"));
@@ -1254,7 +1258,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   //          Acyclic-QAP (Frank-Wolfe / Exact B&B Oracle).
   darm_qap::AcyclicQAPResult QAPRes;
   bool UsedExternalILP = false;
-  if (!ExternalILPSolver.empty() && NL > 0 && NR > 0) {
+  if ((!ExternalILPSolver.empty() || !DumpStage1JSONDir.empty()) && NL > 0 &&
+      NR > 0) {
     auto isInlineConst = [](const Value *V) -> bool {
       if (auto *CI = dyn_cast<ConstantInt>(V)) {
         if (CI->getBitWidth() <= 64) {
@@ -1393,9 +1398,14 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       }
 
       static unsigned ILPCallSeq = 0;
+      unsigned Seq = ++ILPCallSeq;
       std::string Prefix = "/tmp/darm_ilp_" + std::to_string(getpid()) + "_" +
-                           std::to_string(++ILPCallSeq);
-      std::string InPath = Prefix + ".json";
+                           std::to_string(Seq);
+      std::string InPath =
+          !DumpStage1JSONDir.empty()
+              ? (DumpStage1JSONDir.getValue() + "/blk_" +
+                 std::to_string(getpid()) + "_" + std::to_string(Seq) + ".json")
+              : (Prefix + ".json");
       std::string OutPath = Prefix + ".out";
 
       {
@@ -1450,24 +1460,27 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         JF << "]}\n";
       }
 
-      std::string Cmd = ExternalILPSolver + " \"" + InPath + "\" \"" + OutPath +
-                        "\" \"" + ILPLogPath.getValue() + "\" " +
-                        std::to_string(ILPTimeLimit.getValue());
-      int RC = std::system(Cmd.c_str());
-      if (RC == 0) {
-        std::ifstream OF(OutPath);
-        double Obj = 0.0;
-        if (OF >> Obj) {
-          QAPRes.QAPObjective = Obj;
-          unsigned U, V;
-          while (OF >> U >> V)
-            QAPRes.Matching.push_back({U, V});
-          QAPRes.AcyclicComponents = QAPRes.Matching.size();
-          UsedExternalILP = true;
+      if (!ExternalILPSolver.empty()) {
+        std::string Cmd = ExternalILPSolver + " \"" + InPath + "\" \"" +
+                          OutPath + "\" \"" + ILPLogPath.getValue() + "\" " +
+                          std::to_string(ILPTimeLimit.getValue());
+        int RC = std::system(Cmd.c_str());
+        if (RC == 0) {
+          std::ifstream OF(OutPath);
+          double Obj = 0.0;
+          if (OF >> Obj) {
+            QAPRes.QAPObjective = Obj;
+            unsigned U, V;
+            while (OF >> U >> V)
+              QAPRes.Matching.push_back({U, V});
+            QAPRes.AcyclicComponents = QAPRes.Matching.size();
+            UsedExternalILP = true;
+          }
         }
+        if (DumpStage1JSONDir.empty())
+          std::remove(InPath.c_str());
+        std::remove(OutPath.c_str());
       }
-      std::remove(InPath.c_str());
-      std::remove(OutPath.c_str());
     }
   }
 
