@@ -916,60 +916,23 @@ AcyclicQAPResult solveIRCompleteMatching(
     }
   }
 
-  // Expand ChosenRawIds into CandNodes with Exact Dual-Orientation Commutative
-  // Nodes whenever both orientations are non-degenerate!
-  struct CandNode {
+  // Phase 3 Primal: K_3-free Degree-<=2 QPBO for near-100% 1st-flow integrality
+  struct PrimalCand {
     unsigned IL, IR;
-    bool Swap;
     double BaseGain, Rank;
   };
-  SmallVector<CandNode, 128> Cands;
-  DenseMap<PairKey, SmallVector<unsigned, 2>> ProdCands;
-
+  SmallVector<PrimalCand, 128> PCands;
+  DenseMap<PairKey, unsigned> PCandIdx;
   for (unsigned RawId : ChosenRawIds) {
     const auto &RC = RawCands[RawId];
-    Instruction *U = DDGL.Insts[RC.IL], *V = DDGR.Insts[RC.IR];
+    if (PCandIdx.count({RC.IL, RC.IR}))
+      continue;
     double R = std::max(OptUB[RawId], RankScore[RawId]);
-    bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
-    auto standaloneCost = [&](bool Swap) -> double {
-      double C = 0.0;
-      forEachOpPair(U, V, Swap, [&](Value *OpL, Value *OpR, bool Ident) {
-        if (!Ident && !FreeExtSelects.count({OpL, OpR}))
-          C += pairSelectCost(OpL, OpR);
-      });
-      return C;
-    };
-    if (!Comm2 || U->getOperand(0) == U->getOperand(1) ||
-        V->getOperand(0) == V->getOperand(1)) {
-      unsigned Idx = Cands.size();
-      Cands.push_back({RC.IL, RC.IR, false, RC.BaseGain, R});
-      ProdCands[{RC.IL, RC.IR}].push_back(Idx);
-    } else {
-      double C0 = standaloneCost(false), C1 = standaloneCost(true);
-      if (C0 <= 1e-9) {
-        unsigned Idx = Cands.size();
-        Cands.push_back({RC.IL, RC.IR, false, RC.BaseGain, R});
-        ProdCands[{RC.IL, RC.IR}].push_back(Idx);
-      } else if (C1 <= 1e-9) {
-        unsigned Idx = Cands.size();
-        Cands.push_back({RC.IL, RC.IR, true, RC.BaseGain, R});
-        ProdCands[{RC.IL, RC.IR}].push_back(Idx);
-      } else {
-        // Exact Dual-Orientation Nodes (Swap=false and Swap=true)
-        unsigned Idx0 = Cands.size();
-        Cands.push_back({RC.IL, RC.IR, false, RC.BaseGain, R});
-        unsigned Idx1 = Cands.size();
-        Cands.push_back({RC.IL, RC.IR, true, RC.BaseGain, R - 1e-4});
-        ProdCands[{RC.IL, RC.IR}].push_back(Idx0);
-        ProdCands[{RC.IL, RC.IR}].push_back(Idx1);
-      }
-    }
+    PCandIdx[{RC.IL, RC.IR}] = PCands.size();
+    PCands.push_back({RC.IL, RC.IR, RC.BaseGain, R});
   }
 
-  const unsigned K = Cands.size();
-  double RoofUB = 1e18;
-  bool AllSelectedAcyclic = true;
-
+  const unsigned K = PCands.size();
   if (K > 0) {
     constexpr double HALF_SCALE = 100000.0;
     constexpr int64_t INF_CAP = 100000000000LL;
@@ -981,12 +944,11 @@ AcyclicQAPResult solveIRCompleteMatching(
 
     QPBODinicFlow Flow(K);
     const int Src = 0, Snk = 1;
-    int64_t TotalPosCap = 0, ConstCapOffset = 0;
 
     SmallVector<SmallVector<unsigned, 6>, 64> ByL(NL), ByR(NR);
     for (unsigned I = 0; I < K; ++I) {
-      ByL[Cands[I].IL].push_back(I);
-      ByR[Cands[I].IR].push_back(I);
+      ByL[PCands[I].IL].push_back(I);
+      ByR[PCands[I].IR].push_back(I);
     }
     DenseSet<PairKey> AddedConflict;
     auto addConflict = [&](unsigned A, unsigned B) {
@@ -1006,17 +968,28 @@ AcyclicQAPResult solveIRCompleteMatching(
         for (unsigned B = A + 1; B < ByR[IR].size(); ++B)
           addConflict(ByR[IR][A], ByR[IR][B]);
 
-    if (HasReachBits && K <= 800) {
+    if (HasReachBits && K <= 600) {
       for (unsigned I = 0; I < K; ++I) {
-        unsigned UI = Cands[I].IL, VI = Cands[I].IR;
+        unsigned UI = PCands[I].IL, VI = PCands[I].IR;
         for (unsigned J = I + 1; J < K; ++J) {
-          unsigned UJ = Cands[J].IL, VJ = Cands[J].IR;
+          unsigned UJ = PCands[J].IL, VJ = PCands[J].IR;
           if (UI == UJ || VI == VJ)
             continue;
           if (pairs2Cycle(UI, VI, UJ, VJ))
             addConflict(I, J);
         }
       }
+    }
+
+    DenseMap<ValPair, unsigned> CandOpFreq;
+    for (unsigned I = 0; I < K; ++I) {
+      Instruction *U = DDGL.Insts[PCands[I].IL], *V = DDGR.Insts[PCands[I].IR];
+      bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
+      for (unsigned O = 0; O < (Comm2 ? 2u : 1u); ++O)
+        forEachOpPair(U, V, O == 1, [&](Value *OpL, Value *OpR, bool Ident) {
+          if (!Ident)
+            CandOpFreq[{OpL, OpR}]++;
+        });
     }
 
     struct ValGroup {
@@ -1027,28 +1000,56 @@ AcyclicQAPResult solveIRCompleteMatching(
     SmallVector<ValPair, 128> ValOrder;
 
     for (unsigned I = 0; I < K; ++I) {
-      double W = Cands[I].BaseGain;
+      double W = PCands[I].BaseGain;
       int64_t HCap = toHalfCap(std::abs(W));
-      if (W >= 0.0) {
+      if (W >= 0.0)
         Flow.addSymEdge(Src, posN(I), HCap);
-        TotalPosCap += HCap;
-      } else {
+      else
         Flow.addSymEdge(posN(I), Snk, HCap);
-      }
 
-      Instruction *U = DDGL.Insts[Cands[I].IL], *V = DDGR.Insts[Cands[I].IR];
-      forEachOpPair(U, V, Cands[I].Swap,
-                    [&](Value *OpL, Value *OpR, bool Ident) {
-                      if (Ident || FreeExtSelects.count({OpL, OpR}))
-                        return;
-                      auto It = ValMap.find({OpL, OpR});
-                      if (It == ValMap.end()) {
-                        ValOrder.push_back({OpL, OpR});
-                        ValMap[{OpL, OpR}] = {pairSelectCost(OpL, OpR), {I}};
-                      } else {
-                        It->second.Users.push_back(I);
-                      }
-                    });
+      Instruction *U = DDGL.Insts[PCands[I].IL], *V = DDGR.Insts[PCands[I].IR];
+      bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
+      auto orientScore = [&](bool Swap) -> double {
+        double S = 0.0;
+        SmallVector<unsigned, 4> CL, CR;
+        forEachOpPair(U, V, Swap, [&](Value *OpL, Value *OpR, bool Ident) {
+          double SC = pairSelectCost(OpL, OpR);
+          double BaseSC = baseSelectCost(OpL);
+          if (Ident || FreeExtSelects.count({OpL, OpR})) {
+            S += BaseSC;
+            return;
+          }
+          if (isInBlock(OpL, LeftBB) && isInBlock(OpR, RightBB)) {
+            unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
+            unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
+            auto It = PCandIdx.find({DL, DR});
+            if (It != PCandIdx.end() &&
+                std::find(CL.begin(), CL.end(), DL) == CL.end() &&
+                std::find(CR.begin(), CR.end(), DR) == CR.end()) {
+              CL.push_back(DL);
+              CR.push_back(DR);
+              double PosR = std::max(0.0, PCands[It->second].Rank);
+              S += 0.90 * SC + 0.20 * SC * (PosR / (PosR + 10.0));
+              return;
+            }
+          }
+          if (CandOpFreq.lookup({OpL, OpR}) > 1)
+            S += 0.45 * SC;
+        });
+        return S;
+      };
+      bool Swap = Comm2 && (orientScore(true) > orientScore(false) + 1e-9);
+      forEachOpPair(U, V, Swap, [&](Value *OpL, Value *OpR, bool Ident) {
+        if (Ident || FreeExtSelects.count({OpL, OpR}))
+          return;
+        auto It = ValMap.find({OpL, OpR});
+        if (It == ValMap.end()) {
+          ValOrder.push_back({OpL, OpR});
+          ValMap[{OpL, OpR}] = {pairSelectCost(OpL, OpR), {I}};
+        } else {
+          It->second.Users.push_back(I);
+        }
+      });
     }
 
     for (const ValPair &VP : ValOrder) {
@@ -1056,82 +1057,52 @@ AcyclicQAPResult solveIRCompleteMatching(
       int64_t HCap = toHalfCap(VG.Cost);
       if (HCap <= 0)
         continue;
-      const SmallVector<unsigned, 2> *Prods = nullptr;
+      int Prod = -1;
       if (isInBlock(VP.first, LeftBB) && isInBlock(VP.second, RightBB)) {
         auto It =
-            ProdCands.find({DDGL.InstToIdx.lookup(cast<Instruction>(VP.first)),
-                            DDGR.InstToIdx.lookup(cast<Instruction>(VP.second))});
-        if (It != ProdCands.end() && !It->second.empty())
-          Prods = &It->second;
+            PCandIdx.find({DDGL.InstToIdx.lookup(cast<Instruction>(VP.first)),
+                           DDGR.InstToIdx.lookup(cast<Instruction>(VP.second))});
+        if (It != PCandIdx.end())
+          Prod = static_cast<int>(It->second);
       }
-
-      if (!Prods) {
+      if (Prod < 0) {
         auto Z = Flow.addDualNodePair();
         Flow.addSymEdge(Z.first, Snk, HCap);
         for (unsigned UIdx : VG.Users)
           Flow.addSymEdge(posN(UIdx), Z.first, INF_CAP);
-      } else if (Prods->size() == 1) {
-        unsigned P0 = (*Prods)[0];
-        if (VG.Users.size() == 1) {
-          if (VG.Users[0] != P0)
-            Flow.addSymEdge(posN(VG.Users[0]), posN(P0), HCap);
-        } else {
-          auto Z = Flow.addDualNodePair();
-          Flow.addSymEdge(Z.first, posN(P0), HCap);
-          for (unsigned UIdx : VG.Users)
-            if (UIdx != P0)
-              Flow.addSymEdge(posN(UIdx), Z.first, INF_CAP);
-        }
+      } else if (VG.Users.size() == 1) {
+        if (VG.Users[0] != static_cast<unsigned>(Prod))
+          Flow.addSymEdge(posN(VG.Users[0]), posN(Prod), HCap);
       } else {
-        // Exact quadratic identity for 2 mutually-exclusive orientation nodes
-        // {P0, P1}: w * z * (1 - p0 - p1) = w*z*(1 - p0) + w*z*(1 - p1) - w*z.
-        unsigned P0 = (*Prods)[0], P1 = (*Prods)[1];
-        if (VG.Users.size() == 1) {
-          unsigned UIdx = VG.Users[0];
-          if (UIdx != P0 && UIdx != P1) {
-            Flow.addSymEdge(Src, posN(UIdx), HCap);
-            TotalPosCap += HCap;
-            ConstCapOffset += HCap;
-            Flow.addSymEdge(posN(UIdx), posN(P0), HCap);
-            Flow.addSymEdge(posN(UIdx), posN(P1), HCap);
-          }
-        } else {
-          auto Z = Flow.addDualNodePair();
-          Flow.addSymEdge(Src, Z.first, HCap);
-          TotalPosCap += HCap;
-          ConstCapOffset += HCap;
-          Flow.addSymEdge(Z.first, posN(P0), HCap);
-          Flow.addSymEdge(Z.first, posN(P1), HCap);
-          for (unsigned UIdx : VG.Users)
-            if (UIdx != P0 && UIdx != P1)
-              Flow.addSymEdge(posN(UIdx), Z.first, INF_CAP);
-        }
+        auto Z = Flow.addDualNodePair();
+        Flow.addSymEdge(Z.first, posN(Prod), HCap);
+        for (unsigned UIdx : VG.Users)
+          if (UIdx != static_cast<unsigned>(Prod))
+            Flow.addSymEdge(posN(UIdx), Z.first, INF_CAP);
       }
     }
 
-    int64_t InitCut = Flow.maxFlow(Src, Snk);
-    RoofUB = static_cast<double>(TotalPosCap - ConstCapOffset - InitCut) /
-             HALF_SCALE;
-
+    Flow.maxFlow(Src, Snk);
     Flow.symmetrizeResidual();
     SmallVector<int8_t, 128> Val;
     Flow.extractQPBOPersistencies(Src, Snk, K, Val);
 
     auto hasConflictPair = [&](unsigned A, unsigned B) -> bool {
-      if (A == B || Cands[A].IL == Cands[B].IL || Cands[A].IR == Cands[B].IR)
+      if (A == B || PCands[A].IL == PCands[B].IL ||
+          PCands[A].IR == PCands[B].IR)
         return true;
       if (A > B)
         std::swap(A, B);
       return AddedConflict.count({A, B}) > 0;
     };
 
-    if (K <= 450) {
+    if (K <= 400) {
       for (unsigned ProbeStep = 0; ProbeStep < 8; ++ProbeStep) {
         int Pivot = -1;
         double BestR = -1e18;
         for (unsigned I = 0; I < K; ++I)
-          if (Val[I] == -1 && Cands[I].Rank > BestR) {
-            BestR = Cands[I].Rank;
+          if (Val[I] == -1 && PCands[I].Rank > BestR) {
+            BestR = PCands[I].Rank;
             Pivot = static_cast<int>(I);
           }
         if (Pivot < 0)
@@ -1146,7 +1117,7 @@ AcyclicQAPResult solveIRCompleteMatching(
         int64_t Delta0 = Probe0.maxFlow(Src, Snk);
 
         bool PickOne =
-            (Delta1 < Delta0) || (Delta1 == Delta0 && Cands[Pivot].Rank > 0.0);
+            (Delta1 < Delta0) || (Delta1 == Delta0 && PCands[Pivot].Rank > 0.0);
         Flow = PickOne ? std::move(Probe1) : std::move(Probe0);
         Flow.symmetrizeResidual();
         SmallVector<int8_t, 128> NextVal;
@@ -1165,20 +1136,20 @@ AcyclicQAPResult solveIRCompleteMatching(
         Undec.push_back(I);
     if (!Undec.empty()) {
       std::sort(Undec.begin(), Undec.end(), [&](unsigned A, unsigned B) {
-        return (std::abs(Cands[A].Rank - Cands[B].Rank) > 1e-9)
-                   ? (Cands[A].Rank > Cands[B].Rank)
+        return (std::abs(PCands[A].Rank - PCands[B].Rank) > 1e-9)
+                   ? (PCands[A].Rank > PCands[B].Rank)
                    : (A < B);
       });
       for (unsigned Idx : Undec) {
-        if (Cands[Idx].Rank <= 0.0) {
+        if (PCands[Idx].Rank <= 0.0) {
           Val[Idx] = 0;
           continue;
         }
         bool Clash = false;
-        for (unsigned J : ByL[Cands[Idx].IL])
+        for (unsigned J : ByL[PCands[Idx].IL])
           if (Val[J] == 1)
             Clash = true;
-        for (unsigned J : ByR[Cands[Idx].IR])
+        for (unsigned J : ByR[PCands[Idx].IR])
           if (Val[J] == 1)
             Clash = true;
         if (!Clash)
@@ -1194,7 +1165,7 @@ AcyclicQAPResult solveIRCompleteMatching(
       if (Val[I] == 1)
         SelIdx.push_back(I);
     std::sort(SelIdx.begin(), SelIdx.end(), [&](unsigned A, unsigned B) {
-      return Cands[A].Rank > Cands[B].Rank;
+      return PCands[A].Rank > PCands[B].Rank;
     });
 
     SmallVector<int, 32> PartnerL(NL, -1), PartnerR(NR, -1);
@@ -1271,7 +1242,7 @@ AcyclicQAPResult solveIRCompleteMatching(
 
     SmallVector<PairKey, 64> M0, UniqueSel;
     for (unsigned Idx : SelIdx) {
-      unsigned UL = Cands[Idx].IL, VR = Cands[Idx].IR;
+      unsigned UL = PCands[Idx].IL, VR = PCands[Idx].IR;
       if (PartnerL[UL] < 0 && PartnerR[VR] < 0) {
         PartnerL[UL] = static_cast<int>(VR);
         PartnerR[VR] = static_cast<int>(UL);
@@ -1281,12 +1252,106 @@ AcyclicQAPResult solveIRCompleteMatching(
     if (!UniqueSel.empty() && isContractedAcyclic()) {
       M0 = std::move(UniqueSel);
     } else {
-      AllSelectedAcyclic = false;
       std::fill(PartnerL.begin(), PartnerL.end(), -1);
       std::fill(PartnerR.begin(), PartnerR.end(), -1);
       for (const auto &P : UniqueSel)
         if (!createsCycle(P.first, P.second))
           M0.push_back(P);
+    }
+
+    // Topological recovery of free candidates unlocked by commutative swap
+    if (!M0.empty()) {
+      DenseSet<ValPair> NeededByM0 = FreeExtSelects;
+      auto recordM0Ops = [&](unsigned UL, unsigned VR) {
+        Instruction *U = DDGL.Insts[UL], *V = DDGR.Insts[VR];
+        bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
+        auto penOf = [&](bool Swap) -> double {
+          double P = 0.0;
+          forEachOpPair(U, V, Swap, [&](Value *OpL, Value *OpR, bool Ident) {
+            if (Ident || NeededByM0.count({OpL, OpR}))
+              return;
+            if (isInBlock(OpL, LeftBB) && isInBlock(OpR, RightBB)) {
+              unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
+              unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
+              if (PartnerL[DL] == static_cast<int>(DR))
+                return;
+            }
+            P += pairSelectCost(OpL, OpR);
+          });
+          return P;
+        };
+        bool BestSwap = Comm2 && (penOf(true) + 1e-9 < penOf(false));
+        forEachOpPair(U, V, BestSwap, [&](Value *OpL, Value *OpR, bool Ident) {
+          if (!Ident)
+            NeededByM0.insert({OpL, OpR});
+        });
+      };
+      for (const auto &P : M0)
+        recordM0Ops(P.first, P.second);
+
+      SmallVector<PairKey, 16> Extra;
+      DenseSet<ValPair> BaseNeeded = NeededByM0;
+      for (unsigned UL = 0; UL < NL; ++UL) {
+        if (PartnerL[UL] >= 0 || ByL[UL].empty())
+          continue;
+        int BestCand = -1;
+        double BestGain = 1e-6;
+        for (unsigned CIdx : ByL[UL]) {
+          unsigned VR = PCands[CIdx].IR;
+          if (PartnerR[VR] >= 0)
+            continue;
+          Instruction *U = DDGL.Insts[UL], *V = DDGR.Insts[VR];
+          bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
+          double BestPen = 1e18;
+          for (unsigned O = 0; O < (Comm2 ? 2u : 1u); ++O) {
+            double P = 0.0;
+            forEachOpPair(
+                U, V, O == 1, [&](Value *OpL, Value *OpR, bool Ident) {
+                  if (Ident || NeededByM0.count({OpL, OpR}))
+                    return;
+                  if (isInBlock(OpL, LeftBB) && isInBlock(OpR, RightBB)) {
+                    unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(OpL));
+                    unsigned DR = DDGR.InstToIdx.lookup(cast<Instruction>(OpR));
+                    if (PartnerL[DL] == static_cast<int>(DR))
+                      return;
+                  }
+                  P += pairSelectCost(OpL, OpR);
+                });
+            BestPen = std::min(BestPen, P);
+          }
+          double DownSav = NeededByM0.count({U, V}) ? baseSelectCost(U) : 0.0;
+          double Net = PCands[CIdx].BaseGain + DownSav - BestPen;
+          if (Net > BestGain + 1e-9 ||
+              (std::abs(Net - BestGain) <= 1e-9 && BestCand >= 0 &&
+               PCands[CIdx].Rank > PCands[BestCand].Rank)) {
+            BestGain = Net;
+            BestCand = static_cast<int>(CIdx);
+          }
+        }
+        if (BestCand >= 0) {
+          unsigned VR = PCands[BestCand].IR;
+          PartnerL[UL] = static_cast<int>(VR);
+          PartnerR[VR] = static_cast<int>(UL);
+          Extra.push_back({UL, VR});
+          recordM0Ops(UL, VR);
+        }
+      }
+      if (!Extra.empty()) {
+        if (isContractedAcyclic()) {
+          M0.append(Extra.begin(), Extra.end());
+        } else {
+          for (const auto &EP : Extra) {
+            PartnerL[EP.first] = -1;
+            PartnerR[EP.second] = -1;
+          }
+          NeededByM0 = std::move(BaseNeeded);
+          for (const auto &EP : Extra)
+            if (!createsCycle(EP.first, EP.second)) {
+              M0.push_back(EP);
+              recordM0Ops(EP.first, EP.second);
+            }
+        }
+      }
     }
 
     if (!M0.empty()) {
@@ -1391,25 +1456,24 @@ AcyclicQAPResult solveIRCompleteMatching(
     Out.Matching.clear();
 
   //===--------------------------------------------------------------------===//
-  // 4. Complete Roof-Duality Certificate + Zero-Alloc Conflict-Pruned BnB
+  // 4. Complete Dual-Orientation Roof-Duality Certificate + Zero-Alloc BnB
   //===--------------------------------------------------------------------===//
-  if (UseCompleteSoundInQPBO && AllSelectedAcyclic &&
-      RoofUB <= BestModelObj + 1e-3) {
-    if (OutStats)
-      OutStats->CertifiedRoof++;
-    return finishWithOracle();
-  }
-
   if (!IsCompleteRegime || Cfg.CompleteNodeBudget == 0) {
     if (OutStats)
       OutStats->HeuristicLarge++;
     return finishWithOracle();
   }
 
-  // Fast global Roof-Duality UB check over the ENTIRE SoundIds set (even when
-  // MaxSoundDeg > 2): certifies optimality in 1 single flow when gap == 0!
-  if (!UseCompleteSoundInQPBO && SoundIds.size() <= 300) {
-    SmallVector<CandNode, 128> FCands;
+  // Exact global Roof-Duality UB over ALL SoundIds with Dual-Orientation Nodes:
+  // In doubled G_{2V}, each symmetric edge pair contributes 2*HC when cut, so
+  // FullRoofUB = (2*FPos - 2*FOff - FCut) / (2.0 * HSCALE).
+  if (SoundIds.size() <= 300) {
+    struct DualCandNode {
+      unsigned IL, IR;
+      bool Swap;
+      double BaseGain, Rank;
+    };
+    SmallVector<DualCandNode, 128> FCands;
     DenseMap<PairKey, SmallVector<unsigned, 2>> FProd;
     for (unsigned RawId : SoundIds) {
       const auto &RC = RawCands[RawId];
@@ -1439,15 +1503,18 @@ AcyclicQAPResult solveIRCompleteMatching(
     }
     const unsigned FK = FCands.size();
     if (FK <= 500) {
-      constexpr double HSCALE = 100000.0;
-      constexpr int64_t ICAP = 100000000000LL;
-      auto toHC = [](double W) {
-        return static_cast<int64_t>(std::llround(W * HSCALE));
+      constexpr double HSCALE = 1000000.0;
+      constexpr int64_t ICAP = 1000000000000LL;
+      auto toCeilHC = [](double W) {
+        return static_cast<int64_t>(std::ceil(W * HSCALE));
+      };
+      auto toFloorHC = [](double W) {
+        return static_cast<int64_t>(std::floor(W * HSCALE));
       };
       auto pN = [](unsigned I) { return 2 + static_cast<int>(2 * I); };
       auto nN = [](unsigned I) { return 3 + static_cast<int>(2 * I); };
       QPBODinicFlow FFlow(FK);
-      int64_t FPos = 0, FOff = 0;
+      int64_t FPos = 0;
       SmallVector<SmallVector<unsigned, 6>, 64> FByL(NL), FByR(NR);
       for (unsigned I = 0; I < FK; ++I) {
         FByL[FCands[I].IL].push_back(I);
@@ -1484,11 +1551,12 @@ AcyclicQAPResult solveIRCompleteMatching(
       DenseMap<ValPair, FVG> FVMap;
       SmallVector<ValPair, 128> FVOrd;
       for (unsigned I = 0; I < FK; ++I) {
-        int64_t HC = toHC(std::abs(FCands[I].BaseGain));
         if (FCands[I].BaseGain >= 0.0) {
+          int64_t HC = toCeilHC(FCands[I].BaseGain);
           FFlow.addSymEdge(0, pN(I), HC);
           FPos += HC;
         } else {
+          int64_t HC = toFloorHC(-FCands[I].BaseGain);
           FFlow.addSymEdge(pN(I), 1, HC);
         }
         forEachOpPair(DDGL.Insts[FCands[I].IL], DDGR.Insts[FCands[I].IR],
@@ -1506,7 +1574,7 @@ AcyclicQAPResult solveIRCompleteMatching(
       }
       for (const ValPair &VP : FVOrd) {
         const auto &VG = FVMap[VP];
-        int64_t HC = toHC(VG.Cost);
+        int64_t HC = toFloorHC(VG.Cost);
         if (HC <= 0)
           continue;
         const SmallVector<unsigned, 2> *Pr = nullptr;
@@ -1541,7 +1609,6 @@ AcyclicQAPResult solveIRCompleteMatching(
             if (U0 != P0 && U0 != P1) {
               FFlow.addSymEdge(0, pN(U0), HC);
               FPos += HC;
-              FOff += HC;
               FFlow.addSymEdge(pN(U0), pN(P0), HC);
               FFlow.addSymEdge(pN(U0), pN(P1), HC);
             }
@@ -1549,7 +1616,6 @@ AcyclicQAPResult solveIRCompleteMatching(
             auto Z = FFlow.addDualNodePair();
             FFlow.addSymEdge(0, Z.first, HC);
             FPos += HC;
-            FOff += HC;
             FFlow.addSymEdge(Z.first, pN(P0), HC);
             FFlow.addSymEdge(Z.first, pN(P1), HC);
             for (unsigned U0 : VG.Users)
@@ -1559,8 +1625,9 @@ AcyclicQAPResult solveIRCompleteMatching(
         }
       }
       int64_t FCut = FFlow.maxFlow(0, 1);
-      double FullRoofUB = static_cast<double>(FPos - FOff - FCut) / HSCALE;
-      if (FullRoofUB <= BestModelObj + 1e-3) {
+      double FullRoofUB =
+          static_cast<double>(2 * FPos - FCut) / (2.0 * HSCALE);
+      if (FullRoofUB <= BestModelObj + 1e-5) {
         if (OutStats)
           OutStats->CertifiedRoof++;
         return finishWithOracle();
