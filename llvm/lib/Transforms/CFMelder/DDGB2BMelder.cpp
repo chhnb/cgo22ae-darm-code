@@ -1,5 +1,6 @@
 #include "DDGB2BMelder.h"
 #include "AcyclicQAPMatcher.h"
+#include "DualFlowMatcher.h"
 #include "CFMelderUtils.h"
 #include "InstructionMatch.h"
 #include "llvm/ADT/DenseSet.h"
@@ -152,6 +153,14 @@ static cl::opt<unsigned> ExactQAPNodeBudget(
 static cl::opt<bool> AuditExactQAPOracle(
     "darm-qap-exact-audit", cl::init(false), cl::Hidden,
     cl::desc("Emit ORACLE_EXACT optimality-gap certificates per block pair"));
+
+static cl::opt<bool> UseDualFlowMatcher(
+    "darm-use-dualflow", cl::init(true), cl::Hidden,
+    cl::desc("Use Dual-Flow (Alignment + Directed Dinic s-t Min-Cut) matcher"));
+
+static cl::opt<bool> DumpDualFlowGraph(
+    "darm-flow-dump", cl::init(false), cl::Hidden,
+    cl::desc("Dump directed s-t Min-Cut flow graph and cut decisions"));
 
 } // namespace llvm
 
@@ -1200,26 +1209,44 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     }
   }
 
-  // Stage 1: Global Acyclic-QAP Matching (Frank-Wolfe + Submodular Select-Caching,
-  //          with optional -darm-qap-exact Branch-and-Bound Oracle).
-  darm_qap::AcyclicQAPConfig QAPCfg;
-  QAPCfg.CostSelectUnit = CostSelectUnit;
-  QAPCfg.RunExactBnB = EnableExactQAPOracle;
-  QAPCfg.ExactMaxInsts = ExactQAPMaxInsts;
-  QAPCfg.ExactNodeBudget = ExactQAPNodeBudget;
-  QAPCfg.AuditExact = AuditExactQAPOracle;
+  // Stage 1: Global B2B Matching — Dual-Flow (Alignment + Directed Dinic s-t
+  //          Min-Cut) or Acyclic-QAP (Frank-Wolfe / Exact B&B Oracle).
+  darm_qap::AcyclicQAPResult QAPRes;
+  if (UseDualFlowMatcher && !EnableExactQAPOracle) {
+    darm_qap::DualFlowConfig DFCfg;
+    DFCfg.CostSelectUnit = CostSelectUnit;
+    DFCfg.DumpFlowGraph = DumpDualFlowGraph;
+    QAPRes = darm_qap::solveDualFlowMinCut(
+        LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, DFCfg,
+        [&](Instruction *U, Instruction *V) {
+          return canMatchInstructions(U, V);
+        },
+        [&](const Instruction *I) { return isCommutativeBinOp(I); },
+        [&](const Instruction *I) { return getInstructionBenefit(I); },
+        [&](const Instruction *U, const Instruction *V) {
+          return getCoalescingBonus(U, V);
+        },
+        [&](Type *Ty) { return getVGPRSlots(Ty, DL); });
+  } else {
+    darm_qap::AcyclicQAPConfig QAPCfg;
+    QAPCfg.CostSelectUnit = CostSelectUnit;
+    QAPCfg.RunExactBnB = EnableExactQAPOracle;
+    QAPCfg.ExactMaxInsts = ExactQAPMaxInsts;
+    QAPCfg.ExactNodeBudget = ExactQAPNodeBudget;
+    QAPCfg.AuditExact = AuditExactQAPOracle;
 
-  auto QAPRes = darm_qap::solveAcyclicQAP(
-      LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, QAPCfg,
-      [&](Instruction *U, Instruction *V) {
-        return canMatchInstructions(U, V);
-      },
-      [&](const Instruction *I) { return isCommutativeBinOp(I); },
-      [&](const Instruction *I) { return getInstructionBenefit(I); },
-      [&](const Instruction *U, const Instruction *V) {
-        return getCoalescingBonus(U, V);
-      },
-      [&](Type *Ty) { return getVGPRSlots(Ty, DL); });
+    QAPRes = darm_qap::solveAcyclicQAP(
+        LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, QAPCfg,
+        [&](Instruction *U, Instruction *V) {
+          return canMatchInstructions(U, V);
+        },
+        [&](const Instruction *I) { return isCommutativeBinOp(I); },
+        [&](const Instruction *I) { return getInstructionBenefit(I); },
+        [&](const Instruction *U, const Instruction *V) {
+          return getCoalescingBonus(U, V);
+        },
+        [&](Type *Ty) { return getVGPRSlots(Ty, DL); });
+  }
 
   DenseSet<PairKey> PreferredPairs(QAPRes.Matching.begin(),
                                    QAPRes.Matching.end());
@@ -2433,7 +2460,10 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     if (AuditOut) {
       raw_string_ostream OS(*AuditOut);
       OS << "AUDIT_DDG fn=" << LeftBB->getParent()->getName()
-         << " algo=" << (EnableExactQAPOracle ? "qap-exact" : "qap-fw")
+         << " algo="
+         << (EnableExactQAPOracle
+                 ? "qap-exact"
+                 : (UseDualFlowMatcher ? "dualflow" : "qap-fw"))
          << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
          << " NL=" << NL << " NR=" << NR
          << " merged=" << Plan.Cost.NumMerged
