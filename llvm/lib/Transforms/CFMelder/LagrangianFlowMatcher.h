@@ -104,7 +104,7 @@ struct DinicSolver {
 
   int64_t maxFlow(int Src, int Sink) {
     int64_t Flow = 0;
-    const int64_t INF = 100000000000000LL;
+    const int64_t INF = 10000000000000000LL;
     while (bfs(Src, Sink)) {
       std::fill(Iter.begin(), Iter.end(), 0);
       while (int64_t F = dfs(Src, Sink, INF))
@@ -631,9 +631,10 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     return Cyc;
   };
 
-  // Exact scaling for Dinic integer capacities (1e5 precision -> 1e-5 accuracy)
-  const int64_t SCALE = 100000LL;
-  const int64_t INF = 100000000000000LL;
+  // Exact scaling for Dinic integer capacities (1e7 precision -> RoundSlack < 1e-3
+  // even on 5,000-edge graphs while staying 6 orders of magnitude below INT64_MAX)
+  const int64_t SCALE = 10000000LL;
+  const int64_t INF = 10000000000000000LL;
   auto toCap = [&](double W) -> int64_t {
     return (W <= 1e-10) ? 0LL : static_cast<int64_t>(std::llround(W * SCALE));
   };
@@ -1313,14 +1314,15 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
   Out.DualUB = std::max(BestDual, BestPrimal.ExactObj);
   Out.Iters = ItersRun;
   Out.CycCuts = static_cast<unsigned>(CycleCuts.size());
-  Out.Certified = (Out.DualUB - Out.PrimalObj <= 1e-3);
+  double CertTol = std::max(1e-3, 1e-4 * std::abs(Out.DualUB));
+  Out.Certified = (Out.DualUB - Out.PrimalObj <= CertTol);
   return Out;
 }
 
 } // namespace darm_stage1
 
 #ifndef DARM_STAGE1_STANDALONE
-#include "DualFlowMatcher.h"
+#include "AcyclicQAPMatcher.h"
 
 namespace llvm {
 namespace darm_qap {

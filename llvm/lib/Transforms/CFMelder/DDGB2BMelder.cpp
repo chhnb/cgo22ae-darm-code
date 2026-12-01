@@ -1,6 +1,5 @@
 #include "DDGB2BMelder.h"
 #include "AcyclicQAPMatcher.h"
-#include "DualFlowMatcher.h"
 #include "LagrangianFlowMatcher.h"
 #include "CFMelderUtils.h"
 #include "InstructionMatch.h"
@@ -158,14 +157,6 @@ static cl::opt<bool> AuditExactQAPOracle(
     "darm-qap-exact-audit", cl::init(false), cl::Hidden,
     cl::desc("Emit ORACLE_EXACT optimality-gap certificates per block pair"));
 
-static cl::opt<bool> UseDualFlowMatcher(
-    "darm-use-dualflow", cl::init(true), cl::Hidden,
-    cl::desc("Use Dual-Flow (Alignment + Directed Dinic s-t Min-Cut) matcher"));
-
-static cl::opt<bool> DumpDualFlowGraph(
-    "darm-flow-dump", cl::init(false), cl::Hidden,
-    cl::desc("Dump directed s-t Min-Cut flow graph and cut decisions"));
-
 static cl::opt<std::string> ExternalILPSolver(
     "darm-ilp-solver", cl::init(""), cl::Hidden,
     cl::desc("Path to external exact Stage-1 MILP solver command (offline eval)"));
@@ -191,8 +182,8 @@ static cl::opt<std::string> DumpStage1JSONDir(
     cl::desc("Dump frozen Stage-1 JSON instances into this directory (without running external ILP)"));
 
 static cl::opt<bool> UseLagrangianFlowMatcher(
-    "darm-use-lagrangian", cl::init(false), cl::Hidden,
-    cl::desc("Use Route-1 Lagrangian Relaxation (Dinic s-t MinCut + Polyak subgradient)"));
+    "darm-use-lagrangian", cl::init(true), cl::Hidden,
+    cl::desc("Use Route-1 Lagrangian Relaxation (default matcher; false = QAP-FW baseline)"));
 
 static cl::opt<bool> AuditLagrangianCert(
     "darm-lag-audit", cl::init(false), cl::Hidden,
@@ -1526,21 +1517,6 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         },
         [&](const Instruction *I) { return canSafelySpeculate(I); },
         [&](Type *Ty) { return getVGPRSlots(Ty, DL); });
-  } else if (UseDualFlowMatcher && !EnableExactQAPOracle) {
-    darm_qap::DualFlowConfig DFCfg;
-    DFCfg.CostSelectUnit = CostSelectUnit;
-    DFCfg.DumpFlowGraph = DumpDualFlowGraph;
-    QAPRes = darm_qap::solveDualFlowMinCut(
-        LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, DFCfg,
-        [&](Instruction *U, Instruction *V) {
-          return canMatchInstructions(U, V);
-        },
-        [&](const Instruction *I) { return isCommutativeBinOp(I); },
-        [&](const Instruction *I) { return getInstructionBenefit(I); },
-        [&](const Instruction *U, const Instruction *V) {
-          return getCoalescingBonus(U, V);
-        },
-        [&](Type *Ty) { return getVGPRSlots(Ty, DL); });
   } else {
     darm_qap::AcyclicQAPConfig QAPCfg;
     QAPCfg.CostSelectUnit = CostSelectUnit;
@@ -2785,10 +2761,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                         ? "ilp-exact"
                         : (EnableExactQAPOracle
                                ? "qap-exact"
-                               : (UseLagrangianFlowMatcher
-                                      ? "lag-flow"
-                                      : (UseDualFlowMatcher ? "dualflow"
-                                                            : "qap-fw")))))
+                               : (UseLagrangianFlowMatcher ? "lag-flow"
+                                                           : "qap-fw"))))
          << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
          << " NL=" << NL << " NR=" << NR
          << " merged=" << Plan.Cost.NumMerged
