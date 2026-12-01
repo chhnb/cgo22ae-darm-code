@@ -1,6 +1,7 @@
 #include "DDGB2BMelder.h"
 #include "AcyclicQAPMatcher.h"
 #include "QPBOMatcher.h"
+#include "IRCompleteMatcher.h"
 #include "CFMelderUtils.h"
 #include "InstructionMatch.h"
 #include "llvm/ADT/DenseSet.h"
@@ -154,21 +155,37 @@ static cl::opt<bool> AuditExactQAPOracle(
     "darm-qap-exact-audit", cl::init(false), cl::Hidden,
     cl::desc("Emit ORACLE_EXACT optimality-gap certificates per block pair"));
 
-enum class DDGInstMatcherKind { QPBO, FW };
+enum class DDGInstMatcherKind { Complete, QPBO, FW };
 
 static cl::opt<DDGInstMatcherKind> DDGInstMatcherMode(
-    "darm-matcher", cl::init(DDGInstMatcherKind::QPBO), cl::Hidden,
-    cl::desc("Select DDG Stage-1 acyclic instruction matcher (qpbo = "
-             "Doubled-Graph s-t Min-Cut QPBO / Roof Duality, fw = "
-             "Bidirectional Frank-Wolfe QAP + 3-color DFS)"),
-    cl::values(clEnumValN(DDGInstMatcherKind::QPBO, "qpbo",
+    "darm-matcher", cl::init(DDGInstMatcherKind::Complete), cl::Hidden,
+    cl::desc("Select DDG Stage-1 acyclic instruction matcher (complete = "
+             "LLVM-IR-Informed Complete QPBO + Micro-Kernel Branch&Cut, qpbo = "
+             "Fast Degree-2 QPBO Flow, fw = Bidirectional Frank-Wolfe QAP)"),
+    cl::values(clEnumValN(DDGInstMatcherKind::Complete, "complete",
+                          "LLVM-IR-Informed Complete QPBO + Branch&Cut"),
+               clEnumValN(DDGInstMatcherKind::QPBO, "qpbo",
                           "Doubled-Graph s-t Min-Cut (QPBO / Roof Duality)"),
                clEnumValN(DDGInstMatcherKind::FW, "fw",
                           "Bidirectional Frank-Wolfe QAP + 3-color DFS")));
 
+static cl::opt<bool> EnableIRMatcherCost(
+    "darm-ir-cost", cl::init(true), cl::Hidden,
+    cl::desc("Enable LLVM IR exact constant/CSE-twin/barrier-epoch cost terms "
+             "in complete matcher"));
+
+static cl::opt<unsigned> CompleteMatcherMaxInsts(
+    "darm-complete-max-n", cl::init(128), cl::Hidden,
+    cl::desc("Max(NL, NR) up to which complete matcher runs exact micro-kernel "
+             "Branch-and-Cut certification"));
+
+static cl::opt<unsigned> CompleteMatcherBudget(
+    "darm-complete-budget", cl::init(80000), cl::Hidden,
+    cl::desc("Max micro-kernel Branch-and-Cut nodes per block pair"));
+
 static cl::opt<bool> AuditQPBOStats(
     "darm-audit-qpbo", cl::init(false), cl::Hidden,
-    cl::desc("Emit QPBO_STATS strong/weak persistency & tie-break counters"));
+    cl::desc("Emit QPBO_STATS / COMPLETE_STATS optimality & persistency logs"));
 
 } // namespace llvm
 
@@ -1235,25 +1252,54 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     return getCoalescingBonus(U, V);
   };
   auto vgprSlotsCb = [&](Type *Ty) { return getVGPRSlots(Ty, DL); };
+  auto canSpecCb = [&](const Instruction *I) { return canSafelySpeculate(I); };
 
   darm_qap::QPBOStats QStats;
-  auto QAPRes =
-      (DDGInstMatcherMode == DDGInstMatcherKind::QPBO)
-          ? darm_qap::solveQPBOMatching(
-                LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
-                QAPCfg, canMatchCb, isCommCb, instBenCb, coalesceCb,
-                vgprSlotsCb, AuditQPBOStats ? &QStats : nullptr)
-          : darm_qap::solveAcyclicQAP(
-                LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
-                QAPCfg, canMatchCb, isCommCb, instBenCb, coalesceCb,
-                vgprSlotsCb);
-  if (AuditQPBOStats && QStats.TotalCands > 0) {
-    errs() << "QPBO_STATS fn=" << LeftBB->getParent()->getName()
-           << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
-           << " cands=" << QStats.TotalCands
-           << " strong=" << QStats.StrongPersist
-           << " weak=" << QStats.WeakPersist
-           << " odd_fixes=" << QStats.OddTieFixes << "\n";
+  darm_qap::IRCompleteStats CStats;
+  darm_qap::AcyclicQAPResult QAPRes;
+  if (DDGInstMatcherMode == DDGInstMatcherKind::Complete) {
+    darm_qap::IRCompleteConfig CCfg;
+    CCfg.CostSelectUnit = CostSelectUnit;
+    CCfg.CostSpecFactor = CostSpecFactor;
+    CCfg.EnableIRCost = EnableIRMatcherCost;
+    CCfg.IsNVPTX = Triple(LeftBB->getModule()->getTargetTriple()).isNVPTX();
+    CCfg.CompleteMaxInsts = CompleteMatcherMaxInsts;
+    CCfg.CompleteNodeBudget = CompleteMatcherBudget;
+    CCfg.RunExactBnB = EnableExactQAPOracle;
+    CCfg.ExactMaxInsts = ExactQAPMaxInsts;
+    CCfg.ExactNodeBudget = ExactQAPNodeBudget;
+    CCfg.AuditExact = AuditExactQAPOracle;
+    QAPRes = darm_qap::solveIRCompleteMatching(
+        LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, CCfg,
+        canMatchCb, isCommCb, instBenCb, coalesceCb, vgprSlotsCb, canSpecCb,
+        AuditQPBOStats ? &CStats : nullptr);
+    if (AuditQPBOStats && CStats.TotalPairs > 0) {
+      errs() << "COMPLETE_STATS fn=" << LeftBB->getParent()->getName()
+             << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
+             << " NL=" << NL << " NR=" << NR
+             << " cert_roof=" << CStats.CertifiedRoof
+             << " cert_bnb=" << CStats.CertifiedBnB
+             << " large_heu=" << CStats.HeuristicLarge
+             << " bnb_imp=" << CStats.BnBImproved
+             << " bnb_nodes=" << CStats.TotalBnBNodes << "\n";
+    }
+  } else if (DDGInstMatcherMode == DDGInstMatcherKind::QPBO) {
+    QAPRes = darm_qap::solveQPBOMatching(
+        LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, QAPCfg,
+        canMatchCb, isCommCb, instBenCb, coalesceCb, vgprSlotsCb,
+        AuditQPBOStats ? &QStats : nullptr);
+    if (AuditQPBOStats && QStats.TotalCands > 0) {
+      errs() << "QPBO_STATS fn=" << LeftBB->getParent()->getName()
+             << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
+             << " cands=" << QStats.TotalCands
+             << " strong=" << QStats.StrongPersist
+             << " weak=" << QStats.WeakPersist
+             << " odd_fixes=" << QStats.OddTieFixes << "\n";
+    }
+  } else {
+    QAPRes = darm_qap::solveAcyclicQAP(
+        LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, QAPCfg,
+        canMatchCb, isCommCb, instBenCb, coalesceCb, vgprSlotsCb);
   }
 
   DenseSet<PairKey> PreferredPairs(QAPRes.Matching.begin(),
