@@ -121,12 +121,9 @@ AcyclicQAPResult solveIRCompleteMatching(
     double Unit = Cfg.CostSelectUnit;
     if (Cfg.EnableIRCost && !Cfg.IsNVPTX) {
       bool CL = isa<Constant>(OpL), CR = isa<Constant>(OpR);
-      bool InlL = CL && isAMDGPUInlineConstVal(OpL);
-      bool InlR = CR && isAMDGPUInlineConstVal(OpR);
-      if (CL && CR && !InlL && !InlR)
+      if (CL && CR && !isAMDGPUInlineConstVal(OpL) &&
+          !isAMDGPUInlineConstVal(OpR))
         Unit += 0.75 * Cfg.CostSelectUnit;
-      else if (Slots >= 2 && ((CL && !InlL) || (CR && !InlR)))
-        Unit += 0.25 * Cfg.CostSelectUnit;
     }
     return Unit * Slots;
   };
@@ -161,20 +158,6 @@ AcyclicQAPResult solveIRCompleteMatching(
     }
   };
 
-  // Precompute non-speculatable side-effect barrier epochs from LLVM IR
-  SmallVector<unsigned, 64> EpochL(NL, 0), EpochR(NR, 0);
-  unsigned NumBarL = 0, NumBarR = 0;
-  for (unsigned IL = 0; IL < NL; ++IL) {
-    EpochL[IL] = NumBarL;
-    if (!canSpeculate(DDGL.Insts[IL]))
-      ++NumBarL;
-  }
-  for (unsigned IR = 0; IR < NR; ++IR) {
-    EpochR[IR] = NumBarR;
-    if (!canSpeculate(DDGR.Insts[IR]))
-      ++NumBarR;
-  }
-
   auto isExactSSATwin = [&](const Instruction *U,
                             const Instruction *V) -> bool {
     unsigned NumOps = U->getNumOperands();
@@ -198,15 +181,8 @@ AcyclicQAPResult solveIRCompleteMatching(
                   (MergePhiSeedSet.count({IL, IR}) ? baseSelectCost(U) : 0.0);
     Base -= 0.02 * std::abs(static_cast<double>(IL) / NL -
                             static_cast<double>(IR) / NR);
-    if (Cfg.EnableIRCost) {
-      if (isExactSSATwin(U, V))
-        Base += 0.50 * Cfg.CostSpecFactor * InstB;
-      if (NumBarL > 0 && NumBarR > 0) {
-        double EpDiff = std::abs(static_cast<double>(EpochL[IL]) / NumBarL -
-                                 static_cast<double>(EpochR[IR]) / NumBarR);
-        Base -= 0.20 * EpDiff;
-      }
-    }
+    if (Cfg.EnableIRCost && isExactSSATwin(U, V))
+      Base += Cfg.CostSpecFactor * InstB;
     return Base;
   };
 
@@ -1415,7 +1391,7 @@ AcyclicQAPResult solveIRCompleteMatching(
     Out.Matching.clear();
 
   //===--------------------------------------------------------------------===//
-  // 4. Complete Roof-Duality Certificate + Topological MRV Conflict-Pruned BnB
+  // 4. Complete Roof-Duality Certificate + Zero-Alloc Conflict-Pruned BnB
   //===--------------------------------------------------------------------===//
   if (UseCompleteSoundInQPBO && AllSelectedAcyclic &&
       RoofUB <= BestModelObj + 1e-3) {
@@ -1430,22 +1406,172 @@ AcyclicQAPResult solveIRCompleteMatching(
     return finishWithOracle();
   }
 
+  // Fast global Roof-Duality UB check over the ENTIRE SoundIds set (even when
+  // MaxSoundDeg > 2): certifies optimality in 1 single flow when gap == 0!
+  if (!UseCompleteSoundInQPBO && SoundIds.size() <= 300) {
+    SmallVector<CandNode, 128> FCands;
+    DenseMap<PairKey, SmallVector<unsigned, 2>> FProd;
+    for (unsigned RawId : SoundIds) {
+      const auto &RC = RawCands[RawId];
+      Instruction *U = DDGL.Insts[RC.IL], *V = DDGR.Insts[RC.IR];
+      bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
+      auto sc = [&](bool Swap) -> double {
+        double C = 0.0;
+        forEachOpPair(U, V, Swap, [&](Value *OpL, Value *OpR, bool Ident) {
+          if (!Ident && !FreeExtSelects.count({OpL, OpR}))
+            C += pairSelectCost(OpL, OpR);
+        });
+        return C;
+      };
+      if (!Comm2 || U->getOperand(0) == U->getOperand(1) ||
+          V->getOperand(0) == V->getOperand(1) || sc(false) <= 1e-9) {
+        FProd[{RC.IL, RC.IR}].push_back(FCands.size());
+        FCands.push_back({RC.IL, RC.IR, false, RC.BaseGain, 0.0});
+      } else if (sc(true) <= 1e-9) {
+        FProd[{RC.IL, RC.IR}].push_back(FCands.size());
+        FCands.push_back({RC.IL, RC.IR, true, RC.BaseGain, 0.0});
+      } else {
+        FProd[{RC.IL, RC.IR}].push_back(FCands.size());
+        FCands.push_back({RC.IL, RC.IR, false, RC.BaseGain, 0.0});
+        FProd[{RC.IL, RC.IR}].push_back(FCands.size());
+        FCands.push_back({RC.IL, RC.IR, true, RC.BaseGain, 0.0});
+      }
+    }
+    const unsigned FK = FCands.size();
+    if (FK <= 500) {
+      constexpr double HSCALE = 100000.0;
+      constexpr int64_t ICAP = 100000000000LL;
+      auto toHC = [](double W) {
+        return static_cast<int64_t>(std::llround(W * HSCALE));
+      };
+      auto pN = [](unsigned I) { return 2 + static_cast<int>(2 * I); };
+      auto nN = [](unsigned I) { return 3 + static_cast<int>(2 * I); };
+      QPBODinicFlow FFlow(FK);
+      int64_t FPos = 0, FOff = 0;
+      SmallVector<SmallVector<unsigned, 6>, 64> FByL(NL), FByR(NR);
+      for (unsigned I = 0; I < FK; ++I) {
+        FByL[FCands[I].IL].push_back(I);
+        FByR[FCands[I].IR].push_back(I);
+      }
+      DenseSet<PairKey> FConf;
+      auto addFC = [&](unsigned A, unsigned B) {
+        if (A == B)
+          return;
+        if (A > B)
+          std::swap(A, B);
+        if (FConf.insert({A, B}).second)
+          FFlow.addSymEdge(pN(A), nN(B), ICAP);
+      };
+      for (unsigned IL = 0; IL < NL; ++IL)
+        for (unsigned A = 0; A < FByL[IL].size(); ++A)
+          for (unsigned B = A + 1; B < FByL[IL].size(); ++B)
+            addFC(FByL[IL][A], FByL[IL][B]);
+      for (unsigned IR = 0; IR < NR; ++IR)
+        for (unsigned A = 0; A < FByR[IR].size(); ++A)
+          for (unsigned B = A + 1; B < FByR[IR].size(); ++B)
+            addFC(FByR[IR][A], FByR[IR][B]);
+      if (HasReachBits)
+        for (unsigned I = 0; I < FK; ++I)
+          for (unsigned J = I + 1; J < FK; ++J)
+            if (FCands[I].IL != FCands[J].IL && FCands[I].IR != FCands[J].IR &&
+                pairs2Cycle(FCands[I].IL, FCands[I].IR, FCands[J].IL,
+                            FCands[J].IR))
+              addFC(I, J);
+      struct FVG {
+        double Cost = 0.0;
+        SmallVector<unsigned, 4> Users;
+      };
+      DenseMap<ValPair, FVG> FVMap;
+      SmallVector<ValPair, 128> FVOrd;
+      for (unsigned I = 0; I < FK; ++I) {
+        int64_t HC = toHC(std::abs(FCands[I].BaseGain));
+        if (FCands[I].BaseGain >= 0.0) {
+          FFlow.addSymEdge(0, pN(I), HC);
+          FPos += HC;
+        } else {
+          FFlow.addSymEdge(pN(I), 1, HC);
+        }
+        forEachOpPair(DDGL.Insts[FCands[I].IL], DDGR.Insts[FCands[I].IR],
+                      FCands[I].Swap, [&](Value *OpL, Value *OpR, bool Ident) {
+                        if (Ident || FreeExtSelects.count({OpL, OpR}))
+                          return;
+                        auto It = FVMap.find({OpL, OpR});
+                        if (It == FVMap.end()) {
+                          FVOrd.push_back({OpL, OpR});
+                          FVMap[{OpL, OpR}] = {pairSelectCost(OpL, OpR), {I}};
+                        } else {
+                          It->second.Users.push_back(I);
+                        }
+                      });
+      }
+      for (const ValPair &VP : FVOrd) {
+        const auto &VG = FVMap[VP];
+        int64_t HC = toHC(VG.Cost);
+        if (HC <= 0)
+          continue;
+        const SmallVector<unsigned, 2> *Pr = nullptr;
+        if (isInBlock(VP.first, LeftBB) && isInBlock(VP.second, RightBB)) {
+          auto It =
+              FProd.find({DDGL.InstToIdx.lookup(cast<Instruction>(VP.first)),
+                          DDGR.InstToIdx.lookup(cast<Instruction>(VP.second))});
+          if (It != FProd.end() && !It->second.empty())
+            Pr = &It->second;
+        }
+        if (!Pr) {
+          auto Z = FFlow.addDualNodePair();
+          FFlow.addSymEdge(Z.first, 1, HC);
+          for (unsigned U0 : VG.Users)
+            FFlow.addSymEdge(pN(U0), Z.first, ICAP);
+        } else if (Pr->size() == 1) {
+          unsigned P0 = (*Pr)[0];
+          if (VG.Users.size() == 1) {
+            if (VG.Users[0] != P0)
+              FFlow.addSymEdge(pN(VG.Users[0]), pN(P0), HC);
+          } else {
+            auto Z = FFlow.addDualNodePair();
+            FFlow.addSymEdge(Z.first, pN(P0), HC);
+            for (unsigned U0 : VG.Users)
+              if (U0 != P0)
+                FFlow.addSymEdge(pN(U0), Z.first, ICAP);
+          }
+        } else {
+          unsigned P0 = (*Pr)[0], P1 = (*Pr)[1];
+          if (VG.Users.size() == 1) {
+            unsigned U0 = VG.Users[0];
+            if (U0 != P0 && U0 != P1) {
+              FFlow.addSymEdge(0, pN(U0), HC);
+              FPos += HC;
+              FOff += HC;
+              FFlow.addSymEdge(pN(U0), pN(P0), HC);
+              FFlow.addSymEdge(pN(U0), pN(P1), HC);
+            }
+          } else {
+            auto Z = FFlow.addDualNodePair();
+            FFlow.addSymEdge(0, Z.first, HC);
+            FPos += HC;
+            FOff += HC;
+            FFlow.addSymEdge(Z.first, pN(P0), HC);
+            FFlow.addSymEdge(Z.first, pN(P1), HC);
+            for (unsigned U0 : VG.Users)
+              if (U0 != P0 && U0 != P1)
+                FFlow.addSymEdge(pN(U0), Z.first, ICAP);
+          }
+        }
+      }
+      int64_t FCut = FFlow.maxFlow(0, 1);
+      double FullRoofUB = static_cast<double>(FPos - FOff - FCut) / HSCALE;
+      if (FullRoofUB <= BestModelObj + 1e-3) {
+        if (OutStats)
+          OutStats->CertifiedRoof++;
+        return finishWithOracle();
+      }
+    }
+  }
+
   // Build SoundCands per row/bucket over the COMPLETE OptUB > 0 domain
   SmallVector<SmallVector<unsigned, 8>, 64> SoundByL(NL);
   for (unsigned Id : SoundIds)
     SoundByL[RawCands[Id].IL].push_back(Id);
-
-  SmallVector<SmallVector<unsigned, 4>, 64> InOpDepsL(NL);
-  for (unsigned IL = 0; IL < NL; ++IL) {
-    for (Value *Op : DDGL.Insts[IL]->operands())
-      if (isInBlock(Op, LeftBB)) {
-        unsigned DL = DDGL.InstToIdx.lookup(cast<Instruction>(Op));
-        if (DL < IL &&
-            std::find(InOpDepsL[IL].begin(), InOpDepsL[IL].end(), DL) ==
-                InOpDepsL[IL].end())
-          InOpDepsL[IL].push_back(DL);
-      }
-  }
 
   SmallVector<uint8_t, 64> DecidedL(NL, 0), UsedR(NR, 0);
   SmallVector<int, 64> CurMatchL(NL, -1), IncumbentL(NL, -1);
@@ -1584,38 +1710,50 @@ AcyclicQAPResult solveIRCompleteMatching(
     }
 
     double UndecB = 0.0;
-    bool FoundReady = false;
     unsigned BestDeg = std::numeric_limits<unsigned>::max();
     double BestMaxW = -1e18;
 
-    SmallVector<SparseWeightedArc, 64> BucketArcs;
-    SmallVector<unsigned, 32> MatchedArcs;
+    SmallVector<unsigned, 32> URows, FCols;
+    SmallVector<int, 64> ColPos(NR, -1);
+    std::vector<double> SubMat;
 
     for (unsigned BIdx = 0; BIdx < Buckets.size(); ++BIdx) {
       const auto &B = Buckets[BIdx];
       if (!B.Rows || !B.Cols)
         continue;
-      BucketArcs.clear();
-      bool AnyUndecRow = false;
-
+      URows.clear();
+      FCols.clear();
       for (unsigned R = 0; R < B.Rows; ++R) {
         unsigned IL = B.NodesL[R];
-        if (DecidedL[IL] || SoundByL[IL].empty())
-          continue;
-        AnyUndecRow = true;
+        if (!DecidedL[IL] && !SoundByL[IL].empty())
+          URows.push_back(IL);
+      }
+      for (unsigned C = 0; C < B.Cols; ++C) {
+        unsigned IR = B.NodesR[C];
+        if (!UsedR[IR] && SoundDegR[IR] > 0) {
+          ColPos[IR] = static_cast<int>(FCols.size());
+          FCols.push_back(IR);
+        }
+      }
+      if (URows.empty())
+        continue;
+      if (FCols.empty()) {
+        // Immediate 0-candidate unit propagation on first stranded row!
+        if (BestDeg > 0) {
+          BestDeg = 0;
+          Res.BranchL = static_cast<int>(URows[0]);
+          Res.BranchCands.clear();
+        }
+        continue;
+      }
 
-        bool IsReady = true;
-        for (unsigned DL : InOpDepsL[IL])
-          if (!DecidedL[DL]) {
-            IsReady = false;
-            break;
-          }
+      const unsigned RDim = URows.size(), CDim = FCols.size();
+      SubMat.assign(static_cast<size_t>(RDim) * CDim, -1.0);
 
+      for (unsigned II = 0; II < RDim; ++II) {
+        unsigned IL = URows[II];
         Instruction *U = DDGL.Insts[IL];
         bool Comm2 = (isComm2Op(U) && U->getNumOperands() == 2);
-        double DownCap =
-            HasCompatConsumer.count({IL, 0}) ? baseSelectCost(U) : baseSelectCost(U);
-        (void)DownCap;
         double MaxDownU = baseSelectCost(U);
 
         SmallVector<std::pair<double, unsigned>, 12> ViableRowCands;
@@ -1624,7 +1762,7 @@ AcyclicQAPResult solveIRCompleteMatching(
         for (unsigned RawId : SoundByL[IL]) {
           const auto &RC = RawCands[RawId];
           unsigned IR = RC.IR;
-          if (UsedR[IR])
+          if (UsedR[IR] || ColPos[IR] < 0)
             continue;
           bool Cyc2 = false;
           for (const auto &AM : ActiveMatched)
@@ -1643,7 +1781,6 @@ AcyclicQAPResult solveIRCompleteMatching(
                   if (Ident || PaidSel.count({OpL, OpR}))
                     return;
                   if (isDefUnmatched(OpL, OpR)) {
-                    // Fractional admissible cost-splitting UB across max sharers
                     unsigned Share = maxPairShare(OpL, OpR);
                     D += pairSelectCost(OpL, OpR) / static_cast<double>(Share);
                   }
@@ -1659,25 +1796,23 @@ AcyclicQAPResult solveIRCompleteMatching(
 
           ViableRowCands.push_back({W, IR});
           RowMax = std::max(RowMax, W);
-          if (W > 0.0)
-            BucketArcs.push_back({R, RC.Col, RawId, W});
+          SubMat[static_cast<size_t>(II) * CDim +
+                 static_cast<size_t>(ColPos[IR])] = W;
         }
 
-        // Prefer Ready rows (all upstream in-block defs decided); break ties by
-        // Minimum Remaining Values (MRV, including 0-cand unit propagation!).
+        // 0-candidate unit propagation first; otherwise High-Impact RowMax with
+        // MRV tie-breaking (resolves high-weight backbone ops at root!).
         bool Better = false;
         if (ViableRowCands.empty()) {
-          // Immediate 0-branch unit propagation!
           Better = (BestDeg > 0);
-        } else if (IsReady != FoundReady) {
-          Better = IsReady;
-        } else if (ViableRowCands.size() != BestDeg) {
-          Better = (ViableRowCands.size() < BestDeg);
+        } else if (BestDeg == 0) {
+          Better = false;
+        } else if (std::abs(RowMax - BestMaxW) > 1e-6) {
+          Better = (RowMax > BestMaxW);
         } else {
-          Better = (RowMax > BestMaxW + 1e-6);
+          Better = (ViableRowCands.size() < BestDeg);
         }
         if (Better) {
-          FoundReady = IsReady || ViableRowCands.empty();
           BestDeg = ViableRowCands.size();
           BestMaxW = RowMax;
           Res.BranchL = static_cast<int>(IL);
@@ -1685,14 +1820,14 @@ AcyclicQAPResult solveIRCompleteMatching(
         }
       }
 
-      if (AnyUndecRow && !BucketArcs.empty()) {
-        MatchedArcs.clear();
-        solveSparseMinCostMatching(B.Rows, B.Cols, BucketArcs, MatchedArcs);
-        DenseMap<unsigned, double> WMap(BucketArcs.size() * 2);
-        for (const auto &A : BucketArcs)
-          WMap[A.RawId] = A.Weight;
-        for (unsigned MId : MatchedArcs)
-          UndecB += WMap.lookup(MId);
+      for (unsigned IR : FCols)
+        ColPos[IR] = -1;
+
+      for (const auto &M :
+           solveMaxWeightBipartiteMatching(RDim, CDim, SubMat)) {
+        double W = SubMat[static_cast<size_t>(M.first) * CDim + M.second];
+        if (W > 0.0)
+          UndecB += W;
       }
     }
 
@@ -1716,7 +1851,7 @@ AcyclicQAPResult solveIRCompleteMatching(
     if ((Nodes & 255ULL) == 0 &&
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - TStart)
-                .count() > 250.0) {
+                .count() > 25.0) {
       HitBudget = true;
       return;
     }
