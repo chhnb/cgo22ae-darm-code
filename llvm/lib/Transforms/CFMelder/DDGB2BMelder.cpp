@@ -162,7 +162,7 @@ static cl::opt<std::string> ExternalILPSolver(
     cl::desc("Path to external exact Stage-1 MILP solver command (offline eval)"));
 
 static cl::opt<double> ILPSpecAlpha(
-    "darm-ilp-spec-alpha", cl::init(0.25), cl::Hidden,
+    "darm-ilp-spec-alpha", cl::init(0.0), cl::Hidden,
     cl::desc("SpecCost coefficient alpha_spec in Stage-1 ILP objective"));
 
 static cl::opt<std::string> ILPLogPath(

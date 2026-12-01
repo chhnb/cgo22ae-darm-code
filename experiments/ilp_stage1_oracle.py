@@ -739,22 +739,34 @@ def solve_instance_with_guard(
     total_vars = h_var + 1
     inf = highspy.kHighsInf
 
-    # Build feasible warm start if provided (falling back to empty matching if H > HMAX)
+    # Build best feasible warm start from candidate lists (e.g., [old_ILP, LagFlow]),
+    # falling back to empty matching if none fits H <= HMAX.
     ws = None
+    ws_source = "none"
+    ws_pool = []
     if warm_start_cands is not None:
+        if isinstance(warm_start_cands, dict):
+            ws_pool = list(warm_start_cands.items())
+        else:
+            ws_pool = [("lag", warm_start_cands)]
+    for src_name, cand_list in ws_pool:
+        if cand_list is None:
+            continue
         ws_try = derive_full_solution(
-            data, warm_start_cands, kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+            data, cand_list, kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
         )
         if ws_try is not None and ws_try["feasible_hmax"]:
             ok, _ = verify_full_solution(data, ws_try, hmax=hmax)
-            if ok:
+            if ok and (ws is None or ws_try["obj_full"] > ws["obj_full"] + 1e-9):
                 ws = ws_try
+                ws_source = src_name
     if ws is None:
         ws_empty = derive_full_solution(
             data, [], kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
         )
         if ws_empty is not None and ws_empty["feasible_hmax"]:
             ws = ws_empty
+            ws_source = "empty"
 
     def build_model(is_mip=True, remaining_tl=None):
         h = highspy.Highs()
@@ -1037,9 +1049,25 @@ def solve_instance_with_guard(
         H_val = derived["H"]
         best_obj = derived["obj_full"]
 
+    # Hard invariant: returned solution must NEVER be worse than the feasible warm start!
+    # (Especially important after Timeout or CYC_REPAIR.)
+    if ws is not None and best_obj < ws["obj_full"] - 1e-7:
+        chosen_cands = list(ws["chosen_cands"])
+        y_vec = list(ws["y"])
+        g_l, g_r = list(ws["gL"]), list(ws["gR"])
+        h_l, h_r = list(ws["hL"]), list(ws["hR"])
+        H_val = ws["H"]
+        best_obj = ws["obj_full"]
+        if "+WS_KEPT" not in status_str:
+            status_str += "+WS_KEPT"
+
     # Flag warm-start non-improvement honestly on timeout
     if "Timeout" in status_str and ws is not None:
-        if best_obj <= ws["obj_full"] + 1e-6 and "+WS_FALLBACK" not in status_str:
+        if (
+            best_obj <= ws["obj_full"] + 1e-6
+            and "+WS_FALLBACK" not in status_str
+            and "+WS_KEPT" not in status_str
+        ):
             status_str += "+WS_NO_IMPROVE"
 
     # Independent verification of every constraint on the returned solution
@@ -1091,6 +1119,7 @@ def solve_instance_with_guard(
         "matched": len(chosen_cands),
         "ws_obj": round(ws["obj_full"], 8) if ws is not None else None,
         "ws_H": ws["H"] if ws is not None else None,
+        "ws_source": ws_source,
         "ms": round(ms, 2),
     }
     return plan, stats
@@ -1112,9 +1141,12 @@ def _batch_worker(task):
     ws_cands = get_lagflow_warm_start_cands(data, lag_bin) if lag_bin else []
     lag_eval = derive_full_solution(data, ws_cands)
 
-    # 3. Solve full ILP (--with-guard)
+    # 3. Solve full ILP (--with-guard), warm-starting with the BEST of {old_ILP, LagFlow}
+    ws_dict = {"old_ilp": old_cands}
+    if lag_bin:
+        ws_dict["lag"] = ws_cands
     plan, full_stats = solve_instance_with_guard(
-        data, time_limit=tl_full, warm_start_cands=ws_cands if lag_bin else None
+        data, time_limit=tl_full, warm_start_cands=ws_dict
     )
 
     if plan_dir:
@@ -1174,6 +1206,7 @@ def _batch_worker(task):
         "matched_old": len(old_cands),
         "matched_lag": len(ws_cands),
         "matched_full": full_stats["matched"],
+        "ws_source": full_stats.get("ws_source", "none"),
     }
     return row
 
