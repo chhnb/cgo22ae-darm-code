@@ -1,30 +1,29 @@
 #!/usr/bin/env python3
 """
-Exact Stage-1 B2B Instruction Melding MILP Solver (HiGHS + Lazy Cycle Cuts).
+Exact Stage-1 & Full (Stage-1 + Guard Segments) B2B Instruction Melding MILP Solver
+(HiGHS + Clique-Aggregated Select Cuts + Lazy Cycle Cuts / Big-M TOPO).
 
-Implements the exact formal specification:
-  Variables:
-    x_m in {0, 1}  for m = (u, v, o) in C
-    y_s in {0, 1}  for s in S
-    Derived: X_{a,b} = sum_o x_{a,b,o}
+Modes:
+  1. Default (without --with-guard):
+     Exact Stage-1 MILP (C1 one-to-one, C2 acyclicity, C3 aggregated select cover,
+     Exit PHI cover). Behavior is identical to v2.0-lagrangian-stage1.
 
-  Constraints:
-    (C1) One-to-one: sum_{v,o} x_{u,v,o} <= 1,  sum_{u,o} x_{u,v,o} <= 1
-    (C3) Select cover:
-         x_m - X_{p(s)} - y_s <= 0   (if s has producer pair p(s))
-         x_m - y_s <= 0              (otherwise)
-    (Exit) Exit PHI cover (zero double-counting):
-         X_{a,b} + y_s >= 1          (for s = (a,b) in E)
-    (C2) Acyclicity via exact Lazy Cycle-Elimination Cuts:
-         sum_{(a,b) in C_cyc} X_{a,b} <= |C_cyc| - 1
-
-  Objective:
-    max sum_m b(m) x_m - sum_s sigma(s) y_s
+  2. Full ILP (--with-guard):
+     Simultaneously optimizes matching x_m, select y_s, guard assignment g_w,
+     branch layer h_w in 0..HMAX, and guard segment count H in 0..HMAX:
+       max sum b_m x_m - sum sigma_s y_s + sum_{s in Exit} sigma_s
+           - kappa * H + kappa0 - eps * sum g_w
+     subject to (C1), (C2), (C3), (Exit), plus (G1)-(G3) and (L1)-(L4).
 """
 
+import argparse
 import collections
 import json
+import multiprocessing as mp
+import os
+import subprocess
 import sys
+import tempfile
 import time
 import highspy
 
@@ -94,7 +93,6 @@ def find_minimal_cycle_pairs(nl, nr, edges_l, edges_r, matched_pairs):
     for start in sorted(core):
         if start not in pair_of_node:
             continue
-        # Shortest path from start back to start inside core
         parent = {}
         dq = collections.deque()
         for nxt in adj[start]:
@@ -125,7 +123,344 @@ def find_minimal_cycle_pairs(nl, nr, edges_l, edges_r, matched_pairs):
     return best_cyc_pairs or []
 
 
+def derive_full_solution(data, chosen_cands, kappa=None, kappa0=None, hmax=None, eps_g=1e-6):
+    """
+    Given an acyclic list of chosen candidate indices, deterministically compute
+    exact minimal y_s, minimal g_L/g_R (fixed point of G1/G2/G3), exact longest-path
+    h_L/h_R (satisfying L1/L2/L3), exact H (L4), continuous topological labels t_L/t_R,
+    and exact full objective value.
+    Returns None if chosen_cands violates C1 or C2.
+    """
+    nl = data["NL"]
+    nr = data["NR"]
+    edges_l = data["edgesL"]
+    edges_r = data["edgesR"]
+    cands = data["cands"]
+    selects = data["selects"]
+    non_spec_l = data.get("nonSpecL", [0] * nl)
+    non_spec_r = data.get("nonSpecR", [0] * nr)
+
+    if hmax is None:
+        hmax = int(data.get("maxBranchSplits", 16))
+    if kappa is None:
+        kappa = float(data.get("costSplit1Way", 4.0))
+    if kappa0 is None:
+        is_canon = bool(data.get("isCanonicalDiamond", True))
+        kappa0 = float(data.get("costSplit2Way", 7.0)) if is_canon else 0.0
+
+    num_c = len(cands)
+    num_s = len(selects)
+
+    x = [0] * num_c
+    mu_l = [0] * nl
+    mu_r = [0] * nr
+    matched_set = set()
+    matched_pairs = []
+    for idx in chosen_cands:
+        if idx < 0 or idx >= num_c:
+            return None
+        x[idx] = 1
+        u, v = cands[idx]["u"], cands[idx]["v"]
+        mu_l[u] += 1
+        mu_r[v] += 1
+        if mu_l[u] > 1 or mu_r[v] > 1:
+            return None
+        matched_set.add((u, v))
+        matched_pairs.append((u, v))
+
+    # Build contracted DAG & verify C2 acyclicity
+    node_l = [-1] * nl
+    node_r = [-1] * nr
+    num_cn = 0
+    for u, v in matched_pairs:
+        node_l[u] = num_cn
+        node_r[v] = num_cn
+        num_cn += 1
+    for u in range(nl):
+        if node_l[u] < 0:
+            node_l[u] = num_cn
+            num_cn += 1
+    for v in range(nr):
+        if node_r[v] < 0:
+            node_r[v] = num_cn
+            num_cn += 1
+
+    cadj = [set() for _ in range(num_cn)]
+    for u1, u2 in edges_l:
+        a, b = node_l[u1], node_l[u2]
+        if a == b:
+            return None
+        cadj[a].add(b)
+    for v1, v2 in edges_r:
+        a, b = node_r[v1], node_r[v2]
+        if a == b:
+            return None
+        cadj[a].add(b)
+
+    indeg = [0] * num_cn
+    for a in range(num_cn):
+        for b in cadj[a]:
+            indeg[b] += 1
+    q = collections.deque(i for i in range(num_cn) if indeg[i] == 0)
+    topo_order = []
+    while q:
+        cur = q.popleft()
+        topo_order.append(cur)
+        for nxt in cadj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                q.append(nxt)
+    if len(topo_order) != num_cn:
+        return None
+
+    # Minimal y_s satisfying (C3) and (Exit)
+    y = [0] * num_s
+    for idx in chosen_cands:
+        for s_idx in cands[idx]["reqs"]:
+            prod = selects[s_idx]["prod"]
+            if not prod or (prod[0], prod[1]) not in matched_set:
+                y[s_idx] = 1
+    for s_idx, s in enumerate(selects):
+        if s.get("is_exit", False):
+            prod = s["prod"]
+            if not prod or (prod[0], prod[1]) not in matched_set:
+                y[s_idx] = 1
+
+    # Minimal g_L, g_R satisfying (G1), (G2), (G3) via fixed point on DDGs
+    g_l = [1 if (non_spec_l[u] and mu_l[u] == 0) else 0 for u in range(nl)]
+    g_r = [1 if (non_spec_r[v] and mu_r[v] == 0) else 0 for v in range(nr)]
+    changed = True
+    while changed:
+        changed = False
+        for a, w in edges_l:
+            if g_l[a] == 1 and mu_l[w] == 0 and g_l[w] == 0:
+                g_l[w] = 1
+                changed = True
+        for a, w in edges_r:
+            if g_r[a] == 1 and mu_r[w] == 0 and g_r[w] == 0:
+                g_r[w] = 1
+                changed = True
+
+    # Exact minimal h on contracted DAG satisfying (L1), (L2), (L3)
+    cn_g = [0] * num_cn
+    for u in range(nl):
+        if g_l[u]:
+            cn_g[node_l[u]] = 1
+    for v in range(nr):
+        if g_r[v]:
+            cn_g[node_r[v]] = 1
+
+    cn_h = [0] * num_cn
+    for a in topo_order:
+        for b in cadj[a]:
+            w_edge = 1 if (cn_g[a] == 1 and cn_g[b] == 0) else 0
+            if cn_h[a] + w_edge > cn_h[b]:
+                cn_h[b] = cn_h[a] + w_edge
+
+    h_l = [cn_h[node_l[u]] for u in range(nl)]
+    h_r = [cn_h[node_r[v]] for v in range(nr)]
+
+    H_val = 0
+    for u in range(nl):
+        if g_l[u]:
+            H_val = max(H_val, h_l[u] + 1)
+    for v in range(nr):
+        if g_r[v]:
+            H_val = max(H_val, h_r[v] + 1)
+
+    # Topological positions t_L, t_R satisfying t(a) - t(b) <= -1 and t_L(u) == t_R(v)
+    cn_pos = [0.0] * num_cn
+    for pos, cn_id in enumerate(topo_order):
+        cn_pos[cn_id] = float(pos)
+    t_l = [cn_pos[node_l[u]] for u in range(nl)]
+    t_r = [cn_pos[node_r[v]] for v in range(nr)]
+
+    exit_const = sum(float(s["sigma"]) for s in selects if s.get("is_exit", False))
+    obj_stage1 = (
+        sum(float(cands[i]["b"]) for i in chosen_cands)
+        - sum(float(selects[s]["sigma"]) * y[s] for s in range(num_s))
+        + exit_const
+    )
+    obj_full = obj_stage1 - kappa * H_val + kappa0 - eps_g * (sum(g_l) + sum(g_r))
+
+    col_base = [float(v) for v in x] + [float(v) for v in y]
+    col_guard = (
+        col_base
+        + [float(v) for v in g_l]
+        + [float(v) for v in g_r]
+        + [float(v) for v in h_l]
+        + [float(v) for v in h_r]
+        + [float(H_val)]
+    )
+    col_guard_topo = col_guard + t_l + t_r
+
+    return {
+        "chosen_cands": list(chosen_cands),
+        "x": x,
+        "y": y,
+        "gL": g_l,
+        "gR": g_r,
+        "hL": h_l,
+        "hR": h_r,
+        "H": H_val,
+        "tL": t_l,
+        "tR": t_r,
+        "feasible_hmax": (H_val <= hmax and max(h_l + h_r + [0]) <= hmax),
+        "obj_stage1": obj_stage1,
+        "obj_full": obj_full,
+        "col_guard": col_guard,
+        "col_guard_topo": col_guard_topo,
+    }
+
+
+def verify_full_solution(data, sol, hmax=None):
+    """Independently verify all constraints C1, C2, C3, Exit, G1-G3, L1-L4."""
+    nl, nr = data["NL"], data["NR"]
+    edges_l, edges_r = data["edgesL"], data["edgesR"]
+    cands, selects = data["cands"], data["selects"]
+    non_spec_l = data.get("nonSpecL", [0] * nl)
+    non_spec_r = data.get("nonSpecR", [0] * nr)
+    if hmax is None:
+        hmax = int(data.get("maxBranchSplits", 16))
+
+    x = sol["x"]
+    y = sol["y"]
+    g_l, g_r = sol["gL"], sol["gR"]
+    h_l, h_r = sol["hL"], sol["hR"]
+    H_val = sol["H"]
+
+    mu_l = [0] * nl
+    mu_r = [0] * nr
+    pair_x = collections.defaultdict(int)
+    matched_pairs = []
+    for i, c in enumerate(cands):
+        if x[i]:
+            mu_l[c["u"]] += 1
+            mu_r[c["v"]] += 1
+            pair_x[(c["u"], c["v"])] += 1
+            matched_pairs.append((c["u"], c["v"]))
+    # C1
+    if any(m > 1 for m in mu_l) or any(m > 1 for m in mu_r):
+        return False, "C1"
+    # C2
+    if find_minimal_cycle_pairs(nl, nr, edges_l, edges_r, matched_pairs):
+        return False, "C2"
+    # C3
+    for i, c in enumerate(cands):
+        if x[i]:
+            for s_idx in c["reqs"]:
+                prod = selects[s_idx]["prod"]
+                px = pair_x[(prod[0], prod[1])] if prod else 0
+                if px + y[s_idx] < 1:
+                    return False, f"C3({i},{s_idx})"
+    # Exit
+    for s_idx, s in enumerate(selects):
+        if s.get("is_exit", False):
+            prod = s["prod"]
+            px = pair_x[(prod[0], prod[1])] if prod else 0
+            if px + y[s_idx] < 1:
+                return False, f"Exit({s_idx})"
+    # G1, G3
+    for u in range(nl):
+        if non_spec_l[u] and g_l[u] < 1 - mu_l[u]:
+            return False, f"G1_L({u})"
+        if g_l[u] > 1 - mu_l[u]:
+            return False, f"G3_L({u})"
+    for v in range(nr):
+        if non_spec_r[v] and g_r[v] < 1 - mu_r[v]:
+            return False, f"G1_R({v})"
+        if g_r[v] > 1 - mu_r[v]:
+            return False, f"G3_R({v})"
+    # G2, L1, L3
+    for a, b in edges_l:
+        if g_l[b] < g_l[a] - mu_l[b]:
+            return False, f"G2_L({a},{b})"
+        if h_l[b] < h_l[a]:
+            return False, f"L1_L({a},{b})"
+        if g_l[a] == 1 and g_l[b] == 0 and h_l[b] < h_l[a] + 1:
+            return False, f"L3_L({a},{b})"
+    for a, b in edges_r:
+        if g_r[b] < g_r[a] - mu_r[b]:
+            return False, f"G2_R({a},{b})"
+        if h_r[b] < h_r[a]:
+            return False, f"L1_R({a},{b})"
+        if g_r[a] == 1 and g_r[b] == 0 and h_r[b] < h_r[a] + 1:
+            return False, f"L3_R({a},{b})"
+    # L2
+    for (u, v), xv in pair_x.items():
+        if xv >= 1 and h_l[u] != h_r[v]:
+            return False, f"L2({u},{v})"
+    # L4 and bounds
+    if H_val < 0 or H_val > hmax:
+        return False, "H_bounds"
+    for u in range(nl):
+        if h_l[u] < 0 or h_l[u] > hmax:
+            return False, f"hL_bounds({u})"
+        if g_l[u] == 1 and H_val < h_l[u] + 1:
+            return False, f"L4_L({u})"
+    for v in range(nr):
+        if h_r[v] < 0 or h_r[v] > hmax:
+            return False, f"hR_bounds({v})"
+        if g_r[v] == 1 and H_val < h_r[v] + 1:
+            return False, f"L4_R({v})"
+    return True, "OK"
+
+
+def get_lagflow_warm_start_cands(data, lag_bin, max_iters=50):
+    """Invoke standalone lag_offline_verify to export LagFlow's chosen candidates."""
+    if not lag_bin or not os.path.exists(lag_bin) or len(data["cands"]) == 0:
+        return []
+    nl, nr = data["NL"], data["NR"]
+    edges_l, edges_r = data["edgesL"], data["edgesR"]
+    cands, selects = data["cands"], data["selects"]
+    with tempfile.TemporaryDirectory() as td:
+        in_txt = os.path.join(td, "inst.txt")
+        out_cands = os.path.join(td, "cands.txt")
+        with open(in_txt, "w") as f:
+            f.write(f"{nl} {nr} {len(edges_l)} {len(edges_r)} {len(cands)} {len(selects)}\n")
+            for a, b in edges_l:
+                f.write(f"{a} {b}\n")
+            for a, b in edges_r:
+                f.write(f"{a} {b}\n")
+            for c in cands:
+                reqs = c["reqs"]
+                req_str = " ".join(str(r) for r in reqs)
+                f.write(f"{c['u']} {c['v']} {c['o']} {c['b']:.10g} {len(reqs)}")
+                if req_str:
+                    f.write(f" {req_str}")
+                f.write("\n")
+            for s in selects:
+                prod = s["prod"]
+                pu, pv = (prod[0], prod[1]) if prod else (-1, -1)
+                ie = 1 if s.get("is_exit", False) else 0
+                f.write(f"{s['sigma']:.10g} {pu} {pv} {ie}\n")
+        res = subprocess.run(
+            [lag_bin, in_txt, str(max_iters), out_cands],
+            capture_output=True, text=True, timeout=60,
+        )
+        if res.returncode != 0 or not os.path.exists(out_cands):
+            return []
+        chosen = []
+        with open(out_cands, "r") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    chosen.append(int(line))
+        return chosen
+
+
+def _normalize_status(h, st, used_topo):
+    if st == highspy.HighsModelStatus.kOptimal:
+        base = "Optimal"
+    elif st == highspy.HighsModelStatus.kTimeLimit:
+        base = "Timeout"
+    else:
+        base = h.modelStatusToString(st)
+    return base + ("+TOPO" if used_topo else "")
+
+
 def solve_instance(data, time_limit=8.0):
+    """Original Stage-1 ILP solver (exact v2.0-lagrangian-stage1 behavior)."""
     t0 = time.perf_counter()
     nl = data["NL"]
     nr = data["NR"]
@@ -139,10 +474,9 @@ def solve_instance(data, time_limit=8.0):
     if num_c == 0:
         return [], {
             "status": "EMPTY", "obj": 0.0, "lp_ub": 0.0,
-            "cuts": 0, "ms": 0.0, "num_c": 0, "num_s": 0
+            "cuts": 0, "used_topo": False, "ms": 0.0, "num_c": 0, "num_s": 0
         }
 
-    # Map (u, v) -> list of candidate indices (o=0, o=1)
     pair_to_cands = collections.defaultdict(list)
     u_to_cands = collections.defaultdict(list)
     v_to_cands = collections.defaultdict(list)
@@ -164,7 +498,6 @@ def solve_instance(data, time_limit=8.0):
         h.setOptionValue("threads", 1)
         h.changeObjectiveSense(highspy.ObjSense.kMaximize)
 
-        # Add variables: x_0..x_{M-1}, y_0..y_{S-1}
         costs = [float(c["b"]) for c in cands] + [-float(s["sigma"]) for s in selects]
         lowers = [0.0] * total_vars
         uppers = [1.0] * total_vars
@@ -175,7 +508,6 @@ def solve_instance(data, time_limit=8.0):
             for i in range(total_vars):
                 h.changeColIntegrality(i, highspy.HighsVarType.kInteger)
 
-        # (C1) One-to-one matching constraints
         for u, idxs in u_to_cands.items():
             if len(idxs) > 1:
                 h.addRow(-inf, 1.0, len(idxs), idxs, [1.0] * len(idxs))
@@ -183,11 +515,280 @@ def solve_instance(data, time_limit=8.0):
             if len(idxs) > 1:
                 h.addRow(-inf, 1.0, len(idxs), idxs, [1.0] * len(idxs))
 
-        # (C3) Clique-Aggregated Select coverage constraints:
-        #   sum_{m: m.u=u, s in req(m)} x_m <= X_{p(s)} + y_s
-        #   sum_{m: m.v=v, s in req(m)} x_m <= X_{p(s)} + y_s
-        # Strictly tighter than disaggregated x_m <= X_{p(s)} + y_s (collapses
-        # LP gap to 0.0% on nearly all acyclic blocks) and has fewer rows!
+        us_groups = collections.defaultdict(list)
+        vs_groups = collections.defaultdict(list)
+        for m_idx, c in enumerate(cands):
+            for s_idx in c["reqs"]:
+                us_groups[(c["u"], s_idx)].append(m_idx)
+                vs_groups[(c["v"], s_idx)].append(m_idx)
+        seen_c3 = set()
+        for grp_map in (us_groups, vs_groups):
+            for (_, s_idx), m_list in grp_map.items():
+                key = (s_idx, tuple(m_list))
+                if key in seen_c3:
+                    continue
+                seen_c3.add(key)
+                s = selects[s_idx]
+                y_var = num_c + s_idx
+                prod = s["prod"]
+                p_idxs = pair_to_cands.get((prod[0], prod[1]), []) if prod else []
+                cols = m_list + p_idxs + [y_var]
+                vals = [1.0] * len(m_list) + [-1.0] * len(p_idxs) + [-1.0]
+                h.addRow(-inf, 0.0, len(cols), cols, vals)
+
+        for s_idx, s in enumerate(selects):
+            if s.get("is_exit", False):
+                y_var = num_c + s_idx
+                prod = s["prod"]
+                p_idxs = pair_to_cands.get((prod[0], prod[1]), []) if prod else []
+                cols = p_idxs + [y_var]
+                vals = [1.0] * len(cols)
+                h.addRow(1.0, inf, len(cols), cols, vals)
+
+        return h
+
+    exit_const = sum(float(s["sigma"]) for s in selects if s.get("is_exit", False))
+
+    h_lp = build_model(is_mip=False)
+    h_lp.run()
+    lp_ub = h_lp.getObjectiveValue() + exit_const
+
+    def build_model_with_topo():
+        h_t = build_model(is_mip=True)
+        m_big = float(nl + nr)
+        t_l_base = total_vars
+        t_r_base = total_vars + nl
+        h_t.addVars(nl + nr, [0.0] * (nl + nr), [m_big] * (nl + nr))
+        for u1, u2 in edges_l:
+            h_t.addRow(-inf, -1.0, 2, [t_l_base + u1, t_l_base + u2], [1.0, -1.0])
+        for v1, v2 in edges_r:
+            h_t.addRow(-inf, -1.0, 2, [t_r_base + v1, t_r_base + v2], [1.0, -1.0])
+        for (u, v), p_idxs in pair_to_cands.items():
+            cols1 = [t_l_base + u, t_r_base + v] + p_idxs
+            vals1 = [1.0, -1.0] + [m_big] * len(p_idxs)
+            h_t.addRow(-inf, m_big, len(cols1), cols1, vals1)
+            cols2 = [t_r_base + v, t_l_base + u] + p_idxs
+            vals2 = [1.0, -1.0] + [m_big] * len(p_idxs)
+            h_t.addRow(-inf, m_big, len(cols2), cols2, vals2)
+        return h_t
+
+    h = build_model(is_mip=True)
+    cuts = 0
+    used_topo = False
+    matched_pairs = []
+    status_str = "UNKNOWN"
+    best_obj = 0.0
+    mip_dual = lp_ub
+
+    for _ in range(32):
+        h.run()
+        st = h.getModelStatus()
+        status_str = _normalize_status(h, st, used_topo)
+        info = h.getInfo()
+        sol = h.getSolution().col_value
+        if not sol or len(sol) < total_vars:
+            matched_pairs = []
+            best_obj = 0.0
+            break
+
+        matched_pairs = []
+        seen_pairs = set()
+        for idx, c in enumerate(cands):
+            if sol[idx] > 0.5:
+                pk = (c["u"], c["v"])
+                if pk not in seen_pairs:
+                    seen_pairs.add(pk)
+                    matched_pairs.append(pk)
+
+        best_obj = h.getObjectiveValue() + exit_const
+        mip_dual = info.mip_dual_bound + exit_const if hasattr(info, "mip_dual_bound") else lp_ub
+
+        cyc_pairs = find_minimal_cycle_pairs(nl, nr, edges_l, edges_r, matched_pairs)
+        if not cyc_pairs:
+            break
+
+        cuts += 1
+        if cuts >= 3 and not used_topo and (nl + nr) <= 120:
+            h = build_model_with_topo()
+            used_topo = True
+            continue
+
+        cols = []
+        for a, b in cyc_pairs:
+            cols.extend(pair_to_cands[(a, b)])
+        h.addRow(-inf, float(len(cyc_pairs) - 1), len(cols), cols, [1.0] * len(cols))
+
+    while True:
+        cyc_pairs = find_minimal_cycle_pairs(nl, nr, edges_l, edges_r, matched_pairs)
+        if not cyc_pairs:
+            break
+        pair_best_b = {
+            pk: max(cands[i]["b"] for i in pair_to_cands[pk]) for pk in cyc_pairs
+        }
+        drop = min(cyc_pairs, key=lambda pk: pair_best_b[pk])
+        matched_pairs = [p for p in matched_pairs if p != drop]
+        status_str += "+CYC_REPAIR"
+
+    ms = (time.perf_counter() - t0) * 1000.0
+    stats = {
+        "fn": data.get("fn", ""),
+        "L": data.get("L", ""),
+        "R": data.get("R", ""),
+        "NL": nl, "NR": nr,
+        "num_c": num_c, "num_s": num_s,
+        "status": status_str,
+        "obj": round(best_obj, 8),
+        "lp_ub": round(lp_ub, 8),
+        "mip_dual": round(mip_dual, 8),
+        "cuts": cuts,
+        "used_topo": used_topo,
+        "matched": len(matched_pairs),
+        "ms": round(ms, 2),
+    }
+    return matched_pairs, stats
+
+
+def solve_instance_with_guard(
+    data,
+    time_limit=60.0,
+    warm_start_cands=None,
+    kappa=None,
+    kappa0=None,
+    hmax=None,
+    eps_g=1e-6,
+):
+    """
+    Full ILP solver (--with-guard): matching x_m + select y_s + guard g_w +
+    layer h_w in 0..HMAX + branch segment count H in 0..HMAX.
+    Returns (plan_dict, stats_dict).
+    """
+    t0 = time.perf_counter()
+    nl = data["NL"]
+    nr = data["NR"]
+    edges_l = data["edgesL"]
+    edges_r = data["edgesR"]
+    cands = data["cands"]
+    selects = data["selects"]
+    non_spec_l = data.get("nonSpecL", [0] * nl)
+    non_spec_r = data.get("nonSpecR", [0] * nr)
+
+    if hmax is None:
+        hmax = int(data.get("maxBranchSplits", 16))
+    if kappa is None:
+        kappa = float(data.get("costSplit1Way", 4.0))
+    if kappa0 is None:
+        is_canon = bool(data.get("isCanonicalDiamond", True))
+        kappa0 = float(data.get("costSplit2Way", 7.0)) if is_canon else 0.0
+
+    num_c = len(cands)
+    num_s = len(selects)
+    exit_const = sum(float(s["sigma"]) for s in selects if s.get("is_exit", False))
+    obj_offset = exit_const + kappa0
+
+    # Handle empty candidate set analytically
+    if num_c == 0:
+        sol0 = derive_full_solution(data, [], kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g)
+        ms = (time.perf_counter() - t0) * 1000.0
+        plan = {
+            "fn": data.get("fn", ""), "L": data.get("L", ""), "R": data.get("R", ""),
+            "NL": nl, "NR": nr, "chosen_cands": [], "pairs": [],
+            "y": sol0["y"], "gL": sol0["gL"], "gR": sol0["gR"],
+            "hL": sol0["hL"], "hR": sol0["hR"], "H": sol0["H"],
+            "status": "EMPTY", "obj_full": round(sol0["obj_full"], 8),
+        }
+        stats = {
+            "fn": data.get("fn", ""), "L": data.get("L", ""), "R": data.get("R", ""),
+            "NL": nl, "NR": nr, "num_c": 0, "num_s": num_s,
+            "status": "EMPTY", "obj_full": round(sol0["obj_full"], 8),
+            "H": sol0["H"], "lp_ub": round(sol0["obj_full"], 8),
+            "mip_dual": round(sol0["obj_full"], 8),
+            "cuts": 0, "used_topo": False, "matched": 0,
+            "ws_obj": round(sol0["obj_full"], 8), "ws_H": sol0["H"],
+            "ms": round(ms, 2),
+        }
+        return plan, stats
+
+    pair_to_cands = collections.defaultdict(list)
+    u_to_cands = collections.defaultdict(list)
+    v_to_cands = collections.defaultdict(list)
+    for idx, c in enumerate(cands):
+        u, v = c["u"], c["v"]
+        pair_to_cands[(u, v)].append(idx)
+        u_to_cands[u].append(idx)
+        v_to_cands[v].append(idx)
+
+    # Variable index layout:
+    #   x:   0 .. num_c - 1
+    #   y:   num_c .. num_c + num_s - 1
+    #   gL:  g_l_base .. g_l_base + nl - 1
+    #   gR:  g_r_base .. g_r_base + nr - 1
+    #   hL:  h_l_base .. h_l_base + nl - 1
+    #   hR:  h_r_base .. h_r_base + nr - 1
+    #   H:   h_var
+    g_l_base = num_c + num_s
+    g_r_base = g_l_base + nl
+    h_l_base = g_r_base + nr
+    h_r_base = h_l_base + nl
+    h_var = h_r_base + nr
+    total_vars = h_var + 1
+    inf = highspy.kHighsInf
+
+    # Build feasible warm start if provided (falling back to empty matching if H > HMAX)
+    ws = None
+    if warm_start_cands is not None:
+        ws_try = derive_full_solution(
+            data, warm_start_cands, kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+        )
+        if ws_try is not None and ws_try["feasible_hmax"]:
+            ok, _ = verify_full_solution(data, ws_try, hmax=hmax)
+            if ok:
+                ws = ws_try
+    if ws is None:
+        ws_empty = derive_full_solution(
+            data, [], kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+        )
+        if ws_empty is not None and ws_empty["feasible_hmax"]:
+            ws = ws_empty
+
+    def build_model(is_mip=True, remaining_tl=None):
+        h = highspy.Highs()
+        h.silent()
+        tl_use = float(time_limit if remaining_tl is None else max(0.1, remaining_tl))
+        h.setOptionValue("time_limit", tl_use)
+        h.setOptionValue("mip_rel_gap", 1e-6)
+        h.setOptionValue("mip_abs_gap", 1e-6)
+        h.setOptionValue("threads", 1)
+        h.changeObjectiveSense(highspy.ObjSense.kMaximize)
+
+        lowers = [0.0] * total_vars
+        uppers = (
+            [1.0] * (num_c + num_s + nl + nr)
+            + [float(hmax)] * (nl + nr + 1)
+        )
+        costs = (
+            [float(c["b"]) for c in cands]
+            + [-float(s["sigma"]) for s in selects]
+            + [-float(eps_g)] * (nl + nr)
+            + [0.0] * (nl + nr)
+            + [-float(kappa)]
+        )
+        h.addVars(total_vars, lowers, uppers)
+        for i, coeff in enumerate(costs):
+            if coeff != 0.0:
+                h.changeColCost(i, coeff)
+        if is_mip:
+            for i in range(total_vars):
+                h.changeColIntegrality(i, highspy.HighsVarType.kInteger)
+
+        # (C1) One-to-one matching
+        for u, idxs in u_to_cands.items():
+            if len(idxs) > 1:
+                h.addRow(-inf, 1.0, len(idxs), idxs, [1.0] * len(idxs))
+        for v, idxs in v_to_cands.items():
+            if len(idxs) > 1:
+                h.addRow(-inf, 1.0, len(idxs), idxs, [1.0] * len(idxs))
+
+        # (C3) Clique-Aggregated Select coverage
         us_groups = collections.defaultdict(list)
         vs_groups = collections.defaultdict(list)
         for m_idx, c in enumerate(cands):
@@ -219,33 +820,82 @@ def solve_instance(data, time_limit=8.0):
                 vals = [1.0] * len(cols)
                 h.addRow(1.0, inf, len(cols), cols, vals)
 
+        # (G1) NonSpec w: g_w + mu_w >= 1
+        # (G3) All w:     g_w + mu_w <= 1
+        for u in range(nl):
+            idxs = u_to_cands.get(u, [])
+            cols = [g_l_base + u] + idxs
+            vals = [1.0] * len(cols)
+            if non_spec_l[u]:
+                # G1 + G3 together: g_u + mu_u == 1
+                h.addRow(1.0, 1.0, len(cols), cols, vals)
+            elif idxs:
+                # G3 only: g_u + mu_u <= 1
+                h.addRow(-inf, 1.0, len(cols), cols, vals)
+        for v in range(nr):
+            idxs = v_to_cands.get(v, [])
+            cols = [g_r_base + v] + idxs
+            vals = [1.0] * len(cols)
+            if non_spec_r[v]:
+                h.addRow(1.0, 1.0, len(cols), cols, vals)
+            elif idxs:
+                h.addRow(-inf, 1.0, len(cols), cols, vals)
+
+        # (G2) Edge a->w: g_w - g_a + mu_w >= 0
+        # (L1) Edge a->b: h_b - h_a >= 0
+        # (L3) Edge a->b: h_b - h_a - HMAX * g_a + HMAX * g_b >= 1 - HMAX
+        m_h = float(hmax)
+        for a, b in edges_l:
+            b_idxs = u_to_cands.get(b, [])
+            g2_cols = [g_l_base + b, g_l_base + a] + b_idxs
+            g2_vals = [1.0, -1.0] + [1.0] * len(b_idxs)
+            h.addRow(0.0, inf, len(g2_cols), g2_cols, g2_vals)
+            h.addRow(0.0, inf, 2, [h_l_base + b, h_l_base + a], [1.0, -1.0])
+            h.addRow(
+                1.0 - m_h, inf, 4,
+                [h_l_base + b, h_l_base + a, g_l_base + a, g_l_base + b],
+                [1.0, -1.0, -m_h, m_h],
+            )
+        for a, b in edges_r:
+            b_idxs = v_to_cands.get(b, [])
+            g2_cols = [g_r_base + b, g_r_base + a] + b_idxs
+            g2_vals = [1.0, -1.0] + [1.0] * len(b_idxs)
+            h.addRow(0.0, inf, len(g2_cols), g2_cols, g2_vals)
+            h.addRow(0.0, inf, 2, [h_r_base + b, h_r_base + a], [1.0, -1.0])
+            h.addRow(
+                1.0 - m_h, inf, 4,
+                [h_r_base + b, h_r_base + a, g_r_base + a, g_r_base + b],
+                [1.0, -1.0, -m_h, m_h],
+            )
+
+        # (L2) Merged pair (u,v): h_u - h_v + HMAX * X_uv <= HMAX and symmetric
+        for (u, v), p_idxs in pair_to_cands.items():
+            cols1 = [h_l_base + u, h_r_base + v] + p_idxs
+            vals1 = [1.0, -1.0] + [m_h] * len(p_idxs)
+            h.addRow(-inf, m_h, len(cols1), cols1, vals1)
+            cols2 = [h_r_base + v, h_l_base + u] + p_idxs
+            vals2 = [1.0, -1.0] + [m_h] * len(p_idxs)
+            h.addRow(-inf, m_h, len(cols2), cols2, vals2)
+
+        # (L4) All w: H - h_w - (HMAX + 1) * g_w >= -HMAX
+        m_h1 = float(hmax + 1)
+        for u in range(nl):
+            h.addRow(-m_h, inf, 3, [h_var, h_l_base + u, g_l_base + u], [1.0, -1.0, -m_h1])
+        for v in range(nr):
+            h.addRow(-m_h, inf, 3, [h_var, h_r_base + v, g_r_base + v], [1.0, -1.0, -m_h1])
+
         return h
 
-    exit_const = sum(float(s["sigma"]) for s in selects if s.get("is_exit", False))
-
-    # 1. Root LP relaxation bound (for gap certification)
-    h_lp = build_model(is_mip=False)
-    h_lp.run()
-    lp_ub = h_lp.getObjectiveValue() + exit_const
-
-    # 2. Exact MILP + Lazy Cycle-Elimination Cuts (auto-upgrades to exact big-M
-    #    topological labels t(u), t(v) when >= 3 lazy cuts occur on small/medium
-    #    blocks like cholla_exact, guaranteeing 100% exact acyclic optimality!)
-    def build_model_with_topo():
-        h_t = build_model(is_mip=True)
-        # Add continuous topological labels t_L[0..nl-1], t_R[0..nr-1] in [0, M_big]
+    def build_model_with_topo(remaining_tl=None):
+        h_t = build_model(is_mip=True, remaining_tl=remaining_tl)
         m_big = float(nl + nr)
         t_l_base = total_vars
         t_r_base = total_vars + nl
         h_t.addVars(nl + nr, [0.0] * (nl + nr), [m_big] * (nl + nr))
-        # Strict DAG edges: t(a) - t(b) <= -1
         for u1, u2 in edges_l:
             h_t.addRow(-inf, -1.0, 2, [t_l_base + u1, t_l_base + u2], [1.0, -1.0])
         for v1, v2 in edges_r:
             h_t.addRow(-inf, -1.0, 2, [t_r_base + v1, t_r_base + v2], [1.0, -1.0])
-        # Contraction equality when X_{u,v} = 1:
-        #   t_L(u) - t_R(v) + M * X_{u,v} <= M
-        #   t_R(v) - t_L(u) + M * X_{u,v} <= M
         for (u, v), p_idxs in pair_to_cands.items():
             cols1 = [t_l_base + u, t_r_base + v] + p_idxs
             vals1 = [1.0, -1.0] + [m_big] * len(p_idxs)
@@ -255,105 +905,378 @@ def solve_instance(data, time_limit=8.0):
             h_t.addRow(-inf, m_big, len(cols2), cols2, vals2)
         return h_t
 
+    def apply_warm_start(h_mod, with_topo=False):
+        if ws is None:
+            return
+        sol_obj = highspy.HighsSolution()
+        sol_obj.col_value = ws["col_guard_topo"] if with_topo else ws["col_guard"]
+        h_mod.setSolution(sol_obj)
+
+    # 1. Root LP relaxation bound
+    h_lp = build_model(is_mip=False)
+    h_lp.run()
+    lp_ub = h_lp.getObjectiveValue() + obj_offset
+
+    # 2. Full MILP with lazy cycle cuts (auto-upgrading to +TOPO at cuts >= 3 if NL+NR <= 120)
     h = build_model(is_mip=True)
+    apply_warm_start(h, with_topo=False)
+
     cuts = 0
     used_topo = False
-    matched_pairs = []
+    chosen_cands = []
+    sol_vec = None
     status_str = "UNKNOWN"
-    best_obj = 0.0
+    best_obj = ws["obj_full"] if ws is not None else 0.0
     mip_dual = lp_ub
+    raw_status = None
 
     for _ in range(32):
+        elapsed = time.perf_counter() - t0
+        rem = float(time_limit) - elapsed
+        if rem <= 0.05 and cuts > 0:
+            status_str = "Timeout" + ("+TOPO" if used_topo else "")
+            break
+        h.setOptionValue("time_limit", max(0.1, rem))
         h.run()
-        st = h.getModelStatus()
-        status_str = h.modelStatusToString(st) + ("+TOPO" if used_topo else "")
+        raw_status = h.getModelStatus()
+        status_str = _normalize_status(h, raw_status, used_topo)
         info = h.getInfo()
-        sol = h.getSolution().col_value
-        if not sol or len(sol) < total_vars:
-            matched_pairs = []
-            best_obj = 0.0
+        sol_vec = h.getSolution().col_value
+        if not sol_vec or len(sol_vec) < total_vars:
+            if ws is not None:
+                chosen_cands = list(ws["chosen_cands"])
+                sol_vec = ws["col_guard"]
+                best_obj = ws["obj_full"]
+                status_str += "+WS_FALLBACK"
+            else:
+                chosen_cands = []
+                sol_vec = None
+                best_obj = 0.0
             break
 
-        matched_pairs = []
-        seen_pairs = set()
-        for idx, c in enumerate(cands):
-            if sol[idx] > 0.5:
-                pk = (c["u"], c["v"])
-                if pk not in seen_pairs:
-                    seen_pairs.add(pk)
-                    matched_pairs.append(pk)
-
-        best_obj = h.getObjectiveValue() + exit_const
-        mip_dual = info.mip_dual_bound + exit_const if hasattr(info, "mip_dual_bound") else lp_ub
+        chosen_cands = [idx for idx in range(num_c) if sol_vec[idx] > 0.5]
+        matched_pairs = [(cands[i]["u"], cands[i]["v"]) for i in chosen_cands]
+        best_obj = h.getObjectiveValue() + obj_offset
+        if hasattr(info, "mip_dual_bound") and info.mip_dual_bound < 1e20:
+            mip_dual = info.mip_dual_bound + obj_offset
+        else:
+            mip_dual = lp_ub
 
         cyc_pairs = find_minimal_cycle_pairs(nl, nr, edges_l, edges_r, matched_pairs)
         if not cyc_pairs:
             break
 
+        # If we already timed out with a cycle, stop looping and go to CYC_REPAIR
+        if raw_status == highspy.HighsModelStatus.kTimeLimit:
+            break
+
         cuts += 1
         if cuts >= 3 and not used_topo and (nl + nr) <= 120:
-            h = build_model_with_topo()
+            rem2 = max(0.1, float(time_limit) - (time.perf_counter() - t0))
+            h = build_model_with_topo(remaining_tl=rem2)
+            apply_warm_start(h, with_topo=True)
             used_topo = True
             continue
 
-        # Add lazy cycle cut: sum_{(a,b) in cyc_pairs} X_{a,b} <= |cyc_pairs| - 1
         cols = []
         for a, b in cyc_pairs:
             cols.extend(pair_to_cands[(a, b)])
         h.addRow(-inf, float(len(cyc_pairs) - 1), len(cols), cols, [1.0] * len(cols))
 
     # Guarantee acyclic output even if HiGHS hit time_limit before resolving a cut
+    repaired = False
     while True:
+        matched_pairs = [(cands[i]["u"], cands[i]["v"]) for i in chosen_cands]
         cyc_pairs = find_minimal_cycle_pairs(nl, nr, edges_l, edges_r, matched_pairs)
         if not cyc_pairs:
             break
-        # Drop lowest-benefit pair on the cycle
         pair_best_b = {
             pk: max(cands[i]["b"] for i in pair_to_cands[pk]) for pk in cyc_pairs
         }
         drop = min(cyc_pairs, key=lambda pk: pair_best_b[pk])
-        matched_pairs = [p for p in matched_pairs if p != drop]
+        chosen_cands = [i for i in chosen_cands if (cands[i]["u"], cands[i]["v"]) != drop]
+        repaired = True
+
+    if repaired:
         status_str += "+CYC_REPAIR"
+        derived = derive_full_solution(
+            data, chosen_cands, kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+        )
+        if derived is None or not derived["feasible_hmax"]:
+            derived = ws if ws is not None else derive_full_solution(
+                data, [], kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+            )
+            chosen_cands = list(derived["chosen_cands"])
+            status_str += "+WS_FALLBACK"
+        y_vec = derived["y"]
+        g_l, g_r = derived["gL"], derived["gR"]
+        h_l, h_r = derived["hL"], derived["hR"]
+        H_val = derived["H"]
+        best_obj = derived["obj_full"]
+    elif sol_vec is not None and len(sol_vec) >= total_vars:
+        y_vec = [1 if sol_vec[num_c + s] > 0.5 else 0 for s in range(num_s)]
+        g_l = [1 if sol_vec[g_l_base + u] > 0.5 else 0 for u in range(nl)]
+        g_r = [1 if sol_vec[g_r_base + v] > 0.5 else 0 for v in range(nr)]
+        h_l = [int(round(sol_vec[h_l_base + u])) for u in range(nl)]
+        h_r = [int(round(sol_vec[h_r_base + v])) for v in range(nr)]
+        H_val = int(round(sol_vec[h_var]))
+    else:
+        derived = derive_full_solution(
+            data, [], kappa=kappa, kappa0=kappa0, hmax=hmax, eps_g=eps_g
+        )
+        chosen_cands = []
+        y_vec = derived["y"]
+        g_l, g_r = derived["gL"], derived["gR"]
+        h_l, h_r = derived["hL"], derived["hR"]
+        H_val = derived["H"]
+        best_obj = derived["obj_full"]
+
+    # Flag warm-start non-improvement honestly on timeout
+    if "Timeout" in status_str and ws is not None:
+        if best_obj <= ws["obj_full"] + 1e-6 and "+WS_FALLBACK" not in status_str:
+            status_str += "+WS_NO_IMPROVE"
+
+    # Independent verification of every constraint on the returned solution
+    check_sol = {
+        "x": [1 if i in set(chosen_cands) else 0 for i in range(num_c)],
+        "y": y_vec, "gL": g_l, "gR": g_r, "hL": h_l, "hR": h_r, "H": H_val,
+    }
+    ok, reason = verify_full_solution(data, check_sol, hmax=hmax)
+    if not ok:
+        raise RuntimeError(f"Full ILP constraint violation ({reason}) on {data.get('fn')}:{data.get('L')}")
 
     ms = (time.perf_counter() - t0) * 1000.0
+    pairs_with_o = [
+        {"u": cands[i]["u"], "v": cands[i]["v"], "o": cands[i]["o"], "idx": i}
+        for i in chosen_cands
+    ]
+    plan = {
+        "fn": data.get("fn", ""),
+        "L": data.get("L", ""),
+        "R": data.get("R", ""),
+        "NL": nl,
+        "NR": nr,
+        "chosen_cands": chosen_cands,
+        "pairs": pairs_with_o,
+        "y": y_vec,
+        "gL": g_l,
+        "gR": g_r,
+        "hL": h_l,
+        "hR": h_r,
+        "H": H_val,
+        "status": status_str,
+        "obj_full": round(best_obj, 8),
+    }
     stats = {
         "fn": data.get("fn", ""),
         "L": data.get("L", ""),
         "R": data.get("R", ""),
-        "NL": nl, "NR": nr,
-        "num_c": num_c, "num_s": num_s,
+        "NL": nl,
+        "NR": nr,
+        "num_c": num_c,
+        "num_s": num_s,
         "status": status_str,
-        "obj": round(best_obj, 8),
+        "obj_full": round(best_obj, 8),
+        "H": H_val,
         "lp_ub": round(lp_ub, 8),
         "mip_dual": round(mip_dual, 8),
         "cuts": cuts,
-        "matched": len(matched_pairs),
+        "used_topo": used_topo,
+        "matched": len(chosen_cands),
+        "ws_obj": round(ws["obj_full"], 8) if ws is not None else None,
+        "ws_H": ws["H"] if ws is not None else None,
         "ms": round(ms, 2),
     }
-    return matched_pairs, stats
+    return plan, stats
+
+
+def _batch_worker(task):
+    json_path, bench, tl_small, tl_large, small_thresh, lag_bin, plan_dir, old_tl = task
+    with open(json_path, "r") as f:
+        data = json.load(f)
+    nl, nr = data["NL"], data["NR"]
+    tl_full = tl_small if (nl + nr) <= small_thresh else tl_large
+
+    # 1. Solve old Stage-1 ILP (without guard)
+    old_pairs, old_stats = solve_instance(data, time_limit=old_tl)
+
+    # 2. LagFlow warm start
+    ws_cands = get_lagflow_warm_start_cands(data, lag_bin) if lag_bin else None
+
+    # 3. Solve full ILP (--with-guard)
+    plan, full_stats = solve_instance_with_guard(
+        data, time_limit=tl_full, warm_start_cands=ws_cands
+    )
+
+    if plan_dir:
+        os.makedirs(os.path.join(plan_dir, bench), exist_ok=True)
+        base = os.path.basename(json_path)
+        plan["bench"] = bench
+        plan["source_json"] = base
+        plan["old_pairs"] = [[u, v] for u, v in old_pairs]
+        plan["obj_old"] = old_stats["obj"]
+        plan["status_old"] = old_stats["status"]
+        with open(os.path.join(plan_dir, bench, base), "w") as pf:
+            json.dump(plan, pf)
+
+    row = {
+        "bench": bench,
+        "file": os.path.basename(json_path),
+        "fn": full_stats["fn"],
+        "L": full_stats["L"],
+        "R": full_stats["R"],
+        "NL": nl,
+        "NR": nr,
+        "num_c": full_stats["num_c"],
+        "status": full_stats["status"],
+        "status_old": old_stats["status"],
+        "obj_old": old_stats["obj"],
+        "obj_full": full_stats["obj_full"],
+        "H": full_stats["H"],
+        "lp_ub": full_stats["lp_ub"],
+        "mip_dual": full_stats["mip_dual"],
+        "ms": full_stats["ms"],
+        "ms_old": old_stats["ms"],
+        "cuts": full_stats["cuts"],
+        "used_topo": full_stats["used_topo"],
+        "ws_obj": full_stats["ws_obj"],
+        "ws_H": full_stats["ws_H"],
+    }
+    return row
+
+
+def run_self_check():
+    """Verify the 3-instruction example from the specification by exact solve."""
+    # L: x=load p (nonSpec); t=fmul x,k (spec); store t (nonSpec)
+    # R: s=fmul z,k (spec)
+    ex = {
+        "fn": "self_check", "L": "L", "R": "R",
+        "NL": 3, "NR": 1,
+        "isCanonicalDiamond": True,
+        "costSplit1Way": 4.0, "costSplit2Way": 7.0, "maxBranchSplits": 16,
+        "nonSpecL": [1, 0, 1], "nonSpecR": [0],
+        "edgesL": [[0, 1], [1, 2]], "edgesR": [],
+        "cands": [{"u": 1, "v": 0, "o": 0, "b": 1.0, "reqs": [0]}],
+        "selects": [{"sigma": 1.0, "prod": None, "is_exit": False}],
+    }
+    sol_no_merge = derive_full_solution(ex, [])
+    sol_merge = derive_full_solution(ex, [0])
+    plan_opt, stats_opt = solve_instance_with_guard(ex, time_limit=10.0)
+    assert sol_no_merge["H"] == 1, f"Expected H=1 for no-merge, got {sol_no_merge['H']}"
+    assert sol_merge["H"] == 2, f"Expected H=2 for merge, got {sol_merge['H']}"
+    assert plan_opt["H"] == 1 and plan_opt["chosen_cands"] == [], (
+        f"Expected optimal no-merge H=1, got {plan_opt}"
+    )
+    print("SELF-CHECK PASS:")
+    print(f"  No-merge (x1=0): gL={sol_no_merge['gL']} gR={sol_no_merge['gR']} "
+          f"hL={sol_no_merge['hL']} hR={sol_no_merge['hR']} H={sol_no_merge['H']} "
+          f"obj={sol_no_merge['obj_full']:.6f}")
+    print(f"  Merge    (x1=1): gL={sol_merge['gL']} gR={sol_merge['gR']} "
+          f"hL={sol_merge['hL']} hR={sol_merge['hR']} H={sol_merge['H']} "
+          f"obj={sol_merge['obj_full']:.6f}")
+    print(f"  ILP Opt        : status={stats_opt['status']} chosen={plan_opt['chosen_cands']} "
+          f"H={plan_opt['H']} obj={stats_opt['obj_full']:.6f}")
 
 
 def main():
-    if len(sys.argv) < 3:
-        sys.stderr.write("Usage: ilp_stage1_oracle.py <in.json> <out.txt> [log.jsonl] [time_limit]\n")
-        sys.exit(2)
-    in_path = sys.argv[1]
-    out_path = sys.argv[2]
-    log_path = sys.argv[3] if len(sys.argv) >= 4 and sys.argv[3] else ""
-    tl = float(sys.argv[4]) if len(sys.argv) >= 5 else 8.0
+    # Fast path: preserve exact positional CLI when no --flags are passed
+    if len(sys.argv) >= 3 and not any(a.startswith("--") for a in sys.argv[1:]):
+        in_path = sys.argv[1]
+        out_path = sys.argv[2]
+        log_path = sys.argv[3] if len(sys.argv) >= 4 and sys.argv[3] else ""
+        tl = float(sys.argv[4]) if len(sys.argv) >= 5 else 8.0
+        with open(in_path, "r") as f:
+            data = json.load(f)
+        pairs, stats = solve_instance(data, time_limit=tl)
+        with open(out_path, "w") as f:
+            f.write(f"{stats['obj']:.6f}\n")
+            for u, v in pairs:
+                f.write(f"{u} {v}\n")
+        if log_path:
+            with open(log_path, "a") as f:
+                f.write(json.dumps(stats) + "\n")
+        return
 
-    with open(in_path, "r") as f:
+    ap = argparse.ArgumentParser(description="Stage-1 / Full Guard ILP Solver (HiGHS)")
+    ap.add_argument("in_path", nargs="?", help="Input JSON path (single-block mode)")
+    ap.add_argument("out_path", nargs="?", help="Output matching .txt path (single-block mode)")
+    ap.add_argument("log_path", nargs="?", default="", help="Optional JSONL log path")
+    ap.add_argument("time_limit", nargs="?", type=float, default=60.0, help="Time limit (s)")
+    ap.add_argument("--with-guard", action="store_true", help="Enable full ILP with guard segments (G1-G3, L1-L4)")
+    ap.add_argument("--lag-bin", default="", help="Path to lag_offline_verify binary for warm start")
+    ap.add_argument("--plan-out", default="", help="Optional output path for full ILP plan JSON")
+    ap.add_argument("--self-check", action="store_true", help="Run built-in 3-instruction self-check")
+    # Batch parallel mode
+    ap.add_argument("--batch-list", default="", help="JSON file listing [{bench, path}, ...] for parallel solve")
+    ap.add_argument("--batch-out", default="", help="Output JSONL for batch mode")
+    ap.add_argument("--plan-dir", default="", help="Directory to store per-block full ILP plan JSONs")
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 2))
+    ap.add_argument("--tl-small", type=float, default=60.0)
+    ap.add_argument("--tl-large", type=float, default=600.0)
+    ap.add_argument("--old-tl", type=float, default=60.0)
+    ap.add_argument("--small-thresh", type=int, default=80)
+    args = ap.parse_args()
+
+    if args.self_check:
+        run_self_check()
+        return
+
+    if args.batch_list:
+        with open(args.batch_list, "r") as f:
+            items = json.load(f)
+        tasks = [
+            (
+                it["path"], it["bench"], args.tl_small, args.tl_large,
+                args.small_thresh, args.lag_bin, args.plan_dir, args.old_tl,
+            )
+            for it in items
+        ]
+        # Sort largest first to avoid straggler tail in multiprocessing pool
+        tasks.sort(key=lambda t: os.path.getsize(t[0]), reverse=True)
+        rows = []
+        with mp.Pool(processes=args.jobs) as pool:
+            for row in pool.imap_unordered(_batch_worker, tasks):
+                rows.append(row)
+        rows.sort(key=lambda r: (r["bench"], r["file"]))
+        if args.batch_out:
+            os.makedirs(os.path.dirname(os.path.abspath(args.batch_out)), exist_ok=True)
+            with open(args.batch_out, "w") as out_f:
+                for r in rows:
+                    out_f.write(json.dumps(r) + "\n")
+        print(f"Batch complete: {len(rows)} blocks -> {args.batch_out}")
+        return
+
+    if not args.in_path or not args.out_path:
+        ap.print_help(sys.stderr)
+        sys.exit(2)
+
+    with open(args.in_path, "r") as f:
         data = json.load(f)
 
-    pairs, stats = solve_instance(data, time_limit=tl)
+    if not args.with_guard:
+        pairs, stats = solve_instance(data, time_limit=args.time_limit)
+        with open(args.out_path, "w") as f:
+            f.write(f"{stats['obj']:.6f}\n")
+            for u, v in pairs:
+                f.write(f"{u} {v}\n")
+        if args.log_path:
+            with open(args.log_path, "a") as f:
+                f.write(json.dumps(stats) + "\n")
+        return
 
-    with open(out_path, "w") as f:
-        f.write(f"{stats['obj']:.6f}\n")
-        for u, v in pairs:
-            f.write(f"{u} {v}\n")
-
-    if log_path:
-        with open(log_path, "a") as f:
+    ws_cands = get_lagflow_warm_start_cands(data, args.lag_bin) if args.lag_bin else None
+    plan, stats = solve_instance_with_guard(
+        data, time_limit=args.time_limit, warm_start_cands=ws_cands
+    )
+    with open(args.out_path, "w") as f:
+        f.write(f"{stats['obj_full']:.6f}\n")
+        for p in plan["pairs"]:
+            f.write(f"{p['u']} {p['v']}\n")
+    if args.plan_out:
+        with open(args.plan_out, "w") as pf:
+            json.dump(plan, pf, indent=2)
+    if args.log_path:
+        with open(args.log_path, "a") as f:
             f.write(json.dumps(stats) + "\n")
 
 
