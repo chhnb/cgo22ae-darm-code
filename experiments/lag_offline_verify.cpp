@@ -16,6 +16,7 @@ int main(int argc, char **argv) {
     return 2;
   }
   unsigned MaxIters = (argc >= 3) ? static_cast<unsigned>(std::atoi(argv[2])) : 50;
+  const char *DumpCandsPath = (argc >= 4 && argv[3][0] != '\0') ? argv[3] : nullptr;
 
   darm_stage1::Stage1Instance Inst;
   unsigned NumEL, NumER, NumC, NumS;
@@ -60,6 +61,12 @@ int main(int argc, char **argv) {
     if (++DR[Inst.Cands[CIdx].V] > 1) C1Ok = false;
   }
   double ReObj = darm_stage1::computeExactObjective(Inst, Res.ChosenCands);
+
+  if (DumpCandsPath) {
+    std::ofstream Out(DumpCandsPath);
+    for (unsigned CIdx : Res.ChosenCands)
+      Out << CIdx << "\n";
+  }
 
   std::printf("%.6f %.6f %.6f %u %u %zu %d %d %.3f\n", Res.PrimalObj, Res.DualUB,
               ReObj, Res.Iters, Res.CycCuts, Res.Matching.size(), C1Ok ? 1 : 0,

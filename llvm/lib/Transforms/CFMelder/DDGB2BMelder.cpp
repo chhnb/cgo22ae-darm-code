@@ -1414,6 +1414,11 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         JF << "{\"fn\":\"" << LeftBB->getParent()->getName().str()
            << "\",\"L\":\"" << LeftBB->getName().str() << "\",\"R\":\""
            << RightBB->getName().str() << "\",\"NL\":" << NL << ",\"NR\":" << NR
+           << ",\"isCanonicalDiamond\":"
+           << (Plan.IsCanonicalDiamond ? "true" : "false")
+           << ",\"costSplit1Way\":" << CostSplit1Way.getValue()
+           << ",\"costSplit2Way\":" << CostSplit2Way.getValue()
+           << ",\"maxBranchSplits\":" << MaxBranchSplitsPerBlock.getValue()
            << ",\"nonSpecL\":[";
         for (unsigned U = 0; U < NL; ++U) {
           if (U > 0)
