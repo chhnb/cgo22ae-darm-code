@@ -1,5 +1,6 @@
 #include "DDGB2BMelder.h"
 #include "AcyclicQAPMatcher.h"
+#include "IRDataflowMinCutMatcher.h"
 #include "CFMelderUtils.h"
 #include "InstructionMatch.h"
 #include "llvm/ADT/DenseSet.h"
@@ -152,6 +153,25 @@ static cl::opt<unsigned> ExactQAPNodeBudget(
 static cl::opt<bool> AuditExactQAPOracle(
     "darm-qap-exact-audit", cl::init(false), cl::Hidden,
     cl::desc("Emit ORACLE_EXACT optimality-gap certificates per block pair"));
+
+enum class DDGDataflowMatcherKind { Dataflow, FW };
+
+static cl::opt<DDGDataflowMatcherKind> DDGMatcherMode(
+    "darm-matcher", cl::init(DDGDataflowMatcherKind::Dataflow), cl::Hidden,
+    cl::desc("Select DDG Stage-1 instruction matcher (dataflow = Unified "
+             "Entry-to-Exit Skew-Symmetric Dataflow Min-Cut, fw = Frank-Wolfe)"),
+    cl::values(clEnumValN(DDGDataflowMatcherKind::Dataflow, "dataflow",
+                          "Unified Entry-to-Exit Skew-Symmetric Min-Cut"),
+               clEnumValN(DDGDataflowMatcherKind::FW, "fw",
+                          "Bidirectional Frank-Wolfe QAP")));
+
+static cl::opt<bool> EnableIRDataflowCost(
+    "darm-ir-cost", cl::init(true), cl::Hidden,
+    cl::desc("Enable LLVM IR constant/SSA-twin/pre-barrier-speculation terms"));
+
+static cl::opt<bool> AuditDataflowCutStats(
+    "darm-audit-qpbo", cl::init(false), cl::Hidden,
+    cl::desc("Emit DATAFLOW_STATS optimality & residual-flow statistics"));
 
 } // namespace llvm
 
@@ -1209,17 +1229,52 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   QAPCfg.ExactNodeBudget = ExactQAPNodeBudget;
   QAPCfg.AuditExact = AuditExactQAPOracle;
 
-  auto QAPRes = darm_qap::solveAcyclicQAP(
-      LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, QAPCfg,
-      [&](Instruction *U, Instruction *V) {
-        return canMatchInstructions(U, V);
-      },
-      [&](const Instruction *I) { return isCommutativeBinOp(I); },
-      [&](const Instruction *I) { return getInstructionBenefit(I); },
-      [&](const Instruction *U, const Instruction *V) {
-        return getCoalescingBonus(U, V);
-      },
-      [&](Type *Ty) { return getVGPRSlots(Ty, DL); });
+  auto canMatchCb = [&](Instruction *U, Instruction *V) {
+    return canMatchInstructions(U, V);
+  };
+  auto isCommCb = [&](const Instruction *I) { return isCommutativeBinOp(I); };
+  auto instBenCb = [&](const Instruction *I) {
+    return getInstructionBenefit(I);
+  };
+  auto coalesceCb = [&](const Instruction *U, const Instruction *V) {
+    return getCoalescingBonus(U, V);
+  };
+  auto vgprSlotsCb = [&](Type *Ty) { return getVGPRSlots(Ty, DL); };
+  auto canSpecCb = [&](const Instruction *I) { return canSafelySpeculate(I); };
+
+  darm_qap::AcyclicQAPResult QAPRes;
+  if (DDGMatcherMode == DDGDataflowMatcherKind::Dataflow) {
+    darm_qap::DataflowCutConfig DCfg;
+    DCfg.CostSelectUnit = CostSelectUnit;
+    DCfg.CostSpecFactor = CostSpecFactor;
+    DCfg.EnableIRCost = EnableIRDataflowCost;
+    DCfg.IsNVPTX = Triple(LeftBB->getModule()->getTargetTriple()).isNVPTX();
+    darm_qap::DataflowCutStats DStats;
+    const BasicBlock *ExitBB =
+        Plan.IsCanonicalDiamond ? Plan.MergeBB : nullptr;
+    QAPRes = darm_qap::solveIRDataflowMinCut(
+        LeftBB, RightBB, ExitBB, DDGL, DDGR, DCfg, canMatchCb, isCommCb,
+        instBenCb, coalesceCb, vgprSlotsCb, canSpecCb,
+        AuditDataflowCutStats ? &DStats : nullptr);
+    if (AuditDataflowCutStats && DStats.TotalPairs > 0) {
+      errs() << "DATAFLOW_STATS fn=" << LeftBB->getParent()->getName()
+             << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
+             << " NL=" << NL << " NR=" << NR
+             << " cert_1flow=" << DStats.CertifiedOneFlow
+             << " cert_res_bnb=" << DStats.CertifiedResidualBnB
+             << " large_cone=" << DStats.LargeConeFlow
+             << " extra_flows=" << DStats.ExtraResidualFlows << "\n";
+    }
+    if (EnableExactQAPOracle) {
+      QAPRes = darm_qap::solveAcyclicQAP(
+          LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, QAPCfg,
+          canMatchCb, isCommCb, instBenCb, coalesceCb, vgprSlotsCb, &QAPRes);
+    }
+  } else {
+    QAPRes = darm_qap::solveAcyclicQAP(
+        LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects, QAPCfg,
+        canMatchCb, isCommCb, instBenCb, coalesceCb, vgprSlotsCb);
+  }
 
   DenseSet<PairKey> PreferredPairs(QAPRes.Matching.begin(),
                                    QAPRes.Matching.end());
