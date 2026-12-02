@@ -1629,14 +1629,14 @@ inline bool isAMDGPUInlineConst(const Value *V) {
 /// offline ILP plan hash lookup, and JSON export.
 template <typename BlockDDGT, typename CanMatchFn, typename IsCommFn,
           typename InstBenFn, typename CoalesceFn, typename IsSpecFn,
-          typename VGPRSlotsFn>
+          typename SelectCostFn>
 darm_stage1::Stage1Instance buildStage1Instance(
     const BasicBlock *LeftBB, const BasicBlock *RightBB, const BlockDDGT &DDGL,
     const BlockDDGT &DDGR, const DenseSet<PairKey> &MergePhiSeedSet,
-    const DenseSet<ValPair> &FreeExtSelects, double CostSelectUnit,
-    double SpecAlpha, CanMatchFn &&canMatch, IsCommFn &&isComm2Op,
-    InstBenFn &&getInstBen, CoalesceFn &&getCoalesce, IsSpecFn &&canSpec,
-    VGPRSlotsFn &&getVGPRSlots, unsigned *OutCompatPairCount = nullptr) {
+    const DenseSet<ValPair> &FreeExtSelects, double SpecAlpha,
+    CanMatchFn &&canMatch, IsCommFn &&isComm2Op, InstBenFn &&getInstBen,
+    CoalesceFn &&getCoalesce, IsSpecFn &&canSpec,
+    SelectCostFn &&getSelectCost, unsigned *OutCompatPairCount = nullptr) {
   darm_stage1::Stage1Instance Inst;
   const unsigned NL = DDGL.Insts.size();
   const unsigned NR = DDGR.Insts.size();
@@ -1646,14 +1646,7 @@ darm_stage1::Stage1Instance buildStage1Instance(
     return Inst;
 
   auto sigmaCost = [&](const Value *A, const Value *B) -> double {
-    if (A->getType()->isIntegerTy(1))
-      return 0.5 * CostSelectUnit;
-    int Slots = std::max(1, getVGPRSlots(A->getType()));
-    double Unit = CostSelectUnit;
-    if (isa<Constant>(A) && isa<Constant>(B) && !isAMDGPUInlineConst(A) &&
-        !isAMDGPUInlineConst(B))
-      Unit += 0.75 * CostSelectUnit;
-    return Unit * Slots;
+    return getSelectCost(A, B);
   };
   auto isBadExtSel = [&](Instruction *U, Instruction *V) -> bool {
     if (!isa<SelectInst>(U) || !isa<SelectInst>(V))
@@ -1818,20 +1811,20 @@ inline Stage1MatchResult solveLagrangianFlowOnInstance(
 
 template <typename BlockDDGT, typename CanMatchFn, typename IsCommFn,
           typename InstBenFn, typename CoalesceFn, typename IsSpecFn,
-          typename VGPRSlotsFn>
+          typename SelectCostFn>
 Stage1MatchResult solveLagrangianFlow(
     const BasicBlock *LeftBB, const BasicBlock *RightBB, const BlockDDGT &DDGL,
     const BlockDDGT &DDGR, const DenseSet<PairKey> &MergePhiSeedSet,
     const DenseSet<ValPair> &FreeExtSelects, const LagrangianFlowConfig &Cfg,
     CanMatchFn &&canMatch, IsCommFn &&isComm2Op, InstBenFn &&getInstBen,
-    CoalesceFn &&getCoalesce, IsSpecFn &&canSpec, VGPRSlotsFn &&getVGPRSlots,
-    bool *OutFeasible = nullptr) {
+    CoalesceFn &&getCoalesce, IsSpecFn &&canSpec,
+    SelectCostFn &&getSelectCost, bool *OutFeasible = nullptr) {
   auto Inst = buildStage1Instance(
       LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
-      Cfg.CostSelectUnit, Cfg.SpecAlpha, std::forward<CanMatchFn>(canMatch),
+      Cfg.SpecAlpha, std::forward<CanMatchFn>(canMatch),
       std::forward<IsCommFn>(isComm2Op), std::forward<InstBenFn>(getInstBen),
       std::forward<CoalesceFn>(getCoalesce), std::forward<IsSpecFn>(canSpec),
-      std::forward<VGPRSlotsFn>(getVGPRSlots));
+      std::forward<SelectCostFn>(getSelectCost));
   return solveLagrangianFlowOnInstance(Inst, Cfg, OutFeasible);
 }
 

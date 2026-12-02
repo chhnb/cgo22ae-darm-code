@@ -1180,6 +1180,11 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   DirectILPPlan DirectPlan;
 
   const DARMCostModel &CM = getDARMCostModel();
+  const bool IsNVPTXTarget =
+      Triple(LeftBB->getModule()->getTargetTriple()).isNVPTX();
+  auto getSigma = [&](const Value *A, const Value *B) -> double {
+    return CM.getSelectCost(A, B, DL, IsNVPTXTarget);
+  };
   darm_qap::Stage1MatchResult QAPRes;
   bool UsedExternalILP = false;
 
@@ -1189,7 +1194,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     unsigned CompatPairCount = 0;
     darm_stage1::Stage1Instance S1Inst = darm_qap::buildStage1Instance(
         LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
-        CM.CostSelectUnit, CM.SpecAlpha,
+        CM.SpecAlpha,
         [&](Instruction *U, Instruction *V) {
           return canMatchInstructions(U, V);
         },
@@ -1198,8 +1203,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         [&](const Instruction *U, const Instruction *V) {
           return getCoalescingBonus(U, V);
         },
-        [&](const Instruction *I) { return canSafelySpeculate(I); },
-        [&](Type *Ty) { return getVGPRSlots(Ty, DL); }, &CompatPairCount);
+        [&](const Instruction *I) { return canSafelySpeculate(I); }, getSigma,
+        &CompatPairCount);
 
     if (!S1Inst.Cands.empty() && CompatPairCount <= ILPMaxCands) {
       // Optional offline ILP plan directory (<hash16>.json) for exact replay
@@ -1268,17 +1273,6 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                   if (S.IsExit)
                     DirectPlan.ExitConst += S.Sigma;
                 if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
-                  auto sigmaAudit = [&](const Value *A, const Value *B) -> double {
-                    if (A->getType()->isIntegerTy(1))
-                      return 0.5 * CM.CostSelectUnit;
-                    int Slots = std::max(1, getVGPRSlots(A->getType(), DL));
-                    double Unit = CM.CostSelectUnit;
-                    if (isa<Constant>(A) && isa<Constant>(B) &&
-                        !darm_qap::isAMDGPUInlineConst(A) &&
-                        !darm_qap::isAMDGPUInlineConst(B))
-                      Unit += 0.75 * CM.CostSelectUnit;
-                    return Unit * Slots;
-                  };
                   DenseSet<std::pair<const Value *, const Value *>> SeenUnm;
                   for (PHINode &PN : Plan.MergeBB->phis()) {
                     int IdxL = PN.getBasicBlockIndex(LeftBB);
@@ -1297,7 +1291,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                          MergePhiSeedSet.count(
                              {DDGL.InstToIdx[IL], DDGR.InstToIdx[IR]}));
                     if (!InSeed && SeenUnm.insert({VL, VR}).second)
-                      DirectPlan.UnmodeledExitSel += sigmaAudit(VL, VR);
+                      DirectPlan.UnmodeledExitSel += getSigma(VL, VR);
                   }
                 }
 
@@ -1492,17 +1486,6 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           if (S.IsExit)
             DirectPlan.ExitConst += S.Sigma;
         if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
-          auto sigmaAudit = [&](const Value *A, const Value *B) -> double {
-            if (A->getType()->isIntegerTy(1))
-              return 0.5 * CM.CostSelectUnit;
-            int Slots = std::max(1, getVGPRSlots(A->getType(), DL));
-            double Unit = CM.CostSelectUnit;
-            if (isa<Constant>(A) && isa<Constant>(B) &&
-                !darm_qap::isAMDGPUInlineConst(A) &&
-                !darm_qap::isAMDGPUInlineConst(B))
-              Unit += 0.75 * CM.CostSelectUnit;
-            return Unit * Slots;
-          };
           DenseSet<std::pair<const Value *, const Value *>> SeenUnm;
           for (PHINode &PN : Plan.MergeBB->phis()) {
             int IdxL = PN.getBasicBlockIndex(LeftBB);
@@ -1521,7 +1504,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                  MergePhiSeedSet.count(
                      {DDGL.InstToIdx[IL], DDGR.InstToIdx[IR]}));
             if (!InSeed && SeenUnm.insert({VL, VR}).second)
-              DirectPlan.UnmodeledExitSel += sigmaAudit(VL, VR);
+              DirectPlan.UnmodeledExitSel += getSigma(VL, VR);
           }
         }
         QAPRes.QAPObjective = DirectPlan.ObjFull;
@@ -2062,9 +2045,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       return 0.0;
     if (Commit)
       SimSelectCache.insert(Key);
-    if (OpL->getType()->isIntegerTy(1))
-      return CM.CostSelectUnit * 0.5;
-    return CM.CostSelectUnit * std::max(1, getVGPRSlots(OpL->getType(), DL));
+    return getSigma(OpL, OpR);
   };
 
   SmallVector<unsigned, 32> Ready;
@@ -2457,8 +2438,6 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
 
   // 5. Exact GPU NetGain accounting over finalized segments
   // Re-simulate exact SelectCache & peak VGPR pressure across finalized plan.
-  bool IsNVPTXTarget =
-      Triple(LeftBB->getModule()->getTargetTriple()).isNVPTX();
   int SavedPeakVGPROrig = Plan.Cost.PeakVGPROrig;
 
   auto evaluateSegmentsCost =
@@ -2477,33 +2456,6 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       return reinterpret_cast<intptr_t>(V);
     };
 
-    auto isAMDGPUInlineConstant = [](const Value *V) -> bool {
-      if (auto *CI = dyn_cast<ConstantInt>(V)) {
-        if (CI->getBitWidth() <= 64) {
-          int64_t SVal = CI->getSExtValue();
-          return SVal >= -16 && SVal <= 64;
-        }
-        return false;
-      }
-      if (auto *CFP = dyn_cast<ConstantFP>(V)) {
-        if (CFP->isZero())
-          return true;
-        const APFloat &APF = CFP->getValueAPF();
-        if (APF.isNaN() || APF.isInfinity())
-          return false;
-        double D = 0.0;
-        if (CFP->getType()->isFloatTy())
-          D = static_cast<double>(APF.convertToFloat());
-        else if (CFP->getType()->isDoubleTy())
-          D = APF.convertToDouble();
-        else
-          return false;
-        double A = std::abs(D);
-        return A == 0.5 || A == 1.0 || A == 2.0 || A == 4.0;
-      }
-      return isa<ConstantPointerNull>(V);
-    };
-
     auto chargeSelect = [&](const Value *OpL, const Value *OpR) {
       if (OpL == OpR || isa<UndefValue>(OpL) || isa<UndefValue>(OpR))
         return;
@@ -2514,16 +2466,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       if (!FinalSelectCache.insert({KL, KR}).second)
         return;
       Cost.NumSelects++;
-      if (OpL->getType()->isIntegerTy(1))
-        Cost.SelectCost += CM.CostSelectUnit * 0.5;
-      else {
-        int Slots = std::max(1, getVGPRSlots(OpL->getType(), DL));
-        double UnitCost = CM.CostSelectUnit;
-        if (!IsNVPTXTarget && isa<Constant>(OpL) && isa<Constant>(OpR) &&
-            !isAMDGPUInlineConstant(OpL) && !isAMDGPUInlineConstant(OpR))
-          UnitCost += 0.75 * CM.CostSelectUnit;
-        Cost.SelectCost += UnitCost * Slots;
-      }
+      Cost.SelectCost += getSigma(OpL, OpR);
     };
 
     // Track approximate live VGPR slots across the merged stream

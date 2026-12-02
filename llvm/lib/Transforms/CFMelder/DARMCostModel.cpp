@@ -7,6 +7,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "DARMCostModel.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Type.h"
 
 using namespace llvm;
 
@@ -144,4 +148,124 @@ const DARMCostModel &llvm::getDARMCostModel() {
   M.SpecAlpha = OptSpecAlpha;
   M.MaxBlockVGPRDelta = OptMaxBlockVGPRDelta;
   return M;
+}
+
+bool DARMCostModel::isAMDGPUInline32bWord(uint32_t W) {
+  int32_t SW = static_cast<int32_t>(W);
+  if (SW >= -16 && SW <= 64)
+    return true;
+  // AMDGPU 32-bit inline FP literals: +-0.5, +-1.0, +-2.0, +-4.0
+  uint32_t AbsW = W & 0x7FFFFFFFu;
+  return AbsW == 0x3F000000u || AbsW == 0x3F800000u ||
+         AbsW == 0x40000000u || AbsW == 0x40800000u;
+}
+
+static int getTypeVGPRSlots(Type *Ty, const DataLayout &DL) {
+  if (!Ty || Ty->isVoidTy() || Ty->isMetadataTy() || Ty->isLabelTy() ||
+      Ty->isIntegerTy(1))
+    return 0;
+  if (auto *PT = dyn_cast<PointerType>(Ty)) {
+    unsigned Bits = DL.getPointerSizeInBits(PT->getAddressSpace());
+    return std::max(1, static_cast<int>((Bits + 31) / 32));
+  }
+  unsigned Bits = static_cast<unsigned>(DL.getTypeSizeInBits(Ty));
+  if (Bits == 0)
+    return 1;
+  return std::max(1, static_cast<int>((Bits + 31) / 32));
+}
+
+static bool extractConst32bWords(const Value *V, int Slots,
+                                 SmallVectorImpl<uint32_t> &Words) {
+  if (auto *CI = dyn_cast<ConstantInt>(V)) {
+    if (CI->getBitWidth() <= 64) {
+      uint64_t U = CI->getZExtValue();
+      for (int K = 0; K < Slots; ++K)
+        Words.push_back(static_cast<uint32_t>((U >> (32 * K)) & 0xFFFFFFFFu));
+      return true;
+    }
+  } else if (auto *CFP = dyn_cast<ConstantFP>(V)) {
+    APInt AI = CFP->getValueAPF().bitcastToAPInt();
+    if (AI.getBitWidth() <= 64) {
+      uint64_t U = AI.getZExtValue();
+      for (int K = 0; K < Slots; ++K)
+        Words.push_back(static_cast<uint32_t>((U >> (32 * K)) & 0xFFFFFFFFu));
+      return true;
+    }
+  } else if (isa<ConstantPointerNull>(V)) {
+    for (int K = 0; K < Slots; ++K)
+      Words.push_back(0u);
+    return true;
+  }
+  return false;
+}
+
+double DARMCostModel::getSelectCost(const Value *A, const Value *B,
+                                    const DataLayout &DL,
+                                    bool IsNVPTX) const {
+  if (!A || !B)
+    return 0.0;
+  Type *Ty = A->getType();
+  SelectSigmaTable Tbl = IsNVPTX ? SelectSigmaTable::forNVPTXLegacy()
+                                 : SelectSigmaTable::forGFX906();
+
+  if (Ty->isIntegerTy(1)) {
+    if (Tbl.UseLegacyNVPTX)
+      return Tbl.I1VarVar * CostSelectUnit; // NVPTX: unmeasured legacy (0.5)
+    bool CA = isa<Constant>(A);
+    bool CB = isa<Constant>(B);
+    if (CA && CB)
+      return Tbl.I1ConstConst * CostSelectUnit; // 0.0
+    if (CA || CB)
+      return Tbl.I1VarConst * CostSelectUnit;   // 1.0
+    // 5.0 when feeding br/select (2x v_cndmask(0,1) + v_cndmask + v_and +
+    // v_cmp_eq); note: 3.0 if sole consumer is zext.
+    return Tbl.I1VarVar * CostSelectUnit;
+  }
+
+  int Slots = std::max(1, getTypeVGPRSlots(Ty, DL));
+  if (Tbl.UseLegacyNVPTX)
+    return Slots * Tbl.PerDiffering32bWord * CostSelectUnit;
+
+  bool CA = isa<Constant>(A);
+  bool CB = isa<Constant>(B);
+  SmallVector<uint32_t, 4> WA, WB;
+  bool HasA = CA && extractConst32bWords(A, Slots, WA);
+  bool HasB = CB && extractConst32bWords(B, Slots, WB);
+
+  if (HasA && HasB) {
+    int DiffWords = 0;
+    int NonInlWords = 0;
+    for (int K = 0; K < Slots; ++K) {
+      if (WA[K] != WB[K]) {
+        ++DiffWords;
+        if (!isAMDGPUInline32bWord(WA[K]))
+          ++NonInlWords;
+        if (!isAMDGPUInline32bWord(WB[K]))
+          ++NonInlWords;
+      }
+    }
+    return (DiffWords * Tbl.PerDiffering32bWord +
+            NonInlWords * Tbl.PerNonInline32bConstWord) *
+           CostSelectUnit;
+  }
+
+  if (HasA || HasB) {
+    const auto &W = HasA ? WA : WB;
+    int NonInlWords = 0;
+    for (int K = 0; K < Slots; ++K)
+      if (!isAMDGPUInline32bWord(W[K]))
+        ++NonInlWords;
+    return (Slots * Tbl.PerDiffering32bWord +
+            NonInlWords * Tbl.PerNonInline32bConstWord) *
+           CostSelectUnit;
+  }
+
+  // Non-null pointer ConstantExpr (e.g. static LDS GEP):
+  //   - (var, const_ptr): v_mov_b32 + v_cndmask_b32 (measured +2 on gfx906)
+  //   - (const_ptr, const_ptr): ds_read2 + v_cndmask_b32 (measured +1 on gfx906)
+  if (Ty->isPointerTy() && (CA ^ CB))
+    return (Slots * Tbl.PerDiffering32bWord + Tbl.PtrVarConstExtra) *
+           CostSelectUnit;
+
+  return Slots * Tbl.PerDiffering32bWord * CostSelectUnit;
 }
