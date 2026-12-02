@@ -50,6 +50,8 @@ AlignedSeq<Value *> RegionMelder::getAlignmentOfBlocks(BasicBlock *LeftBb,
                                                        BasicBlock *RightBb) {
   if (B2BMeldingMode == CFMelderB2BMode::DDG) {
     DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
+    if (SandboxDryRun)
+      Melder.setSilentDryRun(true, HashFnNameOverride);
     B2BPlan Plan = Melder.planBlockPair(LeftBb, RightBb, MA.getDivergentBlock(),
                                         MA.getDivergentCondition());
     for (const auto &Seg : Plan.Segments) {
@@ -810,11 +812,8 @@ static bool isSafeToReplicateRegion(Region *R, BasicBlock *ExpandedBlock,
   return true;
 }
 
-bool RegionMelder::evaluateMergeGain(unsigned Index, double &OutGain,
-                                     bool *OutIsBranchlessB2B) {
+bool RegionMelder::evaluateMergeGain(unsigned Index, double &OutGain) {
   OutGain = 0.0;
-  if (OutIsBranchlessB2B)
-    *OutIsBranchlessB2B = false;
   if (B2BMeldingMode != CFMelderB2BMode::DDG)
     return false;
   auto ExitBlocks = MA.getRegionMatchExitBlocks(Index);
@@ -824,7 +823,7 @@ bool RegionMelder::evaluateMergeGain(unsigned Index, double &OutGain,
     return false;
 
   DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
-  Melder.setSilentDryRun(true);
+  Melder.setSilentDryRun(true, HashFnNameOverride);
 
   if (!MA.requireRegionReplication() && !ExitBlocks.first &&
       !ExitBlocks.second) {
@@ -834,10 +833,6 @@ bool RegionMelder::evaluateMergeGain(unsigned Index, double &OutGain,
         MA.getDivergentCondition());
     if (!Plan.isProfitable())
       return false;
-    if (OutIsBranchlessB2B)
-      *OutIsBranchlessB2B =
-          (Plan.IsCanonicalDiamond && Plan.Cost.NumBranch1Way == 0 &&
-           Plan.Cost.NumBranch2Way == 0);
     double LoopW = 1.0 + (LI ? 2.0 * LI->getLoopDepth(EntryBlocks.first) : 0.0);
     OutGain = LoopW * Plan.Cost.getNetGain();
     return OutGain > 0.0;
@@ -1006,6 +1001,8 @@ bool RegionMelder::merge(unsigned Index) {
       return false;
     }
     DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
+    if (SandboxDryRun)
+      Melder.setSilentDryRun(true, HashFnNameOverride);
 
     if (!MA.requireRegionReplication() && !ExitBlocks.first &&
         !ExitBlocks.second) {
@@ -1027,8 +1024,10 @@ bool RegionMelder::merge(unsigned Index) {
         INFO << "DDG-B2B committing canonical diamond merge (NetGain="
              << Plan.Cost.getNetGain() << ")\n";
         if (Melder.emitCanonicalDiamond(Plan)) {
-          BBToBBMeldings++;
-          NumMeldings++;
+          if (!SandboxDryRun) {
+            BBToBBMeldings++;
+            NumMeldings++;
+          }
           return true;
         }
       }
@@ -1267,7 +1266,8 @@ bool RegionMelder::merge(unsigned Index) {
 
     RR.getBasicBlockMapping(CurrMapping, ExpandingLeft);
 
-    BBToRegionMeldings++;
+    if (!SandboxDryRun)
+      BBToRegionMeldings++;
 
   } else {
 
@@ -1280,7 +1280,8 @@ bool RegionMelder::merge(unsigned Index) {
     if (ExitBlocks.first && ExitBlocks.second) {
       ExitBlockL = ExitBlocks.first;
       ExitBlockR = ExitBlocks.second;
-      RegionToRegionMeldings++;
+      if (!SandboxDryRun)
+        RegionToRegionMeldings++;
     }
     else{
       if (B2BMeldingMode == CFMelderB2BMode::SW &&
@@ -1292,10 +1293,12 @@ bool RegionMelder::merge(unsigned Index) {
       BasicBlock* RightUniqueSucc = EntryBlockR->getUniqueSuccessor();
       // if diamonf control-flow
       if (LeftUniqueSucc && RightUniqueSucc && LeftUniqueSucc == RightUniqueSucc) {
-        BBToBBMeldings++;
+        if (!SandboxDryRun)
+          BBToBBMeldings++;
       }
       else {
-        BBToRegionMeldings++;
+        if (!SandboxDryRun)
+          BBToRegionMeldings++;
       }
     }
 
@@ -1370,7 +1373,8 @@ bool RegionMelder::merge(unsigned Index) {
     }
     DeadUnwrappedConds.clear();
   }
-  NumMeldings++;
+  if (!SandboxDryRun)
+    NumMeldings++;
   // verify the function
   // assert(!verifyFunction(*MA.getParentFunction()) &&
   //        "function verification failed!");

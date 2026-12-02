@@ -1446,7 +1446,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                           uint8_t((X >> 16) & 0xFF), uint8_t((X >> 24) & 0xFF)};
           fnvBytes(B, 4);
         };
-        fnvStr(LeftBB->getParent()->getName());
+        fnvStr(HashFnNameOverride.empty() ? LeftBB->getParent()->getName()
+                                          : StringRef(HashFnNameOverride));
         fnvStr(LeftBB->getName());
         fnvStr(RightBB->getName());
         fnvU32(NL);

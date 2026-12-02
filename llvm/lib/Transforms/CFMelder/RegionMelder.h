@@ -46,6 +46,8 @@ private:
   const GPUDivergenceAnalysis *GPUDA = nullptr;
   AAResults *AA = nullptr;
   const LoopInfo *LI = nullptr;
+  bool SandboxDryRun = false;
+  std::string HashFnNameOverride;
 
   // Select CSE cache (keyed by (MergedBB, Cond, TrueV, FalseV)), commutative
   // operand-swap map, branch-flip set, and expanded-reachable B2R blocks (DDG)
@@ -156,12 +158,15 @@ public:
                const GPUDivergenceAnalysis *GPUDA = nullptr,
                AAResults *AA = nullptr, const LoopInfo *LI = nullptr)
       : MA(MA), TTI(TTI), GPUDA(GPUDA), AA(AA), LI(LI) {}
+  // Enable silent sandbox mode (suppresses audit logs, JSON dumps, and stats;
+  // OrigFnName keeps ILP plan hash lookups identical on cloned functions).
+  void setSandboxDryRun(bool S, StringRef OrigFnName = "") {
+    SandboxDryRun = S;
+    HashFnNameOverride = OrigFnName.str();
+  }
   // Dry-run GPU NetGain evaluation for I'th region pair (side-effect-free).
   // Returns true iff profitable and writes the loop-weighted NetGain to OutGain.
-  // If OutIsBranchlessB2B is non-null, sets it true iff this is a canonical
-  // branchless (H==0) B2B diamond merge.
-  bool evaluateMergeGain(unsigned Index, double &OutGain,
-                         bool *OutIsBranchlessB2B = nullptr);
+  bool evaluateMergeGain(unsigned Index, double &OutGain);
   // meld I'th region pair; returns true if IR was modified
   bool merge(unsigned Index);
 

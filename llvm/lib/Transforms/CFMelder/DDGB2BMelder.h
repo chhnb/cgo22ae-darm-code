@@ -284,7 +284,11 @@ public:
                                            bool ForceMerging);
 
   /// Suppress audit logging & JSON dumping during dry-run Tree DP scoring.
-  void setSilentDryRun(bool S) { SilentDryRun = S; }
+  /// Optional OrigFnName preserves FNV-1a plan lookup on cloned sandbox functions.
+  void setSilentDryRun(bool S, StringRef OrigFnName = "") {
+    SilentDryRun = S;
+    HashFnNameOverride = OrigFnName.str();
+  }
 
 private:
   const TargetTransformInfo *TTI;
@@ -293,6 +297,7 @@ private:
   const DominatorTree *DT;
   const LoopInfo *LI;
   bool SilentDryRun = false;
+  std::string HashFnNameOverride;
   SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;
   using LiveAcrossKey =
       std::pair<const BasicBlock *,
