@@ -301,7 +301,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         DenseMap<unsigned, double> Gain;
         DenseMap<unsigned, double> DP;
         DenseMap<unsigned, bool> Pick;
-        DenseMap<unsigned, bool> IsBranchlessB2B;
+        DenseMap<unsigned, bool> IsSymBranchless;
         DenseMap<BasicBlock *, unsigned> BBToIdx;
         for (unsigned U : PostNodes)
           BBToIdx[CandBBs[U]] = U;
@@ -339,7 +339,6 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             }
           }
           Gain[U] = TotalG;
-          IsBranchlessB2B[U] = NodeBranchlessB2B;
 
           double ChildSum = 0.0;
           bool HasPosChild = false;
@@ -349,17 +348,21 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             if (DP[C] > 0.0) {
               HasPosChild = true;
               if (AllChildrenSymBranchless) {
-                // Non-conflicting iff C is a picked branchless (H==0) diamond
-                // AND its R2R-isomorphic twin is also a picked branchless
-                // diamond among Children[U] (symmetric bottom-up collapse).
+                // Inductive non-conflict condition:
+                // - If C is NOT inside U's matched R2R blocks (e.g. its twin
+                //   just collapsed on the previous pass), collapsing C if it is
+                //   branchless does NOT break U's matched R2R isomorphism.
+                // - If C IS inside U's matched R2R blocks, collapsing C
+                //   preserves isomorphism iff both C and its R2R twin are
+                //   symmetric branchless subtrees (H == 0).
                 auto TIt = R2RTwin.find(CandBBs[C]);
-                if (!Pick[C] || !IsBranchlessB2B[C] || TIt == R2RTwin.end()) {
+                if (!IsSymBranchless[C]) {
                   AllChildrenSymBranchless = false;
-                } else {
+                } else if (TIt != R2RTwin.end()) {
                   auto IdxIt = BBToIdx.find(TIt->second);
                   if (IdxIt == BBToIdx.end() ||
                       Parent[IdxIt->second] != static_cast<int>(U) ||
-                      !Pick[IdxIt->second] || !IsBranchlessB2B[IdxIt->second])
+                      !IsSymBranchless[IdxIt->second])
                     AllChildrenSymBranchless = false;
                 }
               }
@@ -367,16 +370,19 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
           }
 
           if (TotalG > 0.0 && HasPosChild && AllChildrenSymBranchless) {
-            // Symmetric branchless children preserve U's isomorphism and turn
+            // Symmetric branchless subtrees preserve U's isomorphism and turn
             // U into a cleaner branchless merge on the next pass: non-conflicting!
             DP[U] = TotalG + ChildSum;
             Pick[U] = false;
+            IsSymBranchless[U] = true;
           } else if (TotalG > 0.0 && TotalG >= ChildSum) {
             DP[U] = TotalG;
             Pick[U] = true;
+            IsSymBranchless[U] = NodeBranchlessB2B;
           } else {
             DP[U] = ChildSum;
             Pick[U] = false;
+            IsSymBranchless[U] = false;
           }
         }
 
