@@ -1370,11 +1370,15 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         auto *IB = dyn_cast<Instruction>(B);
         if (IA && IB && IA->getParent() == LeftBB &&
             IB->getParent() == RightBB) {
-          unsigned IU = DDGL.InstToIdx.lookup(IA);
-          unsigned IV = DDGR.InstToIdx.lookup(IB);
-          if (PairSetP.count({IU, IV})) {
-            PU = static_cast<int>(IU);
-            PV = static_cast<int>(IV);
+          auto ItA = DDGL.InstToIdx.find(IA);
+          auto ItB = DDGR.InstToIdx.find(IB);
+          if (ItA != DDGL.InstToIdx.end() && ItB != DDGR.InstToIdx.end()) {
+            unsigned IU = ItA->second;
+            unsigned IV = ItB->second;
+            if (PairSetP.count({IU, IV})) {
+              PU = static_cast<int>(IU);
+              PV = static_cast<int>(IV);
+            }
           }
         }
         unsigned Id = Selects.size();
@@ -1447,6 +1451,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         fnvStr(RightBB->getName());
         fnvU32(NL);
         fnvU32(NR);
+        fnvU32(Plan.IsCanonicalDiamond ? 1u : 0u);
         for (unsigned U = 0; U < NL; ++U)
           fnvU32(canSafelySpeculate(DDGL.Insts[U]) ? 0u : 1u);
         for (unsigned V = 0; V < NR; ++V)
@@ -1473,6 +1478,16 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           fnvU32(C.U);
           fnvU32(C.V);
           fnvU32(C.O);
+          fnvU32(static_cast<uint32_t>(C.Reqs.size()));
+          for (unsigned RIdx : C.Reqs)
+            fnvU32(RIdx);
+        }
+        fnvU32(static_cast<uint32_t>(Selects.size()));
+        for (const auto &S : Selects) {
+          fnvU32(static_cast<uint32_t>(std::llround(S.Sigma * 100.0)));
+          fnvU32(static_cast<uint32_t>(S.ProdU + 1));
+          fnvU32(static_cast<uint32_t>(S.ProdV + 1));
+          fnvU32(S.IsExit ? 1u : 0u);
         }
         char HexBuf[20];
         std::snprintf(HexBuf, sizeof(HexBuf), "%016llx",
