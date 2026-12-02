@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 #include "llvm/Transforms/CFMelder/CFMelder.h"
 #include "CFMelderUtils.h"
+#include "DARMProfile.h"
 #include "DDGB2BMelder.h"
 #include "MultiWayMelder.h"
 #include "RegionMelder.h"
@@ -253,6 +254,11 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
 
   // if (RunCFMeldingOnlyOnFunction.size() > 0 && !F.getName().contains(RunCFMeldingOnlyOnFunction))
   //   return false;
+
+  // Load dynamic wavefront execution profile (if -darm-profile=<file> given)
+  // BEFORE any CFMelder transformation mutates the CFG.
+  DARMProfileInfo FuncProfile;
+  FuncProfile.loadForFunction(F);
 
   bool Changed = false, LocalChange = false;
   SmallPtrSet<BasicBlock *, 16> RejectedBBs;

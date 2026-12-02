@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "config": "dct_bs4",
+  "mode": "train",
+  "functions": {
+    "_Z27CUDAkernelQuantizationShortPsi": {
+      "bb_counts": {
+        "entry": 67108864,
+        "if.then": 67107893,
+        "if.else": 67107813,
+        "if.end": 67108864
+      },
+      "branches": {
+        "entry": {
+          "only_T": 1051,
+          "only_F": 971,
+          "both": 67106842,
+          "T_key": "if.then",
+          "F_key": "if.else",
+          "cond": "%cmp"
+        }
+      },
+      "joints": {
+        "if.else|if.then": 67106842
+      }
+    }
+  }
+}

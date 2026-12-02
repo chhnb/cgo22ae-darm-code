@@ -1,0 +1,215 @@
+{
+  "version": 1,
+  "config": "cholla_exact",
+  "mode": "train",
+  "functions": {
+    "cholla_exact_kernel": {
+      "bb_counts": {
+        "entry": 1024,
+        "if.end": 1024,
+        "if.else.i": 1024,
+        "if.then24.i": 1024,
+        "if.else58.i": 1024,
+        "_Z13guessP_cholladddddddddRd.exit": 1024,
+        "for.cond.cleanup": 1024,
+        "for.body": 6144,
+        "if.then69": 6144,
+        "if.else": 6144,
+        "if.end92": 6144,
+        "if.then94": 6144,
+        "if.else106": 6144,
+        "if.end123": 6144,
+        "if.then136": 1024,
+        "if.then138": 1024,
+        "if.else142": 1024,
+        "if.then148": 1024,
+        "if.else153": 960,
+        "if.end169": 1024,
+        "if.else171": 1024,
+        "if.else180": 1024,
+        "if.else188": 1024,
+        "if.then190": 1024,
+        "if.else199": 1013,
+        "if.else206": 1024,
+        "if.else210": 1024,
+        "if.then216": 1024,
+        "if.else221": 1024,
+        "if.end239": 1024,
+        "if.end242": 1024,
+        "cleanup": 1024
+      },
+      "branches": {
+        "entry": {
+          "only_T": 1024,
+          "only_F": 0,
+          "both": 0,
+          "T_key": "if.end",
+          "F_key": "cleanup",
+          "cond": "%cmp.not"
+        },
+        "if.end": {
+          "only_T": 36,
+          "only_F": 0,
+          "both": 988,
+          "T_key": "if.else.i",
+          "F_key": "_Z13guessP_cholladddddddddRd.exit",
+          "cond": "%or.cond145.i"
+        },
+        "if.else.i": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 1024,
+          "T_key": "if.then24.i",
+          "F_key": "if.else58.i",
+          "cond": "%cmp23.i"
+        },
+        "for.cond.cleanup": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 1024,
+          "T_key": "if.else188",
+          "F_key": "if.then136",
+          "cond": "%cmp135"
+        },
+        "for.body": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 6144,
+          "T_key": "if.else",
+          "F_key": "if.then69",
+          "cond": "%cmp68"
+        },
+        "if.end92": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 6144,
+          "T_key": "if.else106",
+          "F_key": "if.then94",
+          "cond": "%cmp93"
+        },
+        "if.end123": {
+          "only_T": 1024,
+          "only_F": 5120,
+          "both": 0,
+          "T_key": "for.cond.cleanup",
+          "F_key": "for.body",
+          "cond": "%exitcond.not"
+        },
+        "if.then136": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 1024,
+          "T_key": "if.else171",
+          "F_key": "if.then138",
+          "cond": "%cmp137"
+        },
+        "if.then138": {
+          "only_T": 90,
+          "only_F": 0,
+          "both": 934,
+          "T_key": "if.else142",
+          "F_key": "if.end242",
+          "cond": "%cmp140"
+        },
+        "if.else142": {
+          "only_T": 64,
+          "only_F": 0,
+          "both": 960,
+          "T_key": "if.then148",
+          "F_key": "if.else153",
+          "cond": "%cmp147"
+        },
+        "if.else171": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 1024,
+          "T_key": "if.else180",
+          "F_key": "if.end242",
+          "cond": "%cmp178"
+        },
+        "if.else188": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 1024,
+          "T_key": "if.then190",
+          "F_key": "if.else206",
+          "cond": "%cmp189"
+        },
+        "if.then190": {
+          "only_T": 17,
+          "only_F": 11,
+          "both": 996,
+          "T_key": "if.else199",
+          "F_key": "if.end242",
+          "cond": "%cmp197"
+        },
+        "if.else206": {
+          "only_T": 25,
+          "only_F": 0,
+          "both": 999,
+          "T_key": "if.else210",
+          "F_key": "if.end242",
+          "cond": "%cmp208"
+        },
+        "if.else210": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 1024,
+          "T_key": "if.else221",
+          "F_key": "if.then216",
+          "cond": "%cmp215"
+        }
+      },
+      "joints": {
+        "cleanup|if.end": 0,
+        "_Z13guessP_cholladddddddddRd.exit|if.else.i": 988,
+        "if.else58.i|if.then24.i": 1024,
+        "if.else188|if.then136": 1024,
+        "if.else|if.then69": 6144,
+        "if.else106|if.then94": 6144,
+        "for.body|for.cond.cleanup": 0,
+        "if.else171|if.then138": 1024,
+        "if.else142|if.end242": 934,
+        "if.else153|if.then148": 960,
+        "if.else180|if.end242": 1024,
+        "if.else206|if.then190": 1024,
+        "if.else199|if.end242": 996,
+        "if.else210|if.end242": 999,
+        "if.else221|if.then216": 1024,
+        "if.else171|if.else188": 1024,
+        "if.else188|if.then138": 1024,
+        "if.else180|if.else188": 1024,
+        "if.else142|if.else188": 1024,
+        "if.else188|if.then148": 1024,
+        "if.else153|if.else188": 960,
+        "if.else188|if.end169": 1024,
+        "if.then136|if.then190": 1024,
+        "if.else206|if.then136": 1024,
+        "if.else199|if.then136": 1013,
+        "if.else210|if.then136": 1024,
+        "if.else221|if.then136": 1024,
+        "if.then136|if.then216": 1024,
+        "if.end239|if.then136": 1024,
+        "if.else180|if.else199": 1013,
+        "if.else206|if.then138": 1024,
+        "if.else142|if.else210": 1024,
+        "if.else153|if.else221": 960,
+        "if.else221|if.then148": 1024,
+        "if.end169|if.end239": 1024,
+        "if.else171|if.then190": 1024,
+        "if.else153|if.then216": 960,
+        "if.then148|if.then216": 1024,
+        "if.else142|if.else171": 1024,
+        "if.else171|if.then148": 1024,
+        "if.else153|if.else171": 960,
+        "if.else171|if.end169": 1024,
+        "if.else180|if.then138": 1024,
+        "if.else210|if.then190": 1024,
+        "if.else221|if.then190": 1024,
+        "if.then190|if.then216": 1024,
+        "if.end239|if.then190": 1024,
+        "if.else199|if.else206": 1013
+      }
+    }
+  }
+}

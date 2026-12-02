@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "config": "su2_ausm_up",
+  "mode": "test",
+  "functions": {
+    "su2_ausm_up_kernel": {
+      "bb_counts": {
+        "entry": 4096,
+        "if.end": 4096,
+        "if.then133": 4096,
+        "if.else": 4096,
+        "if.end154": 4096,
+        "if.then157": 4096,
+        "if.else177": 4096,
+        "if.end182": 4096,
+        "if.else231": 4096,
+        "if.end247": 4096,
+        "cleanup": 4096
+      },
+      "branches": {
+        "entry": {
+          "only_T": 4096,
+          "only_F": 0,
+          "both": 0,
+          "T_key": "if.end",
+          "F_key": "cleanup",
+          "cond": "%cmp.not"
+        },
+        "if.end": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 4096,
+          "T_key": "if.else",
+          "F_key": "if.then133",
+          "cond": "%cmp132"
+        },
+        "if.end154": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 4096,
+          "T_key": "if.else177",
+          "F_key": "if.then157",
+          "cond": "%cmp156"
+        },
+        "if.end182": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 4096,
+          "T_key": "if.end247",
+          "F_key": "if.else231",
+          "cond": "%cmp214"
+        }
+      },
+      "joints": {
+        "cleanup|if.end": 0,
+        "if.else|if.then133": 4096,
+        "if.else177|if.then157": 4096,
+        "if.else231|if.end247": 4096
+      }
+    }
+  }
+}

@@ -40,6 +40,7 @@ add_llvm_component_library(LLVMCFMelder
   CFMelder.cpp
   CFMelderUtils.cpp
   DARMCostModel.cpp
+  DARMProfile.cpp
   DDGB2BMelder.cpp
   FullILPSolver.cpp
   InstructionMatch.cpp

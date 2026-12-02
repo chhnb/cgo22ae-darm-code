@@ -1,0 +1,306 @@
+{
+  "version": 1,
+  "config": "srad_bs32",
+  "mode": "test",
+  "functions": {
+    "_Z11srad_cuda_1PfS_S_S_S_S_iif": {
+      "bb_counts": {
+        "entry": 524288,
+        "if.then": 520192,
+        "if.end": 524288,
+        "if.then51": 520192,
+        "if.end58": 524288,
+        "if.then60": 4096,
+        "if.else": 520192,
+        "if.then72": 4096,
+        "if.end89.sink.split": 8192,
+        "if.end89": 524288,
+        "if.then94": 524288,
+        "if.end101": 524288,
+        "if.then106": 524288,
+        "if.end113": 524288,
+        "if.then115": 4096,
+        "if.else126": 520192,
+        "if.then130": 4096,
+        "if.end148": 524288,
+        "if.then162": 32768,
+        "if.else185": 524288,
+        "if.else212": 524288,
+        "if.else239": 524288,
+        "if.else266": 524288,
+        "if.then268": 32768,
+        "if.else292": 524288,
+        "if.then294": 524288,
+        "if.else318": 524288,
+        "if.then320": 32768,
+        "if.else344": 524288,
+        "if.then346": 524288,
+        "if.else370": 524288,
+        "if.end402": 524288
+      },
+      "branches": {
+        "entry": {
+          "only_T": 520192,
+          "only_F": 4096,
+          "both": 0,
+          "T_key": "if.then",
+          "F_key": "if.end",
+          "cond": "%or.cond"
+        },
+        "if.end": {
+          "only_T": 520192,
+          "only_F": 4096,
+          "both": 0,
+          "T_key": "if.then51",
+          "F_key": "if.end58",
+          "cond": "%or.cond799"
+        },
+        "if.end58": {
+          "only_T": 4096,
+          "only_F": 520192,
+          "both": 0,
+          "T_key": "if.then60",
+          "F_key": "if.else",
+          "cond": "%cmp59"
+        },
+        "if.else": {
+          "only_T": 4096,
+          "only_F": 516096,
+          "both": 0,
+          "T_key": "if.then72",
+          "F_key": "if.end89",
+          "cond": "%cmp71"
+        },
+        "if.end89": {
+          "only_T": 0,
+          "only_F": 524286,
+          "both": 2,
+          "T_key": "if.end101",
+          "F_key": "if.then94",
+          "cond": "%or.cond800"
+        },
+        "if.end101": {
+          "only_T": 524286,
+          "only_F": 0,
+          "both": 2,
+          "T_key": "if.then106",
+          "F_key": "if.end113",
+          "cond": "%or.cond801"
+        },
+        "if.end113": {
+          "only_T": 4096,
+          "only_F": 520192,
+          "both": 0,
+          "T_key": "if.then115",
+          "F_key": "if.else126",
+          "cond": "%cmp114"
+        },
+        "if.else126": {
+          "only_T": 4096,
+          "only_F": 516096,
+          "both": 0,
+          "T_key": "if.then130",
+          "F_key": "if.end148",
+          "cond": "%cmp129"
+        },
+        "if.end148": {
+          "only_T": 0,
+          "only_F": 491520,
+          "both": 32768,
+          "T_key": "if.then162",
+          "F_key": "if.else185",
+          "cond": "%36"
+        },
+        "if.else185": {
+          "only_T": 0,
+          "only_F": 491520,
+          "both": 32768,
+          "T_key": "if.end402",
+          "F_key": "if.else212",
+          "cond": "%or.cond453"
+        },
+        "if.else212": {
+          "only_T": 0,
+          "only_F": 491520,
+          "both": 32768,
+          "T_key": "if.end402",
+          "F_key": "if.else239",
+          "cond": "%or.cond454"
+        },
+        "if.else239": {
+          "only_T": 0,
+          "only_F": 491520,
+          "both": 32768,
+          "T_key": "if.end402",
+          "F_key": "if.else266",
+          "cond": "%or.cond455"
+        },
+        "if.else266": {
+          "only_T": 0,
+          "only_F": 491520,
+          "both": 32768,
+          "T_key": "if.then268",
+          "F_key": "if.else292",
+          "cond": "%cmp159"
+        },
+        "if.else292": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 524288,
+          "T_key": "if.then294",
+          "F_key": "if.else318",
+          "cond": "%cmp188"
+        },
+        "if.else318": {
+          "only_T": 0,
+          "only_F": 491520,
+          "both": 32768,
+          "T_key": "if.then320",
+          "F_key": "if.else344",
+          "cond": "%cmp213"
+        },
+        "if.else344": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 524288,
+          "T_key": "if.then346",
+          "F_key": "if.else370",
+          "cond": "%cmp161"
+        }
+      },
+      "joints": {
+        "if.end|if.then": 0,
+        "if.end58|if.then51": 0,
+        "if.else|if.then60": 0,
+        "if.end89|if.then72": 0,
+        "if.end101|if.then94": 2,
+        "if.end113|if.then106": 2,
+        "if.else126|if.then115": 0,
+        "if.end148|if.then130": 0,
+        "if.else185|if.then162": 32768,
+        "if.else212|if.end402": 32768,
+        "if.else239|if.end402": 32768,
+        "if.else266|if.end402": 32768,
+        "if.else292|if.then268": 32768,
+        "if.else318|if.then294": 524288,
+        "if.else344|if.then320": 32768,
+        "if.else370|if.then346": 524288,
+        "if.then60|if.then72": 0,
+        "if.end89.sink.split|if.then60": 4096,
+        "if.else|if.end89.sink.split": 4096,
+        "if.then115|if.then130": 0,
+        "if.else212|if.then162": 32768,
+        "if.else239|if.then162": 32768,
+        "if.else266|if.then162": 32768,
+        "if.then162|if.then268": 32768,
+        "if.else292|if.then162": 32768,
+        "if.then162|if.then294": 32768,
+        "if.else318|if.then162": 32768,
+        "if.then162|if.then320": 0,
+        "if.else344|if.then162": 32768,
+        "if.then162|if.then346": 32768,
+        "if.else370|if.then162": 32768,
+        "if.then268|if.then294": 32768,
+        "if.else318|if.then268": 32768,
+        "if.then268|if.then320": 0,
+        "if.else344|if.then268": 32768,
+        "if.then268|if.then346": 32768,
+        "if.else370|if.then268": 32768,
+        "if.then294|if.then320": 32768,
+        "if.else344|if.then294": 524288,
+        "if.then294|if.then346": 524288,
+        "if.else370|if.then294": 524288,
+        "if.then320|if.then346": 32768,
+        "if.else370|if.then320": 32768
+      }
+    },
+    "_Z11srad_cuda_2PfS_S_S_S_S_iiff": {
+      "bb_counts": {
+        "entry": 524288,
+        "if.then": 520192,
+        "if.end": 524288,
+        "if.then43": 4096,
+        "if.end59": 524288,
+        "if.then64": 524288,
+        "if.end71": 524288,
+        "if.then75": 4096,
+        "if.end92": 524288,
+        "if.else": 524288,
+        "if.then116": 524288,
+        "if.else126": 524288,
+        "if.then128": 32768,
+        "if.else138": 524288,
+        "if.end151": 524288
+      },
+      "branches": {
+        "entry": {
+          "only_T": 520192,
+          "only_F": 4096,
+          "both": 0,
+          "T_key": "if.then",
+          "F_key": "if.end",
+          "cond": "%or.cond324"
+        },
+        "if.end": {
+          "only_T": 4096,
+          "only_F": 520192,
+          "both": 0,
+          "T_key": "if.then43",
+          "F_key": "if.end59",
+          "cond": "%cmp42"
+        },
+        "if.end59": {
+          "only_T": 524286,
+          "only_F": 0,
+          "both": 2,
+          "T_key": "if.then64",
+          "F_key": "if.end71",
+          "cond": "%or.cond325"
+        },
+        "if.end71": {
+          "only_T": 4096,
+          "only_F": 520192,
+          "both": 0,
+          "T_key": "if.then75",
+          "F_key": "if.end92",
+          "cond": "%cmp74"
+        },
+        "if.end92": {
+          "only_T": 0,
+          "only_F": 491520,
+          "both": 32768,
+          "T_key": "if.end151",
+          "F_key": "if.else",
+          "cond": "%or.cond"
+        },
+        "if.else": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 524288,
+          "T_key": "if.then116",
+          "F_key": "if.else126",
+          "cond": "%cmp105"
+        },
+        "if.else126": {
+          "only_T": 0,
+          "only_F": 491520,
+          "both": 32768,
+          "T_key": "if.then128",
+          "F_key": "if.else138",
+          "cond": "%cmp103"
+        }
+      },
+      "joints": {
+        "if.end|if.then": 0,
+        "if.end59|if.then43": 0,
+        "if.end71|if.then64": 2,
+        "if.end92|if.then75": 0,
+        "if.else|if.end151": 32768,
+        "if.else126|if.then116": 524288,
+        "if.else138|if.then128": 32768,
+        "if.then116|if.then128": 32768,
+        "if.else138|if.then116": 524288
+      }
+    }
+  }
+}

@@ -1,0 +1,154 @@
+{
+  "version": 1,
+  "config": "quantlib_ivol",
+  "mode": "train",
+  "functions": {
+    "quantlib_ivol_kernel": {
+      "bb_counts": {
+        "entry": 1024,
+        "if.end": 1024,
+        "if.then61": 1024,
+        "if.else": 1024,
+        "cond.true80": 0,
+        "cond.false84": 1024,
+        "cond.end91": 1024,
+        "if.end98": 1024,
+        "if.then100": 1024,
+        "cond.true103": 1024,
+        "cond.false109": 1024,
+        "cond.end116": 1024,
+        "if.then120": 1024,
+        "cond.true.i335": 1024,
+        "if.else122": 1024,
+        "if.else131": 1024,
+        "cond.true135": 1024,
+        "cond.false142": 1024,
+        "cond.end148": 1024,
+        "if.then152": 1024,
+        "cond.true.i": 1024,
+        "if.else155": 1024,
+        "if.end164": 1024,
+        "cleanup": 1024
+      },
+      "branches": {
+        "entry": {
+          "only_T": 1024,
+          "only_F": 0,
+          "both": 0,
+          "T_key": "if.end",
+          "F_key": "cleanup",
+          "cond": "%cmp.not"
+        },
+        "if.end": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 1024,
+          "T_key": "if.then61",
+          "F_key": "if.else",
+          "cond": "%cmp60"
+        },
+        "if.else": {
+          "only_T": 1024,
+          "only_F": 0,
+          "both": 0,
+          "T_key": "cond.false84",
+          "F_key": "cond.true80",
+          "cond": "%cmp79"
+        },
+        "if.end98": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 1024,
+          "T_key": "if.else131",
+          "F_key": "if.then100",
+          "cond": "%cmp99"
+        },
+        "if.then100": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 1024,
+          "T_key": "cond.false109",
+          "F_key": "cond.true103",
+          "cond": "%tobool.not"
+        },
+        "cond.end116": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 1024,
+          "T_key": "if.else122",
+          "F_key": "if.then120",
+          "cond": "%cmp119"
+        },
+        "if.then120": {
+          "only_T": 0,
+          "only_F": 1024,
+          "both": 0,
+          "T_key": "if.end164",
+          "F_key": "cond.true.i335",
+          "cond": "%cmp.i.i329.not"
+        },
+        "if.else131": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 1024,
+          "T_key": "cond.false142",
+          "F_key": "cond.true135",
+          "cond": "%tobool.not"
+        },
+        "cond.end148": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 1024,
+          "T_key": "if.else155",
+          "F_key": "if.then152",
+          "cond": "%cmp151"
+        },
+        "if.then152": {
+          "only_T": 0,
+          "only_F": 1024,
+          "both": 0,
+          "T_key": "if.end164",
+          "F_key": "cond.true.i",
+          "cond": "%cmp.i.i.not"
+        }
+      },
+      "joints": {
+        "cleanup|if.end": 0,
+        "if.else|if.then61": 1024,
+        "cond.false84|cond.true80": 0,
+        "if.else131|if.then100": 1024,
+        "cond.false109|cond.true103": 1024,
+        "if.else122|if.then120": 1024,
+        "cond.true.i335|if.end164": 0,
+        "cond.false142|cond.true135": 1024,
+        "if.else155|if.then152": 1024,
+        "cond.true.i|if.end164": 0,
+        "cond.false84|if.then61": 1024,
+        "cond.true80|if.then61": 0,
+        "cond.end91|if.then61": 1024,
+        "cond.false109|if.else131": 1024,
+        "cond.true103|if.else131": 1024,
+        "cond.end116|if.else131": 1024,
+        "if.else122|if.else131": 1024,
+        "if.else131|if.then120": 1024,
+        "cond.true.i335|if.else131": 1024,
+        "cond.false142|if.then100": 1024,
+        "cond.true135|if.then100": 1024,
+        "cond.end148|if.then100": 1024,
+        "if.else155|if.then100": 1024,
+        "if.then100|if.then152": 1024,
+        "cond.true.i|if.then100": 1024,
+        "cond.end116|cond.end148": 1024,
+        "cond.false109|cond.false142": 1024,
+        "cond.false142|cond.true103": 1024,
+        "cond.true.i|cond.true.i335": 1024,
+        "cond.false109|cond.true135": 1024,
+        "cond.true103|cond.true135": 1024,
+        "if.else122|if.else155": 1024,
+        "if.then120|if.then152": 1024,
+        "cond.true.i335|if.else122": 1024,
+        "cond.true.i|if.else155": 1024
+      }
+    }
+  }
+}

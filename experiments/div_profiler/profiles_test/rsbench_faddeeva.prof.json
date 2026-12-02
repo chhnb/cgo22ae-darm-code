@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "config": "rsbench_faddeeva",
+  "mode": "test",
+  "functions": {
+    "rsbench_faddeeva_kernel": {
+      "bb_counts": {
+        "entry": 4096,
+        "if.end": 4096,
+        "if.then11": 4096,
+        "if.else": 4096,
+        "if.end104": 4096,
+        "cleanup": 4096
+      },
+      "branches": {
+        "entry": {
+          "only_T": 4096,
+          "only_F": 0,
+          "both": 0,
+          "T_key": "if.end",
+          "F_key": "cleanup",
+          "cond": "%cmp.not"
+        },
+        "if.end": {
+          "only_T": 0,
+          "only_F": 0,
+          "both": 4096,
+          "T_key": "if.then11",
+          "F_key": "if.else",
+          "cond": "%cmp10"
+        }
+      },
+      "joints": {
+        "cleanup|if.end": 0,
+        "if.else|if.then11": 4096
+      }
+    }
+  }
+}

@@ -66,6 +66,14 @@ struct SelectSigmaTable {
   //   - PerDiffering32bWord = 1.0 (1x v_cndmask_b32 per differing 32-bit word).
   //   - PerNonInline32bConstWord = 1.0 (1x v_mov_b32 per non-32b-inline const).
   //   - PtrVarConstExtra = 1.0 (1x v_mov_b32 for non-inline static LDS offset).
+  // Note on raw kernel-delta reconciliation vs gfx906_sigma_results.json:
+  //   * ptr_global_64 (var, var): DARMCostModel uses 2.0 (exact 2x
+  //     v_cndmask_b32); raw kernel delta +3 includes +1 s_nop 0 hazard pad.
+  //   * double (var, 1.0): DARMCostModel uses 3.0 (v_mov_b32 0x3ff00000 +
+  //     2x v_cndmask_b32, since 0x3ff00000 is not a 32-bit inline literal);
+  //     raw kernel delta +4 includes +1 s_waitcnt scheduling split.
+  //   * ptr_priv_32 (var, var): DARMCostModel uses 1.0 (1x v_cndmask_b32);
+  //     straight-line raw delta +2 includes +1 split s_waitcnt (in_div_br = +1).
   double PerDiffering32bWord = 1.0;
   double PerNonInline32bConstWord = 1.0;
   double PtrVarConstExtra = 1.0;
