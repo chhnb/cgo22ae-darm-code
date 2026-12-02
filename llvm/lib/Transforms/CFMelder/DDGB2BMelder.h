@@ -222,6 +222,18 @@ public:
   double estimateBlockPairBenefitUpperBound(BasicBlock *LeftBB,
                                             BasicBlock *RightBB) const;
 
+  /// Tight O(|L|+|R|) mathematically admissible upper bound on B2B `NetGain`
+  /// given dynamic wavefront pair counts (accounts for NBoth * MaxDivBen,
+  /// OuterBrCredit, provable minimum Guard+Speculation cost across {0,L,R,LR}
+  /// guard configurations, and mandatory external Exit-PHI selects).
+  /// Provably >= true optimal ILP/Stage-2 NetGain for every feasible schedule.
+  double estimateBlockPairNetGainUpperBound(BasicBlock *LeftBB,
+                                            BasicBlock *RightBB,
+                                            const DARMPairCounts &PairC,
+                                            bool IsCanonicalDiamond,
+                                            BasicBlock *MergeBB,
+                                            double OuterBrCredit) const;
+
   /// Emit ultra-clean 3-state IR directly for a canonical diamond plan.
   /// Returns true if IR was transformed.
   bool emitCanonicalDiamond(const B2BPlan &Plan);

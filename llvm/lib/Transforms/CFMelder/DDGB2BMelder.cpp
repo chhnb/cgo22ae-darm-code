@@ -1079,6 +1079,277 @@ double DDGB2BMelder::estimateBlockPairBenefitUpperBound(
   return UB;
 }
 
+double DDGB2BMelder::estimateBlockPairNetGainUpperBound(
+    BasicBlock *LeftBB, BasicBlock *RightBB, const DARMPairCounts &PairC,
+    bool IsCanonicalDiamond, BasicBlock *MergeBB, double OuterBrCredit) const {
+  if (!LeftBB || !RightBB)
+    return 0.0;
+  if (PairC.HasProfile && PairC.NMerged <= 1e-12)
+    return 0.0;
+
+  const DARMCostModel &CM = getDARMCostModel();
+  // Exact O(|L|+|R|) compatibility bucket key: every pair passing
+  // canMatchInstructions(L, R) is guaranteed to share (Op, Ty, SubKey).
+  struct CompatBucketKey {
+    unsigned Op;
+    const Type *Ty;
+    uintptr_t SubKey;
+    bool operator<(const CompatBucketKey &O) const {
+      if (Op != O.Op)
+        return Op < O.Op;
+      if (Ty != O.Ty)
+        return Ty < O.Ty;
+      return SubKey < O.SubKey;
+    }
+  };
+  auto getCompatKey = [](const Instruction &I) -> CompatBucketKey {
+    unsigned Op = I.getOpcode();
+    const Type *Ty = I.getType();
+    uintptr_t Sub = 0;
+    if (auto *LI = dyn_cast<LoadInst>(&I)) {
+      Sub = LI->getPointerAddressSpace();
+    } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+      Ty = SI->getValueOperand()->getType();
+      Sub = SI->getPointerAddressSpace();
+    } else if (auto *CI = dyn_cast<CmpInst>(&I)) {
+      Sub = static_cast<uintptr_t>(CI->getPredicate());
+    } else if (auto *CB = dyn_cast<CallBase>(&I)) {
+      Sub = reinterpret_cast<uintptr_t>(CB->getCalledOperand());
+    } else if (auto *Cast = dyn_cast<CastInst>(&I)) {
+      Sub = reinterpret_cast<uintptr_t>(Cast->getSrcTy());
+    }
+    return {Op, Ty, Sub};
+  };
+
+  std::map<CompatBucketKey, SmallVector<double, 8>> AllL, AllR, SpecL, SpecR;
+  std::map<CompatBucketKey, SmallVector<double, 8>> NonSinkSpecL, NonSinkSpecR;
+  std::map<CompatBucketKey, unsigned> NonSpecCntL, NonSpecCntR;
+  // Exact underlying-object buckets for Load/Store coalescing bonus UB.
+  using CoalKey = std::tuple<unsigned, unsigned, const Value *>;
+  std::map<CoalKey, unsigned> CoalL, CoalR;
+
+  // Compute GuardableSet in O(|BB|) via forward + backward scan:
+  // An unmatched speculable op can ONLY avoid SpecCost if it is either:
+  //   (a) a forward DDG descendant of a !canSafelySpeculate op (can sit inside
+  //       that op's BRANCH segment), OR
+  //   (b) exclusively used inside BB by GuardableSet ops (can be sunk into a
+  //       BRANCH segment by sinkExclusiveSpecs).
+  // Any speculable op outside GuardableSet (e.g., independent of all NonSpec
+  // ops and feeding external uses/terminators) must stay in SHARED if unmatched.
+  auto computeSinkable = [&](BasicBlock *BB) {
+    SmallPtrSet<const Instruction *, 32> Guardable;
+    // Forward pass: NonSpec ops and all their SSA descendants in BB.
+    for (const Instruction &I : *BB) {
+      if (isa<PHINode>(&I) || I.isTerminator() || isa<DbgInfoIntrinsic>(&I) ||
+          I.isLifetimeStartOrEnd())
+        continue;
+      if (!canSafelySpeculate(&I)) {
+        Guardable.insert(&I);
+        continue;
+      }
+      for (const Use &U : I.operands()) {
+        if (const auto *OpI = dyn_cast<Instruction>(U.get())) {
+          if (OpI->getParent() == BB && Guardable.count(OpI)) {
+            Guardable.insert(&I);
+            break;
+          }
+        }
+      }
+    }
+    // Backward pass: speculable ops whose EVERY user stays inside BB and is in
+    // Guardable (sinkable into BRANCH via sinkExclusiveSpecs).
+    for (auto It = BB->rbegin(), End = BB->rend(); It != End; ++It) {
+      const Instruction &I = *It;
+      if (isa<PHINode>(&I) || I.isTerminator() || isa<DbgInfoIntrinsic>(&I) ||
+          I.isLifetimeStartOrEnd() || Guardable.count(&I))
+        continue;
+      if (I.use_empty())
+        continue;
+      bool AllUsersGuardable = true;
+      for (const User *Usr : I.users()) {
+        const auto *UI = dyn_cast<Instruction>(Usr);
+        if (!UI || UI->getParent() != BB || !Guardable.count(UI)) {
+          AllUsersGuardable = false;
+          break;
+        }
+      }
+      if (AllUsersGuardable)
+        Guardable.insert(&I);
+    }
+    return Guardable;
+  };
+  SmallPtrSet<const Instruction *, 32> SinkableL = computeSinkable(LeftBB);
+  SmallPtrSet<const Instruction *, 32> SinkableR = computeSinkable(RightBB);
+
+  auto recordInst =
+      [&](Instruction &I,
+          const SmallPtrSetImpl<const Instruction *> &Sinkable,
+          std::map<CompatBucketKey, SmallVector<double, 8>> &All,
+          std::map<CompatBucketKey, SmallVector<double, 8>> &Spec,
+          std::map<CompatBucketKey, SmallVector<double, 8>> &NonSinkSpec,
+          std::map<CompatBucketKey, unsigned> &NonSpecCnt,
+          std::map<CoalKey, unsigned> &Coal) {
+        if (isa<PHINode>(&I) || I.isTerminator() ||
+            isa<DbgInfoIntrinsic>(&I) || I.isLifetimeStartOrEnd())
+          return;
+        CompatBucketKey K = getCompatKey(I);
+        double W = getInstructionBenefit(&I);
+        All[K].push_back(W);
+        if (canSafelySpeculate(&I)) {
+          Spec[K].push_back(W);
+          if (!Sinkable.count(&I))
+            NonSinkSpec[K].push_back(W);
+        } else {
+          NonSpecCnt[K]++;
+        }
+        if (auto *LI = dyn_cast<LoadInst>(&I)) {
+          unsigned AS = LI->getPointerAddressSpace();
+          if (AS == 0 || AS == 1 || AS == 3) {
+            if (const Value *Obj =
+                    getUnderlyingObject(LI->getPointerOperand()))
+              Coal[{Instruction::Load, AS, Obj}]++;
+          }
+        } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+          unsigned AS = SI->getPointerAddressSpace();
+          if (AS == 0 || AS == 1 || AS == 3) {
+            if (const Value *Obj =
+                    getUnderlyingObject(SI->getPointerOperand()))
+              Coal[{Instruction::Store, AS, Obj}]++;
+          }
+        }
+      };
+
+  for (Instruction &I : *LeftBB)
+    recordInst(I, SinkableL, AllL, SpecL, NonSinkSpecL, NonSpecCntL, CoalL);
+  for (Instruction &I : *RightBB)
+    recordInst(I, SinkableR, AllR, SpecR, NonSinkSpecR, NonSpecCntR, CoalR);
+
+  // 1) Admissible upper bound on DivBenefit / NBoth: compatibility-bucketed
+  //    greedy sum of min(w_u, w_v) plus exact underlying-object coalescing UB.
+  double MaxDivBen = 0.0;
+  for (auto &KV : AllL) {
+    auto ItR = AllR.find(KV.first);
+    if (ItR == AllR.end())
+      continue;
+    auto VL = KV.second;
+    auto VR = ItR->second;
+    std::sort(VL.begin(), VL.end(), std::greater<double>());
+    std::sort(VR.begin(), VR.end(), std::greater<double>());
+    size_t K = std::min(VL.size(), VR.size());
+    for (size_t I = 0; I < K; ++I)
+      MaxDivBen += std::min(VL[I], VR[I]);
+  }
+  for (const auto &KV : CoalL) {
+    auto ItR = CoalR.find(KV.first);
+    if (ItR != CoalR.end())
+      MaxDivBen += static_cast<double>(std::min(KV.second, ItR->second)) *
+                   CM.CoalesceBonusWeight;
+  }
+
+  // 2) Provable lower bound on GuardSegmentCost + SpecCost over all feasible
+  //    guard configurations {none, L-only, R-only, both L&R}:
+  //    - NonSinkSpec ops exceeding |AllOther[key]| MUST stay speculated even
+  //      if that side has a BRANCH segment (MandatorySpecWL/WR).
+  //    - Sinkable Spec ops exceeding |AllOther[key]| MUST stay speculated if
+  //      that side has NO BRANCH segment (ExcessSpecWL/WR >= MandatorySpecWL/WR).
+  bool MustGuardL = false, MustGuardR = false;
+  double ExcessSpecWL = 0.0, ExcessSpecWR = 0.0;
+  double MandatorySpecWL = 0.0, MandatorySpecWR = 0.0;
+  for (const auto &KV : AllL) {
+    const CompatBucketKey &Key = KV.first;
+    auto ItR = AllR.find(Key);
+    size_t TotalR = (ItR != AllR.end()) ? ItR->second.size() : 0;
+    auto ItNS = NonSpecCntL.find(Key);
+    if (ItNS != NonSpecCntL.end() && ItNS->second > TotalR)
+      MustGuardL = true;
+    auto ItSL = SpecL.find(Key);
+    if (ItSL != SpecL.end() && ItSL->second.size() > TotalR) {
+      auto SV = ItSL->second;
+      std::sort(SV.begin(), SV.end());
+      size_t Unm = SV.size() - TotalR;
+      for (size_t I = 0; I < Unm; ++I)
+        ExcessSpecWL += SV[I];
+    }
+    auto ItNSL = NonSinkSpecL.find(Key);
+    if (ItNSL != NonSinkSpecL.end() && ItNSL->second.size() > TotalR) {
+      auto SV = ItNSL->second;
+      std::sort(SV.begin(), SV.end());
+      size_t Unm = SV.size() - TotalR;
+      for (size_t I = 0; I < Unm; ++I)
+        MandatorySpecWL += SV[I];
+    }
+  }
+  for (const auto &KV : AllR) {
+    const CompatBucketKey &Key = KV.first;
+    auto ItL = AllL.find(Key);
+    size_t TotalL = (ItL != AllL.end()) ? ItL->second.size() : 0;
+    auto ItNS = NonSpecCntR.find(Key);
+    if (ItNS != NonSpecCntR.end() && ItNS->second > TotalL)
+      MustGuardR = true;
+    auto ItSR = SpecR.find(Key);
+    if (ItSR != SpecR.end() && ItSR->second.size() > TotalL) {
+      auto SV = ItSR->second;
+      std::sort(SV.begin(), SV.end());
+      size_t Unm = SV.size() - TotalL;
+      for (size_t I = 0; I < Unm; ++I)
+        ExcessSpecWR += SV[I];
+    }
+    auto ItNSR = NonSinkSpecR.find(Key);
+    if (ItNSR != NonSinkSpecR.end() && ItNSR->second.size() > TotalL) {
+      auto SV = ItNSR->second;
+      std::sort(SV.begin(), SV.end());
+      size_t Unm = SV.size() - TotalL;
+      for (size_t I = 0; I < Unm; ++I)
+        MandatorySpecWR += SV[I];
+    }
+  }
+
+  const double NM = PairC.NMerged;
+  const double SL = std::max(0.0, NM - PairC.NL);
+  const double SR = std::max(0.0, NM - PairC.NR);
+  const double K1 = NM * CM.CostSplit1Way;
+  const double K2 = NM * std::min(CM.CostSplit2Way, 2.0 * CM.CostSplit1Way);
+  // Case LR (both sides guarded) still pays MandatorySpecWL/WR!
+  double MinGuardSpec = K2 + SL * MandatorySpecWL + SR * MandatorySpecWR;
+  if (!MustGuardL && !MustGuardR)
+    MinGuardSpec = std::min(MinGuardSpec, SL * ExcessSpecWL + SR * ExcessSpecWR);
+  if (!MustGuardR)
+    MinGuardSpec =
+        std::min(MinGuardSpec, K1 + SL * MandatorySpecWL + SR * ExcessSpecWR);
+  if (!MustGuardL)
+    MinGuardSpec =
+        std::min(MinGuardSpec, K1 + SL * ExcessSpecWL + SR * MandatorySpecWR);
+
+  // 3) Provable lower bound on mandatory external Exit-PHI selects (identical
+  //    to UnmodeledExitSel for canonical diamonds).
+  double MinExitSel = 0.0;
+  if (IsCanonicalDiamond && MergeBB) {
+    const DataLayout &DL = LeftBB->getModule()->getDataLayout();
+    const bool IsNVPTX =
+        Triple(LeftBB->getModule()->getTargetTriple()).isNVPTX();
+    DenseSet<std::pair<const Value *, const Value *>> SeenUnm;
+    for (PHINode &PN : MergeBB->phis()) {
+      int IdxL = PN.getBasicBlockIndex(LeftBB);
+      int IdxR = PN.getBasicBlockIndex(RightBB);
+      if (IdxL < 0 || IdxR < 0)
+        continue;
+      const Value *VL = PN.getIncomingValue(IdxL);
+      const Value *VR = PN.getIncomingValue(IdxR);
+      if (VL == VR || isa<UndefValue>(VL) || isa<UndefValue>(VR))
+        continue;
+      auto *IL = dyn_cast<Instruction>(VL);
+      auto *IR = dyn_cast<Instruction>(VR);
+      bool InL = (IL && IL->getParent() == LeftBB);
+      bool InR = (IR && IR->getParent() == RightBB);
+      if (!InL && !InR && SeenUnm.insert({VL, VR}).second)
+        MinExitSel += NM * CM.getSelectCost(VL, VR, DL, IsNVPTX);
+    }
+  }
+
+  return PairC.NBoth * MaxDivBen + (IsCanonicalDiamond ? OuterBrCredit : 0.0) -
+         MinGuardSpec - MinExitSel;
+}
+
 B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                                     BasicBlock *DivergentBB,
                                     Value *DivergentCond,
@@ -1127,6 +1398,60 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   const double OuterBrNorm =
       (Plan.IsCanonicalDiamond && NMerged > 1e-12) ? (OuterBrCredit / SafeScale)
                                                    : 0.0;
+
+  // U2c fast early exits BEFORE building DDGs / Stage1Instance / calling ILP:
+  // 1) Zero-execution-count block pairs (n_merged == 0 under profile):
+  //    Every cost term is 0, so ILP has nothing to optimize.
+  if (PairC.HasProfile && NMerged <= 1e-12) {
+    Plan.Cost.IsCanonicalDiamond = false;
+    Plan.Cost.NMergedCount = 0.0;
+    Plan.Cost.OuterBranchCredit = 0.0;
+    if (!Plan.IsCanonicalDiamond) {
+      // Non-canonical caller (e.g. R2R/MultiWay region) may still emit this
+      // dead block pair if other blocks in the region are hot; build a valid
+      // O(|L|+|R|) 0-merge guarded segment plan with zero ILP calls.
+      B2BSegment Seg;
+      Seg.IsBranch = true;
+      for (Instruction &I : *LeftBB) {
+        if (isa<PHINode>(&I) || I.isTerminator() ||
+            isa<DbgInfoIntrinsic>(&I) || I.isLifetimeStartOrEnd())
+          continue;
+        Seg.BranchLeftInsts.push_back(&I);
+        Plan.Steps.push_back({B2BStep::BRANCH_L, &I, nullptr, false});
+      }
+      for (Instruction &I : *RightBB) {
+        if (isa<PHINode>(&I) || I.isTerminator() ||
+            isa<DbgInfoIntrinsic>(&I) || I.isLifetimeStartOrEnd())
+          continue;
+        Seg.BranchRightInsts.push_back(&I);
+        Plan.Steps.push_back({B2BStep::BRANCH_R, nullptr, &I, false});
+      }
+      if (!Seg.BranchLeftInsts.empty() && !Seg.BranchRightInsts.empty()) {
+        Plan.Cost.NumBranch2Way = 1;
+        Plan.Segments.push_back(std::move(Seg));
+      } else if (!Seg.BranchLeftInsts.empty() ||
+                 !Seg.BranchRightInsts.empty()) {
+        Plan.Cost.NumBranch1Way = 1;
+        Plan.Segments.push_back(std::move(Seg));
+      }
+    }
+    return Plan;
+  }
+
+  // 2) Admissible O(|L|+|R|) upper-bound prune for canonical diamonds:
+  //    If the provable upper bound on NetGain cannot be profitable, skip
+  //    DDG construction, Stage-1 instance building, and HiGHS/LagFlow ILP.
+  if (Plan.IsCanonicalDiamond) {
+    double PairUB = estimateBlockPairNetGainUpperBound(
+        LeftBB, RightBB, PairC, /*IsCanonicalDiamond=*/true, Plan.MergeBB,
+        OuterBrCredit);
+    if (!CM.isProfitableGain(PairUB + 1e-7)) {
+      Plan.Cost.IsCanonicalDiamond = false;
+      Plan.Cost.NMergedCount = NMerged;
+      Plan.Cost.OuterBranchCredit = 0.0;
+      return Plan;
+    }
+  }
 
   const DataLayout &DL = LeftBB->getModule()->getDataLayout();
 

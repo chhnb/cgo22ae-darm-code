@@ -951,10 +951,20 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
 
     for (unsigned IsoIdx = 0; IsoIdx < IsoList->size(); ++IsoIdx) {
       const RegionIsomorphism &Iso = (*IsoList)[IsoIdx];
-      DARMCostTerms R2RTerms;
-      R2RTerms.EliminatedBranchCredit = OuterCredit;
-      unsigned TotalMerged = 0;
-      unsigned TotalSplits = 0;
+
+      // U2c: Admissible O(|R|) region-level upper bound BEFORE calling ILP on
+      // any block pair in this isomorphism.
+      struct IsoPairInfo {
+        BasicBlock *BL;
+        BasicBlock *BR;
+        DARMPairCounts PairC;
+        double PairUB;
+        double MinBrCost;
+      };
+      SmallVector<IsoPairInfo, 16> PairInfos;
+      PairInfos.reserve(Iso.Mapping.size());
+      double RunningUB =
+          OuterCredit - (ExitMismatch ? OuterNBr * CM.CostSplit2Way : 0.0);
 
       for (const auto &KV : Iso.Mapping) {
         BasicBlock *BL = KV.first;
@@ -973,16 +983,59 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
                                    static_cast<double>(DL_)),
                           std::pow(0.5 * (1.0 + getDARMDefaultDivProb()),
                                    static_cast<double>(DR_)));
+        double PUB = 0.0;
+        if (BL->size() > 1 || BR->size() > 1) {
+          PUB = Melder.estimateBlockPairNetGainUpperBound(
+              BL, BR, PairC, /*IsCanonicalDiamond=*/false, nullptr, 0.0);
+        }
+        double MinBrCost = 0.0;
+        auto *LBr = dyn_cast<BranchInst>(BL->getTerminator());
+        auto *RBr = dyn_cast<BranchInst>(BR->getTerminator());
+        if (LBr && RBr && LBr->isConditional() && RBr->isConditional()) {
+          Value *LCond = LBr->getCondition();
+          Value *RCond = RBr->getCondition();
+          bool IsFlipped = Iso.FlippedLeftBranches.count(BL) > 0;
+          auto *LCI = dyn_cast<Instruction>(LCond);
+          auto *RCI = dyn_cast<Instruction>(RCond);
+          bool CanCondsMerge =
+              (LCI && LCI->getParent() == BL && RCI && RCI->getParent() == BR);
+          double BrSel = 0.0, BrFlip = 0.0;
+          CM.addR2RBranchCondCost(LCond, RCond, IsFlipped, CanCondsMerge, DL,
+                                  IsNVPTX, BrSel, BrFlip);
+          MinBrCost = PairC.NMerged * (BrSel + BrFlip);
+        }
+        RunningUB += PUB - MinBrCost;
+        PairInfos.push_back({BL, BR, PairC, PUB, MinBrCost});
+      }
+
+      if (!CM.isProfitableGain(RunningUB + 1e-7) ||
+          (BestIsoIdx >= 0 && RunningUB <= BestGain + 1e-9))
+        continue;
+
+      DARMCostTerms R2RTerms;
+      R2RTerms.EliminatedBranchCredit = OuterCredit;
+      unsigned TotalMerged = 0;
+      unsigned TotalSplits = 0;
+      bool PrunedMidIso = false;
+
+      for (const IsoPairInfo &PI : PairInfos) {
+        BasicBlock *BL = PI.BL;
+        BasicBlock *BR = PI.BR;
+        const DARMPairCounts &PairC = PI.PairC;
         const B2BPlan *SubPlanPtr = nullptr;
+        double ActualPairGain = 0.0;
         if (BL->size() > 1 || BR->size() > 1) {
           SubPlanPtr = &getSubPlan(BL, BR);
-          R2RTerms.addScaled(SubPlanPtr->Cost.toCostTerms(), 1.0);
+          DARMCostTerms SubT = SubPlanPtr->Cost.toCostTerms();
+          ActualPairGain = CM.evaluate(SubT);
+          R2RTerms.addScaled(SubT, 1.0);
           TotalMerged += SubPlanPtr->Cost.NumMerged;
           TotalSplits +=
               SubPlanPtr->Cost.NumBranch1Way + SubPlanPtr->Cost.NumBranch2Way;
         }
         // Account for internal conditional branch r2r.cond.sel & r2r.flip.cond
         // emitted by setOperendsForBr, scaled by this pair's n_merged.
+        double ActualBrCost = 0.0;
         auto *LBr = dyn_cast<BranchInst>(BL->getTerminator());
         auto *RBr = dyn_cast<BranchInst>(BR->getTerminator());
         if (LBr && RBr && LBr->isConditional() && RBr->isConditional()) {
@@ -1004,8 +1057,19 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
                                   IsNVPTX, BrSel, BrFlip);
           R2RTerms.SelectCost += PairC.NMerged * BrSel;
           R2RTerms.FlipXorCost += PairC.NMerged * BrFlip;
+          ActualBrCost = PairC.NMerged * (BrSel + BrFlip);
+        }
+        // Incremental branch-and-bound tightening as each block pair is solved.
+        RunningUB = RunningUB - (PI.PairUB - PI.MinBrCost) +
+                    (ActualPairGain - ActualBrCost);
+        if (!CM.isProfitableGain(RunningUB + 1e-7) ||
+            (BestIsoIdx >= 0 && RunningUB <= BestGain + 1e-9)) {
+          PrunedMidIso = true;
+          break;
         }
       }
+      if (PrunedMidIso)
+        continue;
       // Exit mismatch generates a real 2-way divergent branch + 2 split blocks
       // in splitExitTerminators -> cost OuterNBr * kappa2.
       if (ExitMismatch)
@@ -1171,9 +1235,21 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         }
       }
 
-      // Admissible upper-bound prune using Match block's n_both!
-      double MaxDivBen = Melder.estimateBlockPairBenefitUpperBound(Left, Right);
-      double UB = MatchC.NBoth * MaxDivBen +
+      // U2c: Zero-count skip + tighter admissible upper-bound prune using
+      // Match block's counts (including provable minimum Guard+Spec cost).
+      if (MatchC.HasProfile && MatchC.NMerged <= 1e-12) {
+        ++NumPruned;
+        continue;
+      }
+      BasicBlock *CandMergeBB = nullptr;
+      bool CandIsCanon = DDGB2BMelder::isCanonicalDiamond(
+          MA.getDivergentBlock(), Left, Right, CandMergeBB);
+      double CandOuterCredit =
+          CandIsCanon ? MatchC.outerBranchCost(CM.CostSplit1Way, CM.CostSplit2Way)
+                      : 0.0;
+      double PairUB = Melder.estimateBlockPairNetGainUpperBound(
+          Left, Right, MatchC, CandIsCanon, CandMergeBB, CandOuterCredit);
+      double UB = PairUB +
                   (NeedsRep ? (OuterCredit - RepSelectCost - RepGuardCost)
                             : 0.0);
       bool PruneByThresh = (CM.MinNetGainThreshold > 0.0)
