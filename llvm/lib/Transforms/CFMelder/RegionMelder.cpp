@@ -810,8 +810,11 @@ static bool isSafeToReplicateRegion(Region *R, BasicBlock *ExpandedBlock,
   return true;
 }
 
-bool RegionMelder::evaluateMergeGain(unsigned Index, double &OutGain) {
+bool RegionMelder::evaluateMergeGain(unsigned Index, double &OutGain,
+                                     bool *OutIsBranchlessB2B) {
   OutGain = 0.0;
+  if (OutIsBranchlessB2B)
+    *OutIsBranchlessB2B = false;
   if (B2BMeldingMode != CFMelderB2BMode::DDG)
     return false;
   auto ExitBlocks = MA.getRegionMatchExitBlocks(Index);
@@ -831,6 +834,10 @@ bool RegionMelder::evaluateMergeGain(unsigned Index, double &OutGain) {
         MA.getDivergentCondition());
     if (!Plan.isProfitable())
       return false;
+    if (OutIsBranchlessB2B)
+      *OutIsBranchlessB2B =
+          (Plan.IsCanonicalDiamond && Plan.Cost.NumBranch1Way == 0 &&
+           Plan.Cost.NumBranch2Way == 0);
     double LoopW = 1.0 + (LI ? 2.0 * LI->getLoopDepth(EntryBlocks.first) : 0.0);
     OutGain = LoopW * Plan.Cost.getNetGain();
     return OutGain > 0.0;

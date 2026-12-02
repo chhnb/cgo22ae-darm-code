@@ -301,6 +301,11 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         DenseMap<unsigned, double> Gain;
         DenseMap<unsigned, double> DP;
         DenseMap<unsigned, bool> Pick;
+        DenseMap<unsigned, bool> IsBranchlessB2B;
+        DenseMap<BasicBlock *, unsigned> BBToIdx;
+        for (unsigned U : PostNodes)
+          BBToIdx[CandBBs[U]] = U;
+
         for (unsigned U : PostNodes) {
           RegionAnalyzer MA(CandBBs[U], DT, PDT);
           MA.computeRegionMatch();
@@ -309,21 +314,64 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                             !MA.getRegionMatchExitBlocks(0).first &&
                             !MA.getRegionMatchExitBlocks(0).second);
           double TotalG = 0.0;
+          bool NodeBranchlessB2B = false;
+          DenseMap<BasicBlock *, BasicBlock *> R2RTwin;
           if (MA.hasAnyProfitableMatch() || TryDDGB2B) {
             RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI);
             for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
               if (!TryDDGB2B && !MA.isRegionMatchProfitable(I))
                 continue;
               double G = 0.0;
-              if (RM.evaluateMergeGain(I, G) && G > 0.0)
+              bool Brless = false;
+              if (RM.evaluateMergeGain(I, G, &Brless) && G > 0.0) {
                 TotalG += G;
+                if (Brless && MA.regionMatchSize() == 1)
+                  NodeBranchlessB2B = true;
+                auto Ex = MA.getRegionMatchExitBlocks(I);
+                if (!MA.requireRegionReplication() && Ex.first && Ex.second) {
+                  auto Map = MA.getRegionMatch(I);
+                  for (auto &KV : Map) {
+                    R2RTwin[KV.first] = KV.second;
+                    R2RTwin[KV.second] = KV.first;
+                  }
+                }
+              }
             }
           }
           Gain[U] = TotalG;
+          IsBranchlessB2B[U] = NodeBranchlessB2B;
+
           double ChildSum = 0.0;
-          for (unsigned C : Children[U])
+          bool HasPosChild = false;
+          bool AllChildrenSymBranchless = !R2RTwin.empty();
+          for (unsigned C : Children[U]) {
             ChildSum += DP[C];
-          if (TotalG > 0.0 && TotalG >= ChildSum) {
+            if (DP[C] > 0.0) {
+              HasPosChild = true;
+              if (AllChildrenSymBranchless) {
+                // Non-conflicting iff C is a picked branchless (H==0) diamond
+                // AND its R2R-isomorphic twin is also a picked branchless
+                // diamond among Children[U] (symmetric bottom-up collapse).
+                auto TIt = R2RTwin.find(CandBBs[C]);
+                if (!Pick[C] || !IsBranchlessB2B[C] || TIt == R2RTwin.end()) {
+                  AllChildrenSymBranchless = false;
+                } else {
+                  auto IdxIt = BBToIdx.find(TIt->second);
+                  if (IdxIt == BBToIdx.end() ||
+                      Parent[IdxIt->second] != static_cast<int>(U) ||
+                      !Pick[IdxIt->second] || !IsBranchlessB2B[IdxIt->second])
+                    AllChildrenSymBranchless = false;
+                }
+              }
+            }
+          }
+
+          if (TotalG > 0.0 && HasPosChild && AllChildrenSymBranchless) {
+            // Symmetric branchless children preserve U's isomorphism and turn
+            // U into a cleaner branchless merge on the next pass: non-conflicting!
+            DP[U] = TotalG + ChildSum;
+            Pick[U] = false;
+          } else if (TotalG > 0.0 && TotalG >= ChildSum) {
             DP[U] = TotalG;
             Pick[U] = true;
           } else {
