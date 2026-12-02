@@ -1081,6 +1081,11 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
         OldR.DualBound + Kappa0, TotalNodes, TotalLpIters, T0);
   }
 
+  // A1 / Z1* soundness invariant: ONLY activate A1 split-cost truncation and
+  // the Stage-1 objective-ceiling valid inequality when Step-1 is strictly
+  // certified optimal (OldR.Optimal == true, acyclic, no cycle repair).
+  // Use Z1Upper = max(OldEval->ObjStage1, OldR.DualBound) so HiGHS's
+  // mip_rel_gap=1e-6 tolerance can never cut off a valid optimum.
   const DerivedSolution *OldEval =
       (OldR.Optimal && OldR.Sol.Valid && OldR.Sol.FeasibleHmax) ? &OldR.Sol
                                                                 : nullptr;
@@ -1090,22 +1095,24 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
     A1Inc = &LagDer;
   }
 
+  const double Z1Upper =
+      OldEval ? std::max(OldEval->ObjStage1, OldR.DualBound) : 0.0;
+
   // Exact A2 (2-way): if best incumbent already hits the theoretical ceiling
-  // Z1* - CMin2Way + Kappa0, it is globally optimal!
+  // Z1Upper - CMin2Way + Kappa0, it is globally optimal!
   const double Delta = 1e-6;
   const double CCapRaw =
-      OldEval ? ((OldEval->ObjStage1 + Kappa0) - A1Inc->ObjFull2Way - Delta)
-              : 0.0;
+      OldEval ? ((Z1Upper + Kappa0) - A1Inc->ObjFull2Way - Delta) : 0.0;
   if (OldEval && CCapRaw < Accel.CMin2Way - 1e-9) {
     return makeResultFromDerived(Inst, *A1Inc, "Optimal(bound)",
                                  /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", A1Inc->ObjFull2Way, TotalNodes,
-                                 TotalLpIters, T0);
+                                 "none", std::max(A1Inc->ObjFull2Way, Z1Upper - Accel.CMin2Way + Kappa0),
+                                 TotalNodes, TotalLpIters, T0);
   }
 
   // A1 (2-way): any strictly better solution must have
-  //   SplitCost <= (Z1* + Kappa0) - Z(A1Inc) - delta, H <= floor(CCap / k1)
-  const bool A1Active = (OldEval != nullptr);
+  //   SplitCost <= (Z1Upper + Kappa0) - Z(A1Inc) - delta, H <= floor(CCap / k1)
+  const bool A1Active = (OldR.Optimal && OldEval != nullptr);
   const double CCap = A1Active ? std::max(0.0, CCapRaw) : 0.0;
   const unsigned KEff =
       A1Active
@@ -1454,10 +1461,10 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
       H.addRow(-kHighsInf, CCap, static_cast<HighsInt>(SCCols.size()),
                SCCols.data(), SCVals.data());
 
-      // Only add the dense Z1* objective-ceiling row on compact models
-      // (NumC + NumS <= 2000) to avoid destroying LU factorization sparsity on
-      // large sparse models (e.g. lud_bs16 b2b.then with 26k x+y vars).
-      if (NumC + NumS <= 2000) {
+      // Only add the dense Z1* objective-ceiling row when Step-1 is strictly
+      // certified optimal (OldR.Optimal) AND model is compact (NumC + NumS <= 2000)
+      // to avoid destroying LU factorization sparsity on large sparse models.
+      if (OldR.Optimal && NumC + NumS <= 2000) {
         std::vector<HighsInt> Z1Cols;
         std::vector<double> Z1Vals;
         Z1Cols.reserve(NumC + NumS);
@@ -1475,7 +1482,7 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
           }
         }
         if (!Z1Cols.empty()) {
-          H.addRow(-kHighsInf, (OldEval->ObjStage1 - ExitConst) + 1e-6,
+          H.addRow(-kHighsInf, (Z1Upper - ExitConst) + 1e-6,
                    static_cast<HighsInt>(Z1Cols.size()), Z1Cols.data(),
                    Z1Vals.data());
         }

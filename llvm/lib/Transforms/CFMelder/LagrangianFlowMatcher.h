@@ -325,28 +325,174 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
   for (uint8_t F : NonSpecR)
     NumNSR += F ? 1 : 0;
 
-  // 1. Build pair index P and pair -> candidate indices mapping
-  std::unordered_map<uint64_t, unsigned> PairToIdx;
-  PairToIdx.reserve(NumC * 2);
-  std::vector<std::pair<unsigned, unsigned>> Pairs;
-  std::vector<std::vector<unsigned>> PairCands;
-  std::vector<unsigned> CandPairIdx(NumC, 0);
-
-  for (unsigned M = 0; M < NumC; ++M) {
-    uint64_t Key = packPair(Inst.Cands[M].U, Inst.Cands[M].V);
-    auto It = PairToIdx.find(Key);
-    if (It == PairToIdx.end()) {
-      unsigned PIdx = Pairs.size();
-      PairToIdx[Key] = PIdx;
-      Pairs.push_back({Inst.Cands[M].U, Inst.Cands[M].V});
-      PairCands.emplace_back();
-      It = PairToIdx.find(Key);
+  // 1. Build pair index P, flat CSR PairCands, and u-grouped sorted CSR
+  //    (RowOff/RowV/RowPIdx) for O(log deg(u)) pair lookup without any
+  //    std::unordered_map or per-pair heap allocations.
+  struct FlatCSR {
+    std::vector<unsigned> Off;
+    std::vector<unsigned> Data;
+    struct Slice {
+      const unsigned *B;
+      const unsigned *E;
+      const unsigned *begin() const { return B; }
+      const unsigned *end() const { return E; }
+      size_t size() const { return static_cast<size_t>(E - B); }
+      bool empty() const { return B == E; }
+      unsigned operator[](size_t I) const { return B[I]; }
+    };
+    Slice operator[](unsigned I) const {
+      return {Data.data() + Off[I], Data.data() + Off[I + 1]};
     }
-    unsigned PIdx = It->second;
-    CandPairIdx[M] = PIdx;
-    PairCands[PIdx].push_back(M);
+  };
+
+  std::vector<std::pair<unsigned, unsigned>> Pairs;
+  std::vector<unsigned> CandPairIdx(NumC, 0);
+  FlatCSR PairCands;
+
+  // Check if Inst.Cands is grouped monotonically by U (true for buildStage1Instance
+  // and dumped JSONs; enables O(NumC) single-pass indexing using an L1-sized V map).
+  bool UMonotone = true;
+  for (unsigned M = 1; M < NumC; ++M) {
+    if (Inst.Cands[M].U < Inst.Cands[M - 1].U) {
+      UMonotone = false;
+      break;
+    }
+  }
+
+  if (UMonotone) {
+    Pairs.reserve(NumC);
+    std::vector<int> VToPIdx(NR, -1);
+    std::vector<unsigned> TouchedV;
+    TouchedV.reserve(std::min<unsigned>(NR, 1024));
+    unsigned M = 0;
+    while (M < NumC) {
+      unsigned U = Inst.Cands[M].U;
+      TouchedV.clear();
+      while (M < NumC && Inst.Cands[M].U == U) {
+        unsigned V = Inst.Cands[M].V;
+        int P = VToPIdx[V];
+        if (P < 0) {
+          P = static_cast<int>(Pairs.size());
+          VToPIdx[V] = P;
+          TouchedV.push_back(V);
+          Pairs.push_back({U, V});
+        }
+        CandPairIdx[M] = static_cast<unsigned>(P);
+        ++M;
+      }
+      for (unsigned V : TouchedV)
+        VToPIdx[V] = -1;
+    }
+  } else {
+    // General fallback for arbitrary candidate order: preserve exact
+    // first-appearance PIdx via flat sort (no hash table).
+    struct CandEntry {
+      uint64_t Key;
+      unsigned M;
+    };
+    std::vector<CandEntry> Sorted(NumC);
+    for (unsigned M = 0; M < NumC; ++M)
+      Sorted[M] = {packPair(Inst.Cands[M].U, Inst.Cands[M].V), M};
+    std::sort(Sorted.begin(), Sorted.end(),
+              [](const CandEntry &A, const CandEntry &B) {
+                return (A.Key != B.Key) ? (A.Key < B.Key) : (A.M < B.M);
+              });
+    struct GroupInfo {
+      unsigned FirstM;
+      unsigned Start;
+      unsigned End;
+    };
+    std::vector<GroupInfo> Groups;
+    Groups.reserve(NumC);
+    for (unsigned I = 0; I < NumC;) {
+      unsigned J = I + 1;
+      while (J < NumC && Sorted[J].Key == Sorted[I].Key)
+        ++J;
+      Groups.push_back({Sorted[I].M, I, J});
+      I = J;
+    }
+    std::sort(Groups.begin(), Groups.end(),
+              [](const GroupInfo &A, const GroupInfo &B) {
+                return A.FirstM < B.FirstM;
+              });
+    Pairs.reserve(Groups.size());
+    for (unsigned PIdx = 0; PIdx < Groups.size(); ++PIdx) {
+      const auto &G = Groups[PIdx];
+      const auto &C0 = Inst.Cands[G.FirstM];
+      Pairs.push_back({C0.U, C0.V});
+      for (unsigned K = G.Start; K < G.End; ++K)
+        CandPairIdx[Sorted[K].M] = PIdx;
+    }
   }
   const unsigned NumP = Pairs.size();
+
+  // Build flat CSR PairCands[PIdx] in exact ascending candidate index order
+  PairCands.Off.assign(NumP + 1, 0);
+  for (unsigned M = 0; M < NumC; ++M)
+    PairCands.Off[CandPairIdx[M] + 1]++;
+  for (unsigned PIdx = 0; PIdx < NumP; ++PIdx)
+    PairCands.Off[PIdx + 1] += PairCands.Off[PIdx];
+  PairCands.Data.resize(NumC);
+  {
+    std::vector<unsigned> Cur(PairCands.Off.begin(), PairCands.Off.begin() + NumP);
+    for (unsigned M = 0; M < NumC; ++M) {
+      unsigned PIdx = CandPairIdx[M];
+      PairCands.Data[Cur[PIdx]++] = M;
+    }
+  }
+
+  // Build u-grouped sorted CSR (RowOff, RowV, RowPIdx) for fast binary-search
+  // pair lookup and adjacency traversal.
+  std::vector<unsigned> RowOff(NL + 1, 0);
+  for (unsigned PIdx = 0; PIdx < NumP; ++PIdx)
+    RowOff[Pairs[PIdx].first + 1]++;
+  for (unsigned U = 0; U < NL; ++U)
+    RowOff[U + 1] += RowOff[U];
+  std::vector<unsigned> RowV(NumP), RowPIdx(NumP);
+  {
+    std::vector<unsigned> Cur(RowOff.begin(), RowOff.begin() + NL);
+    for (unsigned PIdx = 0; PIdx < NumP; ++PIdx) {
+      unsigned U = Pairs[PIdx].first;
+      unsigned Pos = Cur[U]++;
+      RowV[Pos] = Pairs[PIdx].second;
+      RowPIdx[Pos] = PIdx;
+    }
+    std::vector<std::pair<unsigned, unsigned>> SortBuf;
+    for (unsigned U = 0; U < NL; ++U) {
+      unsigned S = RowOff[U], E = RowOff[U + 1];
+      bool SortedV = true;
+      for (unsigned I = S + 1; I < E; ++I) {
+        if (RowV[I] < RowV[I - 1]) {
+          SortedV = false;
+          break;
+        }
+      }
+      if (!SortedV) {
+        SortBuf.resize(E - S);
+        for (unsigned I = S; I < E; ++I)
+          SortBuf[I - S] = {RowV[I], RowPIdx[I]};
+        std::sort(SortBuf.begin(), SortBuf.end(),
+                  [](const std::pair<unsigned, unsigned> &A,
+                     const std::pair<unsigned, unsigned> &B) {
+                    return A.first < B.first;
+                  });
+        for (unsigned I = S; I < E; ++I) {
+          RowV[I] = SortBuf[I - S].first;
+          RowPIdx[I] = SortBuf[I - S].second;
+        }
+      }
+    }
+  }
+  auto lookupPairIdx = [&](unsigned U, unsigned V) -> int {
+    if (U >= NL)
+      return -1;
+    unsigned S = RowOff[U], E = RowOff[U + 1];
+    const unsigned *Base = RowV.data();
+    const unsigned *It = std::lower_bound(Base + S, Base + E, V);
+    if (It != Base + E && *It == V)
+      return static_cast<int>(RowPIdx[static_cast<size_t>(It - Base)]);
+    return -1;
+  };
 
   // Branchless feasibility pre-check:
   // Equal non-spec counts is necessary but NOT sufficient — run exact bipartite
@@ -398,7 +544,7 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     return CovL == NumNSL && CovR == NumNSR;
   };
 
-  // Resolve producer pair index for each select s in S
+  // Resolve producer pair index for each select s in S via u-grouped CSR
   std::vector<int> SelProdPair(NumS, -1);
   double ExitConst = 0.0;
   for (unsigned SIdx = 0; SIdx < NumS; ++SIdx) {
@@ -406,10 +552,8 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     if (S.IsExit)
       ExitConst += S.Sigma;
     if (S.ProdU >= 0) {
-      auto It = PairToIdx.find(packPair(static_cast<unsigned>(S.ProdU),
-                                        static_cast<unsigned>(S.ProdV)));
-      if (It != PairToIdx.end())
-        SelProdPair[SIdx] = static_cast<int>(It->second);
+      SelProdPair[SIdx] = lookupPairIdx(static_cast<unsigned>(S.ProdU),
+                                        static_cast<unsigned>(S.ProdV));
     }
   }
 
@@ -428,42 +572,60 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
   const unsigned NumComm = CommProdPairs.size();
 
   // Group compatible pairs into connected bipartite buckets for exact Hungarian
+  // using flat CSR adjacency (preserves exact BFS visitation order).
   std::vector<int> BuckOfL(NL, -1), BuckOfR(NR, -1);
   struct BipBucket {
     std::vector<unsigned> NodesL, NodesR;
   };
   std::vector<BipBucket> Buckets;
   {
-    std::vector<std::vector<unsigned>> AdjL(NL), AdjR(NR);
-    for (const auto &P : Pairs) {
-      AdjL[P.first].push_back(P.second);
-      AdjR[P.second].push_back(P.first);
+    std::vector<unsigned> AdjLOff(NL + 1, 0), AdjROff(NR + 1, 0);
+    for (unsigned PIdx = 0; PIdx < NumP; ++PIdx) {
+      AdjLOff[Pairs[PIdx].first + 1]++;
+      AdjROff[Pairs[PIdx].second + 1]++;
     }
+    for (unsigned U = 0; U < NL; ++U)
+      AdjLOff[U + 1] += AdjLOff[U];
+    for (unsigned V = 0; V < NR; ++V)
+      AdjROff[V + 1] += AdjROff[V];
+    std::vector<unsigned> AdjLData(NumP), AdjRData(NumP);
+    std::vector<unsigned> CurL(AdjLOff.begin(), AdjLOff.begin() + NL);
+    std::vector<unsigned> CurR(AdjROff.begin(), AdjROff.begin() + NR);
+    for (unsigned PIdx = 0; PIdx < NumP; ++PIdx) {
+      unsigned U = Pairs[PIdx].first, V = Pairs[PIdx].second;
+      AdjLData[CurL[U]++] = V;
+      AdjRData[CurR[V]++] = U;
+    }
+    std::vector<std::pair<uint8_t, unsigned>> BFSQ;
+    BFSQ.reserve(NL + NR);
     for (unsigned U0 = 0; U0 < NL; ++U0) {
-      if (AdjL[U0].empty() || BuckOfL[U0] >= 0)
+      if (AdjLOff[U0] == AdjLOff[U0 + 1] || BuckOfL[U0] >= 0)
         continue;
       int BId = static_cast<int>(Buckets.size());
       Buckets.emplace_back();
-      std::queue<std::pair<uint8_t, unsigned>> Q;
+      BFSQ.clear();
       BuckOfL[U0] = BId;
-      Q.push({0, U0});
-      while (!Q.empty()) {
-        auto Cur = Q.front();
-        Q.pop();
+      BFSQ.push_back({0, U0});
+      for (size_t Head = 0; Head < BFSQ.size(); ++Head) {
+        auto Cur = BFSQ[Head];
         if (Cur.first == 0) {
-          Buckets[BId].NodesL.push_back(Cur.second);
-          for (unsigned V : AdjL[Cur.second]) {
+          unsigned U = Cur.second;
+          Buckets[BId].NodesL.push_back(U);
+          for (unsigned I = AdjLOff[U], E = AdjLOff[U + 1]; I < E; ++I) {
+            unsigned V = AdjLData[I];
             if (BuckOfR[V] < 0) {
               BuckOfR[V] = BId;
-              Q.push({1, V});
+              BFSQ.push_back({1, V});
             }
           }
         } else {
-          Buckets[BId].NodesR.push_back(Cur.second);
-          for (unsigned U : AdjR[Cur.second]) {
+          unsigned V = Cur.second;
+          Buckets[BId].NodesR.push_back(V);
+          for (unsigned I = AdjROff[V], E = AdjROff[V + 1]; I < E; ++I) {
+            unsigned U = AdjRData[I];
             if (BuckOfL[U] < 0) {
               BuckOfL[U] = BId;
-              Q.push({0, U});
+              BFSQ.push_back({0, U});
             }
           }
         }
@@ -509,16 +671,29 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
   const auto &TopoOrderL = TopoLRes.first;
   const auto &TopoPosR = TopoRRes.second;
 
-  // Adjacency from L-node -> incident pair indices (for O(|C| log NR) NW)
-  std::vector<std::vector<unsigned>> PairsOfL(NL);
-  for (unsigned PIdx = 0; PIdx < NumP; ++PIdx)
-    PairsOfL[Pairs[PIdx].first].push_back(PIdx);
-  for (unsigned U = 0; U < NL; ++U) {
-    // Sort by DESCENDING TopoPosR so Fenwick updates never reuse same row U
-    std::sort(PairsOfL[U].begin(), PairsOfL[U].end(),
-              [&](unsigned A, unsigned B) {
-                return TopoPosR[Pairs[A].second] > TopoPosR[Pairs[B].second];
-              });
+  // Adjacency from L-node -> incident pair indices in flat CSR, sorted by
+  // DESCENDING TopoPosR so Fenwick updates never reuse the same row U.
+  FlatCSR PairsOfL;
+  PairsOfL.Off = RowOff;
+  PairsOfL.Data.resize(NumP);
+  {
+    std::vector<std::pair<unsigned, unsigned>> RowSortBuf;
+    for (unsigned U = 0; U < NL; ++U) {
+      unsigned S = RowOff[U], E = RowOff[U + 1];
+      unsigned Len = E - S;
+      if (Len == 0)
+        continue;
+      RowSortBuf.resize(Len);
+      for (unsigned I = 0; I < Len; ++I)
+        RowSortBuf[I] = {TopoPosR[RowV[S + I]], RowPIdx[S + I]};
+      std::sort(RowSortBuf.begin(), RowSortBuf.end(),
+                [](const std::pair<unsigned, unsigned> &A,
+                   const std::pair<unsigned, unsigned> &B) {
+                  return A.first > B.first;
+                });
+      for (unsigned I = 0; I < Len; ++I)
+        PairsOfL.Data[S + I] = RowSortBuf[I].second;
+    }
   }
 
   // Exact shortest-cycle finder on contracted graph (G_L U G_R) / M
@@ -984,14 +1159,17 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
             Mu[V] = 0.45 * MaxBR[V];
       }
     }
-    for (unsigned CI = 0; CI < NumComm; ++CI) {
-      unsigned PIdx = CommProdPairs[CI];
-      double OutSig = 0.0;
-      for (unsigned SIdx = 0; SIdx < NumS; ++SIdx)
-        if (SelProdPair[SIdx] == static_cast<int>(PIdx))
-          OutSig += Inst.Selects[SIdx].Sigma;
-      Nu[CI] = 0.25 * OutSig;
+    std::vector<double> OutSig(NumComm, 0.0);
+    for (unsigned SIdx = 0; SIdx < NumS; ++SIdx) {
+      int PIdx = SelProdPair[SIdx];
+      if (PIdx >= 0) {
+        int CI = PairToCommIdx[static_cast<unsigned>(PIdx)];
+        if (CI >= 0)
+          OutSig[static_cast<unsigned>(CI)] += Inst.Selects[SIdx].Sigma;
+      }
     }
+    for (unsigned CI = 0; CI < NumComm; ++CI)
+      Nu[CI] = 0.25 * OutSig[CI];
   }
 
   struct LazyCycleCut {
