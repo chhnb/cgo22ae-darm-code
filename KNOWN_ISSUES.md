@@ -15,18 +15,18 @@ This document inventories all known scoring discrepancies across the three optim
 
 | # | Discrepancy | Affected Layers & Exact Locations | Impact / Notes |
 |---|---|---|---|
-| **1** | **B2R double-charges $\kappa_1 \cdot \text{TotalSplits}$** | `RegionMelder.cpp:969–970` (`B2RNetGain = MatchLoopW * Plan.Cost.getNetGain() + DivLoopW * (Split2W - RepCost) - Split1W * TotalSplits`) vs `DDGB2BMelder.cpp:2494–2499` (`Plan.Cost.SplitCostDelta` already deducts `CostSplit1Way * NumBranch1Way + CostSplit2Way * NumBranch2Way`) | Internal guarded splits inside a B2R block pair are charged once inside `Plan.Cost.getNetGain()` (weighted by `MatchLoopW`) and a second time as `-Split1W * TotalSplits` in `RegionMelder`. |
-| **2** | **Stage-1 $\alpha_{\text{spec}}=0$ vs Stage-2 `SpecCost = 0.25 * W`** | `DARMCostModel.h:47` (`SpecAlpha = 0.0`) & `LagrangianFlowMatcher.h:1566` vs `DDGB2BMelder.cpp:2449–2456` (`Cost.SpecCost += CM.CostSpecFactor * getInstructionBenefit(...)`, `CostSpecFactor = 0.25`) | Stage-1 (both Full ILP and LagFlow) does not penalize speculating unmatched pure instructions, whereas Stage-2 `getNetGain()` deducts `0.25 * W_i` per speculated instruction. |
-| **3** | **Stage-1 omits VGPR / occupancy pressure that Stage-2 & B2R gate on** | Stage-1 (`LagrangianFlowMatcher.h` / `FullILPSolver`): no register pressure term; Stage-2 (`DDGB2BMelder.cpp:2502–2576`): piecewise-linear `VGPRDelta`, `LiveAcrossVGPR` occupancy-tier drop, `HighPressureFloor` penalty, and `ProtectHotLoopColdPath`; Region B2R (`RegionMelder.cpp:973–982`): `HighPressureSplitCliff` & `MultiTierOccDropReject` | Offline cost-model fidelity study (21 differing blocks) showed $\rho(\Delta\text{Obj}, \Delta\text{VGPR}) \approx +0.52 \text{ to } +0.66$; Stage-1 rewards aggressive merging that can inflate VGPRs (`+42/+49/+68` on `rsbench`/`lud_bs8`/`lud_bs16`, and `+7` on `pcm_bs32`). |
-| **4** | **Exit PHI external selects (`UnmodeledExitSel`) only counted in Stage-2** | Stage-1 (`LagrangianFlowMatcher.h:1553–1554`): only registers `MergePhiSeedSet` (instructions defined inside `LeftBB`/`RightBB`); Stage-2 (`DDGB2BMelder.cpp:2482–2490`): charges `chargeSelect` for all `MergeBB` PHIs including externally defined values and constants | Constant offset (`UnmodeledExitSel`) between Stage-1 objective and Stage-2 `SelectCost` on canonical diamonds; does not affect Stage-1 `argmax`, but shifts profitability margin near `MinNetGainThreshold`. |
-| **5** | **NVPTX `+0.75` non-inline constant select surcharge skipped only in Stage-2** | Stage-2 (`DDGB2BMelder.cpp:2338–2340`): `if (!IsNVPTXTarget && ...)` skips `+0.75 * CostSelectUnit` on NVPTX; Stage-1 (`LagrangianFlowMatcher.h:1474–1476`): always applies `+0.75 * CostSelectUnit` regardless of target triple | No effect on AMDGPU (`gfx906`), but creates a target-specific Stage-1/Stage-2 mismatch on NVPTX targets. |
+| **1** | **B2R double-charges $\kappa_1 \cdot \text{TotalSplits}$** | `RegionMelder.cpp:969–970` (`B2RNetGain = MatchLoopW * Plan.Cost.getNetGain() + DivLoopW * (Split2W - RepCost) - Split1W * TotalSplits`) vs `DDGB2BMelder.cpp:2622–2626` (`Plan.Cost.SplitCostDelta` already deducts `CostSplit1Way * NumBranch1Way + CostSplit2Way * NumBranch2Way`) | Internal guarded splits inside a B2R block pair are charged once inside `Plan.Cost.getNetGain()` (weighted by `MatchLoopW`) and a second time as `-Split1W * TotalSplits` in `RegionMelder`. |
+| **2** | **Stage-1 $\alpha_{\text{spec}}=0$ vs Stage-2 `SpecCost = 0.25 * W`** | `DARMCostModel.h:47` (`SpecAlpha = 0.0`) & `LagrangianFlowMatcher.h:1566` vs `DDGB2BMelder.cpp:2575–2583` (`Cost.SpecCost += CM.CostSpecFactor * getInstructionBenefit(...)`, `CostSpecFactor = 0.25`) | Stage-1 (both Full ILP and LagFlow) does not penalize speculating unmatched pure instructions, whereas Stage-2 `getNetGain()` deducts `0.25 * W_i` per speculated instruction. |
+| **3** | **Stage-1 omits VGPR / occupancy pressure that Stage-2 & B2R gate on** | Stage-1 (`LagrangianFlowMatcher.h` / `FullILPSolver.cpp`): no register pressure term; Stage-2 (`DDGB2BMelder.cpp:2629–2703`): piecewise-linear `VGPRDelta`, `LiveAcrossVGPR` occupancy-tier drop, `HighPressureFloor` penalty, and `ProtectHotLoopColdPath`; Region B2R (`RegionMelder.cpp:973–982`): `HighPressureSplitCliff` & `MultiTierOccDropReject` | Offline cost-model fidelity study (21 differing blocks) showed $\rho(\Delta\text{Obj}, \Delta\text{VGPR}) \approx +0.52 \text{ to } +0.66$; Stage-1 rewards aggressive merging that can inflate VGPRs (`+42/+49/+68` on `rsbench`/`lud_bs8`/`lud_bs16`, and `+7` on `pcm_bs32`). |
+| **4** | **Exit PHI external selects (`UnmodeledExitSel`) only counted in Stage-2** | Stage-1 (`LagrangianFlowMatcher.h:1553–1554`): only registers `MergePhiSeedSet` (instructions defined inside `LeftBB`/`RightBB`); Stage-2 (`DDGB2BMelder.cpp:2608–2616`): charges `chargeSelect` for all `MergeBB` PHIs including externally defined values and constants | Constant offset (`UnmodeledExitSel`) between Stage-1 objective and Stage-2 `SelectCost` on canonical diamonds; does not affect Stage-1 `argmax`, but shifts profitability margin near `MinNetGainThreshold`. |
+| **5** | **NVPTX `+0.75` non-inline constant select surcharge skipped only in Stage-2** | Stage-2 (`DDGB2BMelder.cpp:2464–2466`): `if (!IsNVPTXTarget && ...)` skips `+0.75 * CostSelectUnit` on NVPTX; Stage-1 (`LagrangianFlowMatcher.h:1474–1476`): always applies `+0.75 * CostSelectUnit` regardless of target triple | No effect on AMDGPU (`gfx906`), but creates a target-specific Stage-1/Stage-2 mismatch on NVPTX targets. |
 | **6** | **Stage-1 `PosPen` tie-breaker absent in Stage-2; Loop-depth weighting only in Region layer** | Stage-1 (`LagrangianFlowMatcher.h:1564`): `-1e-4 * |u/NL - v/NR|`; Region (`RegionMelder.cpp:849, 873, 963–965`): `w_loop = 1 + 2 * LoopDepth` | `PosPen` is a $10^{-4}$ tie-breaker; `w_loop` scales B2B/R2R/B2R scores at the region level but is not passed into Stage-1/Stage-2 thresholds (`MinNetGainThreshold = 1.0`). |
 
 ---
 
 ## 2. Inventory of Hardcoded Constants (File & Line Numbers)
 
-All line numbers reflect `refactor/unified-pipeline` (Commit A).
+All line numbers reflect `refactor/unified-pipeline` (Commit B).
 
 ### 2.1 Region-Level Scoring & Gating (`llvm/lib/Transforms/CFMelder/RegionMelder.cpp`)
 
@@ -44,16 +44,16 @@ All line numbers reflect `refactor/unified-pipeline` (Commit A).
 
 | Constant / Formula | Location | Purpose |
 |---|---|---|
-| `W = 8.0` (calls/intrinsics), `18.0 / 6.0` (64-bit / 32-bit div/rem), `clamp(TCost, 0.5, 8.0)` | `DDGB2BMelder.cpp:832, 842, 895, 900` | Base instruction divergence weights `getInstructionBenefit()` |
-| `LocalRegHeadroom = min(SpecVGPRCap - 4, max(PeakVGPROrig + 12, 16))` | `DDGB2BMelder.cpp:1435–1436` | Stage-2 scheduler local VGPR headroom bounds (`-4`, `+12`, floor `16`) |
-| `0.5 * CostSelectUnit` (`i1` select) & `+0.75 * CostSelectUnit` (dual non-inline constant) | `DDGB2BMelder.cpp:1238, 1243, 1881, 2334, 2340` | Select cost scaling for `i1` predicates and non-inline constant pairs |
-| `TailSlope = (EnableOccupancyAwareCost && DT && DivergentBB) ? 2.0 : 3.0` | `DDGB2BMelder.cpp:2504–2505` | Steep slope multiplier above `RegDeltaThreshold` |
-| `TotalNew = TotalOrig + (VGPRDelta * 3 + 3) / 4` | `DDGB2BMelder.cpp:2528` | Conservative `0.75` scaling from block-local `VGPRDelta` to kernel-wide VGPRs |
-| `OccMult = {1.50, 0.85, 0.50, 0.20}` for `WavesNew <= {1, 2, 4, >4}` | `DDGB2BMelder.cpp:2539–2542` | Occupancy-tier drop severity multiplier |
-| `VGPRDelta * (CostRegWeight * 4.0)` | `DDGB2BMelder.cpp:2546` | Extra incremental penalty when `TotalOrig >= HighPressureFloor` |
-| `TotalNew + 4 >= HotPeak` & `4.0 * OccDropWeight * max(0.20, Loss)` | `DDGB2BMelder.cpp:2557, 2566–2567` | Hot-loop cold-path VGPR protection margin (`+4`) and penalty (`4.0x`, floor `0.20`) |
-| `(PeakVGPRNew - MaxBlockVGPRPeak) * (CostRegWeight * 8.0)` | `DDGB2BMelder.cpp:2574` | Legacy fallback cliff penalty (`8.0x`) when occupancy-aware cost is disabled |
-| `HighPressureFloor = 100` (GCN/CDNA1) / `200` (CDNA2+/RDNA/NVPTX) | `DDGB2BMelder.cpp:518, 531, 541, 553, 565` & `DDGB2BMelder.h:111` | Architecture-specific high VGPR pressure floor |
+| `W = 8.0` (calls/intrinsics), `18.0 / 6.0` (64-bit / 32-bit div/rem), `clamp(TCost, 0.5, 8.0)` | `DDGB2BMelder.cpp:710, 720, 773, 778` | Base instruction divergence weights `getInstructionBenefit()` |
+| `LocalRegHeadroom = min(SpecVGPRCap - 4, max(PeakVGPROrig + 12, 16))` | `DDGB2BMelder.cpp:1561–1562` | Stage-2 scheduler local VGPR headroom bounds (`-4`, `+12`, floor `16`) |
+| `0.5 * CostSelectUnit` (`i1` select) & `+0.75 * CostSelectUnit` (dual non-inline constant) | `DDGB2BMelder.cpp:1244, 1249, 2007, 2460, 2466` | Select cost scaling for `i1` predicates and non-inline constant pairs |
+| `TailSlope = (EnableOccupancyAwareCost && DT && DivergentBB) ? 2.0 : 3.0` | `DDGB2BMelder.cpp:2630–2631` | Steep slope multiplier above `RegDeltaThreshold` |
+| `TotalNew = TotalOrig + (VGPRDelta * 3 + 3) / 4` | `DDGB2BMelder.cpp:2654` | Conservative `0.75` scaling from block-local `VGPRDelta` to kernel-wide VGPRs |
+| `OccMult = {1.50, 0.85, 0.50, 0.20}` for `WavesNew <= {1, 2, 4, >4}` | `DDGB2BMelder.cpp:2665–2668` | Occupancy-tier drop severity multiplier |
+| `VGPRDelta * (CostRegWeight * 4.0)` | `DDGB2BMelder.cpp:2672` | Extra incremental penalty when `TotalOrig >= HighPressureFloor` |
+| `TotalNew + 4 >= HotPeak` & `4.0 * OccDropWeight * max(0.20, Loss)` | `DDGB2BMelder.cpp:2683, 2692–2693` | Hot-loop cold-path VGPR protection margin (`+4`) and penalty (`4.0x`, floor `0.20`) |
+| `(PeakVGPRNew - MaxBlockVGPRPeak) * (CostRegWeight * 8.0)` | `DDGB2BMelder.cpp:2700` | Legacy fallback cliff penalty (`8.0x`) when occupancy-aware cost is disabled |
+| `HighPressureFloor = 100` (GCN/CDNA1) / `200` (CDNA2+/RDNA/NVPTX) | `DDGB2BMelder.cpp:396, 409, 419, 431, 443` & `DDGB2BMelder.h:111` | Architecture-specific high VGPR pressure floor |
 
 ### 2.3 Stage-1 Formulation & LagFlow Solver (`llvm/lib/Transforms/CFMelder/LagrangianFlowMatcher.h`)
 

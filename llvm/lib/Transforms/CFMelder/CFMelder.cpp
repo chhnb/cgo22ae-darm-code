@@ -154,7 +154,43 @@ static bool runAnalysisOnly(Function &F, DominatorTree &DT,
   return false;
 }
 
+static void canonicalizePHIIncomingOrder(Function &F) {
+  DenseMap<const BasicBlock *, unsigned> BBOrder;
+  unsigned Ord = 0;
+  for (const BasicBlock &BB : F)
+    BBOrder[&BB] = Ord++;
+  for (BasicBlock &BB : F) {
+    for (PHINode &PN : BB.phis()) {
+      unsigned N = PN.getNumIncomingValues();
+      if (N <= 1)
+        continue;
+      SmallVector<std::pair<unsigned, std::pair<Value *, BasicBlock *>>, 4>
+          Entries;
+      Entries.reserve(N);
+      bool Sorted = true;
+      for (unsigned I = 0; I < N; ++I) {
+        BasicBlock *IBB = PN.getIncomingBlock(I);
+        unsigned Key = BBOrder.lookup(IBB);
+        if (I > 0 && Key < Entries.back().first)
+          Sorted = false;
+        Entries.push_back({Key, {PN.getIncomingValue(I), IBB}});
+      }
+      if (!Sorted) {
+        std::stable_sort(Entries.begin(), Entries.end(),
+                         [](const auto &A, const auto &B) {
+                           return A.first < B.first;
+                         });
+        for (unsigned I = 0; I < N; ++I) {
+          PN.setIncomingValue(I, Entries[I].second.first);
+          PN.setIncomingBlock(I, Entries[I].second.second);
+        }
+      }
+    }
+  }
+}
+
 static bool simplifyFunction(Function& F, TargetTransformInfo& TTI) {
+  canonicalizePHIIncomingOrder(F);
   bool Changed = false;
   bool LocalChange = false;
   do {
@@ -819,6 +855,12 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
            << " choices_b=" << TreeDPCountB
            << " choices_c=" << TreeDPCountC << "\n";
   }
+
+  // Canonicalize PHI incoming-block order deterministically by Function BB
+  // list order so repeated runs produce byte-identical IR (eliminating LLVM
+  // pointer-hash ordering in RegionReplicator/RegionMelder PHI updates).
+  if (Changed)
+    canonicalizePHIIncomingOrder(F);
 
   return Changed;
 }

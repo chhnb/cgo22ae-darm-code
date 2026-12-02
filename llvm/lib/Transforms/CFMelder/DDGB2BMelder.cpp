@@ -1,5 +1,6 @@
 #include "DDGB2BMelder.h"
 #include "DARMCostModel.h"
+#include "FullILPSolver.h"
 #include "LagrangianFlowMatcher.h"
 #include "CFMelderUtils.h"
 #include "InstructionMatch.h"
@@ -65,9 +66,22 @@ static cl::opt<std::string> ILPPlanDir(
     cl::desc("Directory of precomputed full ILP plan JSONs (<hash16>.json); "
              "emit directly by ILP (u,v,o,g,h) without Stage-2 heuristic scheduling"));
 
+static cl::opt<bool> UseBuiltinILP(
+    "darm-use-builtin-ilp", cl::init(true), cl::Hidden,
+    cl::desc("Use built-in HiGHS C++ 2-way ILP solver on the main path "
+             "(auto-falls back to LagFlow if HiGHS unavailable or limit hit)"));
+
+static cl::opt<bool> AuditILPSolve(
+    "darm-ilp-audit", cl::init(false), cl::Hidden,
+    cl::desc("Emit per-block ILP_SOLVE certificate/gap/time/fallback logs"));
+
+static cl::opt<int64_t> ILPMaxNodes(
+    "darm-ilp-max-nodes", cl::init(2000), cl::Hidden,
+    cl::desc("Primary deterministic MIP node limit for built-in HiGHS solver"));
+
 static cl::opt<double> ILPTimeLimit(
-    "darm-ilp-time-limit", cl::init(8.0), cl::Hidden,
-    cl::desc("Per-block wall-clock safety time limit (seconds) for ILP solver"));
+    "darm-ilp-time-limit", cl::init(35.0), cl::Hidden,
+    cl::desc("Per-block wall-clock safety time limit (seconds) for built-in HiGHS solver"));
 
 static cl::opt<unsigned> ILPMaxCands(
     "darm-ilp-max-cands", cl::init(25000), cl::Hidden,
@@ -1350,7 +1364,118 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       }
     }
 
-    if (!UsedExternalILP && !S1Inst.Cands.empty()) {
+    if (!UsedExternalILP && !S1Inst.Cands.empty() && UseBuiltinILP &&
+        darm_stage1::isBuiltinHiGHSAvailable()) {
+      std::string HashHex = darm_stage1::computeStage1StructuralHash(
+          S1Inst, Plan.IsCanonicalDiamond, HashFnNameOverride);
+      std::string CacheKey =
+          HashHex + "|" + (Plan.IsCanonicalDiamond ? "1" : "0") + "|" +
+          std::to_string(ILPMaxNodes.getValue()) + "|" +
+          std::to_string(static_cast<int>(std::llround(ILPTimeLimit.getValue() * 10.0)));
+      static std::map<std::string, darm_stage1::FullILPResult> ILPCache;
+      bool WasCached = false;
+      auto ItC = ILPCache.find(CacheKey);
+      darm_stage1::FullILPResult ILPRes;
+      if (ItC != ILPCache.end()) {
+        ILPRes = ItC->second;
+        WasCached = true;
+      } else {
+        darm_stage1::FullILPConfig ICfg;
+        ICfg.IsCanonicalDiamond = Plan.IsCanonicalDiamond;
+        ICfg.CostSplit1Way = CM.CostSplit1Way;
+        ICfg.CostSplit2Way = CM.CostSplit2Way;
+        ICfg.MaxBranchSplits = CM.MaxBranchSplitsPerBlock;
+        ICfg.LagMaxIters = CM.LagrangianMaxIters;
+        ICfg.MaxMipNodes = ILPMaxNodes.getValue();
+        ICfg.TimeLimitSec = ILPTimeLimit.getValue();
+        ICfg.MaxCompatPairs = ILPMaxCands.getValue();
+        ICfg.AuditLagCert = AuditLagrangianCert;
+        ILPRes = darm_stage1::solveFullILP2Way(S1Inst, CompatPairCount, ICfg);
+        ILPCache.emplace(CacheKey, ILPRes);
+      }
+
+      if (!SilentDryRun &&
+          (AuditILPSolve || AuditDDGScheduler ||
+           ILPRes.LimitHit == "time_limit")) {
+        errs() << "ILP_SOLVE hash=" << HashHex << " fn=" << S1Inst.Fn
+               << " L=" << S1Inst.L << " R=" << S1Inst.R << " NL=" << NL
+               << " NR=" << NR << " status=" << ILPRes.Status
+               << " certified=" << (ILPRes.Certified ? 1 : 0)
+               << " obj=" << format("%.6f", ILPRes.ObjFull)
+               << " dual=" << format("%.6f", ILPRes.DualBound)
+               << " gap_pct=" << format("%.4f", ILPRes.GapPct)
+               << " nodes=" << ILPRes.MipNodes
+               << " ms=" << format("%.2f", ILPRes.SolveMs)
+               << " limit=" << ILPRes.LimitHit
+               << " fallback_lag=" << (ILPRes.FallbackLag ? 1 : 0)
+               << " cached=" << (WasCached ? 1 : 0) << "\n";
+      }
+
+      if (ILPRes.Valid && !ILPRes.FallbackLag) {
+        DirectPlan.Valid = true;
+        DirectPlan.HashHex = HashHex;
+        DirectPlan.Status = ILPRes.Status;
+        DirectPlan.ObjFull = ILPRes.ObjFull;
+        DirectPlan.PlanH = ILPRes.PlanH;
+        for (const auto &SK : ILPRes.SegKinds)
+          DirectPlan.PlanSegKinds.push_back(SK);
+        for (size_t I = 0; I < ILPRes.Pairs.size(); ++I) {
+          unsigned UU = ILPRes.Pairs[I].first;
+          unsigned VV = ILPRes.Pairs[I].second;
+          QAPRes.Matching.push_back({UU, VV});
+          DirectPlan.PairSwap[{UU, VV}] = (ILPRes.PairSwap[I] != 0);
+        }
+        DirectPlan.GL.assign(ILPRes.GL.begin(), ILPRes.GL.end());
+        DirectPlan.GR.assign(ILPRes.GR.begin(), ILPRes.GR.end());
+        DirectPlan.HL.assign(ILPRes.HL.begin(), ILPRes.HL.end());
+        DirectPlan.HR.assign(ILPRes.HR.begin(), ILPRes.HR.end());
+
+        for (const auto &S : S1Inst.Selects)
+          if (S.IsExit)
+            DirectPlan.ExitConst += S.Sigma;
+        if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
+          auto sigmaAudit = [&](const Value *A, const Value *B) -> double {
+            if (A->getType()->isIntegerTy(1))
+              return 0.5 * CM.CostSelectUnit;
+            int Slots = std::max(1, getVGPRSlots(A->getType(), DL));
+            double Unit = CM.CostSelectUnit;
+            if (isa<Constant>(A) && isa<Constant>(B) &&
+                !darm_qap::isAMDGPUInlineConst(A) &&
+                !darm_qap::isAMDGPUInlineConst(B))
+              Unit += 0.75 * CM.CostSelectUnit;
+            return Unit * Slots;
+          };
+          DenseSet<std::pair<const Value *, const Value *>> SeenUnm;
+          for (PHINode &PN : Plan.MergeBB->phis()) {
+            int IdxL = PN.getBasicBlockIndex(LeftBB);
+            int IdxR = PN.getBasicBlockIndex(RightBB);
+            if (IdxL < 0 || IdxR < 0)
+              continue;
+            Value *VL = PN.getIncomingValue(IdxL);
+            Value *VR = PN.getIncomingValue(IdxR);
+            if (VL == VR || isa<UndefValue>(VL) || isa<UndefValue>(VR))
+              continue;
+            auto *IL = dyn_cast<Instruction>(VL);
+            auto *IR = dyn_cast<Instruction>(VR);
+            bool InSeed =
+                (IL && IR && IL->getParent() == LeftBB &&
+                 IR->getParent() == RightBB &&
+                 MergePhiSeedSet.count(
+                     {DDGL.InstToIdx[IL], DDGR.InstToIdx[IR]}));
+            if (!InSeed && SeenUnm.insert({VL, VR}).second)
+              DirectPlan.UnmodeledExitSel += sigmaAudit(VL, VR);
+          }
+        }
+        QAPRes.QAPObjective = DirectPlan.ObjFull;
+        QAPRes.AcyclicComponents = QAPRes.Matching.size();
+        UsedExternalILP = true;
+      } else if (ILPRes.Valid && ILPRes.FallbackLag) {
+        for (const auto &P : ILPRes.Pairs)
+          QAPRes.Matching.push_back({P.first, P.second});
+        QAPRes.QAPObjective = ILPRes.ObjFull;
+        QAPRes.AcyclicComponents = QAPRes.Matching.size();
+      }
+    } else if (!UsedExternalILP && !S1Inst.Cands.empty()) {
       darm_qap::LagrangianFlowConfig LagCfg;
       LagCfg.CostSelectUnit = CM.CostSelectUnit;
       LagCfg.SpecAlpha = CM.SpecAlpha;
