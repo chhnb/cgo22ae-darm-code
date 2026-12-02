@@ -1585,7 +1585,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         }
       }
 
-      if (!DirectPlan.Valid &&
+      if (!DirectPlan.Valid && !SilentDryRun &&
           (!ExternalILPSolver.empty() || !DumpStage1JSONDir.empty())) {
       static unsigned ILPCallSeq = 0;
       unsigned Seq = ++ILPCallSeq;
@@ -3302,10 +3302,12 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     Plan.Cost.RegPressureCost += 1e6;
   }
 
-  if (DumpB2BPlan)
-    Plan.print(errs());
-  if (AuditDDGScheduler && !FinalAudit.empty())
-    errs() << FinalAudit;
+  if (!SilentDryRun) {
+    if (DumpB2BPlan)
+      Plan.print(errs());
+    if (AuditDDGScheduler && !FinalAudit.empty())
+      errs() << FinalAudit;
+  }
 
   return Plan;
 }

@@ -156,6 +156,9 @@ public:
                const GPUDivergenceAnalysis *GPUDA = nullptr,
                AAResults *AA = nullptr, const LoopInfo *LI = nullptr)
       : MA(MA), TTI(TTI), GPUDA(GPUDA), AA(AA), LI(LI) {}
+  // Dry-run GPU NetGain evaluation for I'th region pair (side-effect-free).
+  // Returns true iff profitable and writes the loop-weighted NetGain to OutGain.
+  bool evaluateMergeGain(unsigned Index, double &OutGain);
   // meld I'th region pair; returns true if IR was modified
   bool merge(unsigned Index);
 

@@ -810,6 +810,156 @@ static bool isSafeToReplicateRegion(Region *R, BasicBlock *ExpandedBlock,
   return true;
 }
 
+bool RegionMelder::evaluateMergeGain(unsigned Index, double &OutGain) {
+  OutGain = 0.0;
+  if (B2BMeldingMode != CFMelderB2BMode::DDG)
+    return false;
+  auto ExitBlocks = MA.getRegionMatchExitBlocks(Index);
+  auto EntryBlocks = MA.getRegionMatchEntryBlocks(Index);
+  if (!MA.getDT()->dominates(MA.getDivergentBlock(), EntryBlocks.first) ||
+      !MA.getDT()->dominates(MA.getDivergentBlock(), EntryBlocks.second))
+    return false;
+
+  DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
+  Melder.setSilentDryRun(true);
+
+  if (!MA.requireRegionReplication() && !ExitBlocks.first &&
+      !ExitBlocks.second) {
+    // Single-BB (B2B)
+    B2BPlan Plan = Melder.planBlockPair(
+        EntryBlocks.first, EntryBlocks.second, MA.getDivergentBlock(),
+        MA.getDivergentCondition());
+    if (!Plan.isProfitable())
+      return false;
+    double LoopW = 1.0 + (LI ? 2.0 * LI->getLoopDepth(EntryBlocks.first) : 0.0);
+    OutGain = LoopW * Plan.Cost.getNetGain();
+    return OutGain > 0.0;
+  }
+
+  if (EnableRegionNetGainGate && !MA.requireRegionReplication() &&
+      ExitBlocks.first && ExitBlocks.second) {
+    // Region-to-Region (R2R)
+    auto MatchMap = MA.getRegionMatch(Index);
+    double RegionNetGain = DDGB2BMelder::getCostSplit2Way();
+    double SubPlanNetSum = 0.0;
+    unsigned TotalMerged = 0;
+    unsigned TotalSplits = 0;
+    for (auto &KV : MatchMap) {
+      BasicBlock *BL = KV.first;
+      BasicBlock *BR = KV.second;
+      if (BL == ExitBlocks.first && BR == ExitBlocks.second)
+        continue;
+      if (BL->size() <= 1 && BR->size() <= 1)
+        continue;
+      B2BPlan SubPlan = Melder.planBlockPair(
+          BL, BR, MA.getDivergentBlock(), MA.getDivergentCondition());
+      double LoopW = 1.0 + (LI ? 2.0 * LI->getLoopDepth(BL) : 0.0);
+      double WeightedGain = LoopW * SubPlan.Cost.getNetGain();
+      RegionNetGain += WeightedGain;
+      SubPlanNetSum += WeightedGain;
+      TotalMerged += SubPlan.Cost.NumMerged;
+      TotalSplits += SubPlan.Cost.NumBranch1Way + SubPlan.Cost.NumBranch2Way;
+    }
+    if (ExitBlocks.first->getTerminator()->getNumSuccessors() > 1 ||
+        ExitBlocks.second->getTerminator()->getNumSuccessors() > 1 ||
+        ExitBlocks.first->getUniqueSuccessor() !=
+            ExitBlocks.second->getUniqueSuccessor()) {
+      RegionNetGain -= 3.0;
+    }
+    bool SplitNetLoss = (TotalSplits >= 2 && SubPlanNetSum <= 0.0);
+    if (TotalMerged == 0 || SplitNetLoss ||
+        RegionNetGain < DDGB2BMelder::getMinNetGainThreshold())
+      return false;
+    OutGain = RegionNetGain;
+    return true;
+  }
+
+  if (EnableRegionNetGainGate && MA.requireRegionReplication()) {
+    // BB-to-Region (B2R)
+    auto Mapping = MA.getRegionMatch(Index);
+    BasicBlock *Left = Mapping.begin()->first;
+    BasicBlock *Right = Mapping.begin()->second;
+    BasicBlock *LeftPathEntry =
+        MA.getDivergentBlock()->getTerminator()->getSuccessor(0);
+    BasicBlock *RightPathEntry =
+        MA.getDivergentBlock()->getTerminator()->getSuccessor(1);
+    BasicBlock *ExpandedBlock = nullptr;
+    BasicBlock *MatchedBlock = nullptr;
+    Region *RToRep = nullptr;
+    if (MA.getPDT()->dominates(Left, LeftPathEntry)) {
+      ExpandedBlock = Left;
+      MatchedBlock = Right;
+      RToRep = getRegionToReplicate(MatchedBlock, RightPathEntry);
+    } else {
+      ExpandedBlock = Right;
+      MatchedBlock = Left;
+      RToRep = getRegionToReplicate(MatchedBlock, LeftPathEntry);
+    }
+    if (!isSafeToReplicateRegion(RToRep, ExpandedBlock, LI))
+      return false;
+
+    B2BPlan Plan = Melder.planBlockPair(Left, Right, MA.getDivergentBlock(),
+                                        MA.getDivergentCondition());
+    auto ActiveBlocks =
+        RegionReplicator::computeExpandedReachableBlocks(RToRep, MatchedBlock);
+    unsigned ExtraBlocks = 0, GuardedBBs = 0, SafeRMWStores = 0,
+             ExtraCondBr = 0;
+    for (BasicBlock *BB : ActiveBlocks) {
+      ++ExtraBlocks;
+      if (auto *BI = dyn_cast<BranchInst>(BB->getTerminator()))
+        if (BI->isConditional())
+          ++ExtraCondBr;
+      bool HasGuardedSideEffect = false;
+      Instruction *DivTerm = MA.getDivergentBlock()->getTerminator();
+      for (Instruction &I : *BB) {
+        if (I.isTerminator() || isa<PHINode>(&I))
+          continue;
+        if (auto *SI = dyn_cast<StoreInst>(&I)) {
+          if (RegionReplicator::isSafeForPredicatedRMW(SI, MA.getDT(), DivTerm))
+            ++SafeRMWStores;
+          else
+            HasGuardedSideEffect = true;
+        } else if (!DDGB2BMelder::isSafeToSpeculateUnconditionally(&I)) {
+          HasGuardedSideEffect = true;
+        }
+      }
+      if (HasGuardedSideEffect)
+        ++GuardedBBs;
+    }
+    double Split1W = DDGB2BMelder::getCostSplit1Way();
+    double Split2W = DDGB2BMelder::getCostSplit2Way();
+    double RepCost = 0.5 * ExtraBlocks + Split1W * GuardedBBs +
+                     0.5 * SafeRMWStores + 0.5 * ExtraCondBr;
+    double DivLoopW =
+        1.0 + (LI ? 2.0 * LI->getLoopDepth(MA.getDivergentBlock()) : 0.0);
+    double MatchLoopW =
+        1.0 + (LI ? 2.0 * LI->getLoopDepth(MatchedBlock) : 0.0);
+    unsigned TotalSplits = Plan.Cost.NumBranch1Way + Plan.Cost.NumBranch2Way;
+    double B2RNetGain = MatchLoopW * Plan.Cost.getNetGain() +
+                        DivLoopW * (Split2W - RepCost) - Split1W * TotalSplits;
+    GPUOccupancyProfile OccProf =
+        DDGB2BMelder::getOccupancyProfile(MA.getParentFunction());
+    bool HighPressureSplitCliff =
+        ((Plan.Cost.WavesNew <= 1 ||
+          Plan.Cost.LiveAcrossVGPR >=
+              static_cast<int>(OccProf.HighPressureFloor)) &&
+         TotalSplits > 2);
+    bool SplitFragmentationReject =
+        (TotalSplits >= 2 && Plan.Cost.DivBenefit < 25.0 * TotalSplits);
+    bool MultiTierOccDropReject =
+        (Plan.Cost.WavesOrig > 0 &&
+         Plan.Cost.WavesNew + 2 <= Plan.Cost.WavesOrig);
+    if (Plan.Cost.NumMerged == 0 || HighPressureSplitCliff ||
+        SplitFragmentationReject || MultiTierOccDropReject ||
+        B2RNetGain < DDGB2BMelder::getMinNetGainThreshold())
+      return false;
+    OutGain = B2RNetGain;
+    return true;
+  }
+
+  return false;
+}
+
 bool RegionMelder::merge(unsigned Index) {
   // Reset per-merge state so a RegionMelder instance is clean on every call.
   SelectCache.clear();

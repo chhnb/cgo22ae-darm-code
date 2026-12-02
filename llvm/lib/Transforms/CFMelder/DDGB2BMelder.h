@@ -283,12 +283,16 @@ public:
                                            const TargetTransformInfo &TTI,
                                            bool ForceMerging);
 
+  /// Suppress audit logging & JSON dumping during dry-run Tree DP scoring.
+  void setSilentDryRun(bool S) { SilentDryRun = S; }
+
 private:
   const TargetTransformInfo *TTI;
   const GPUDivergenceAnalysis *GPUDA;
   AAResults *AA;
   const DominatorTree *DT;
   const LoopInfo *LI;
+  bool SilentDryRun = false;
   SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;
   using LiveAcrossKey =
       std::pair<const BasicBlock *,

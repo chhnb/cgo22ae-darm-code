@@ -78,6 +78,12 @@ static cl::opt<bool>
         cl::desc("Traverse CFG bottom-up (post-order) in DDG mode so inner "
                  "diamonds/regions meld before outer R2R/B2R"));
 
+static cl::opt<bool>
+    EnableRegionTreeDP(
+        "darm-region-tree-dp", cl::init(false), cl::Hidden,
+        cl::desc("Use exact bottom-up Tree DP over the SESE nesting forest to "
+                 "select maximum-gain non-conflicting merges in DDG mode"));
+
 
     
 namespace {
@@ -213,8 +219,11 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   }
 
   bool MainLoopChanged = false;
+  bool TreeDPRetry = false;
   do {
     LocalChange = false;
+    TreeDPRetry = false;
+    size_t RejectedBefore = RejectedBBs.size();
 
     std::unique_ptr<GPUDivergenceAnalysis> GPUDA;
     if (B2BMeldingMode == CFMelderB2BMode::DDG && TTI.hasBranchDivergence()) {
@@ -222,7 +231,133 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
 
     SmallVector<BasicBlock *, 64> WorkBBs;
-    if (B2BMeldingMode == CFMelderB2BMode::DDG && UseBottomUpOrderInDDG) {
+    if (B2BMeldingMode == CFMelderB2BMode::DDG && EnableRegionTreeDP) {
+      // Exact Region-Level Tree DP over the SESE nesting forest of valid
+      // divergent merge locations:
+      // 1. Collect all non-rejected valid divergent merge locations.
+      SmallVector<BasicBlock *, 64> CandBBs;
+      SmallVector<BasicBlock *, 64> CandExits;
+      for (BasicBlock *BBPtr : post_order(&F)) {
+        if (RejectedBBs.count(BBPtr))
+          continue;
+        if (!Utils::isValidMergeLocation(*BBPtr, PDT))
+          continue;
+        if (SkipUniformBranchInDDG && GPUDA && !ForceMerging &&
+            !GPUDA->isDivergent(*BBPtr->getTerminator())) {
+          RejectedBBs.insert(BBPtr);
+          continue;
+        }
+        auto *PNode = PDT.getNode(BBPtr);
+        BasicBlock *ExitBB =
+            (PNode && PNode->getIDom()) ? PNode->getIDom()->getBlock() : nullptr;
+        CandBBs.push_back(BBPtr);
+        CandExits.push_back(ExitBB);
+      }
+
+      unsigned NC = CandBBs.size();
+      SmallVector<int, 64> Parent(NC, -1);
+      SmallVector<SmallVector<unsigned, 4>, 64> Children(NC);
+      for (unsigned V = 0; V < NC; ++V) {
+        int BestP = -1;
+        for (unsigned U = 0; U < NC; ++U) {
+          if (U == V)
+            continue;
+          if (!DT.dominates(CandBBs[U], CandBBs[V]))
+            continue;
+          BasicBlock *ExU = CandExits[U];
+          if (ExU && (CandBBs[V] == ExU || !PDT.dominates(ExU, CandBBs[V])))
+            continue;
+          if (BestP < 0 || DT.dominates(CandBBs[BestP], CandBBs[U]))
+            BestP = static_cast<int>(U);
+        }
+        if (BestP >= 0) {
+          Parent[V] = BestP;
+          Children[BestP].push_back(V);
+        }
+      }
+
+      // 2. Exact pruning: isolated singletons have no nesting conflict and need
+      //    no dry-run evaluation. Non-trivial nested trees (|T| >= 2) are
+      //    solved by exact bottom-up Tree DP:
+      //      DP[u] = max(Gain[u], sum_{c in Children[u]} DP[c]).
+      SmallVector<std::pair<double, BasicBlock *>, 32> SelectedNested;
+      SmallVector<BasicBlock *, 64> IsolatedSingletons;
+      for (unsigned R = 0; R < NC; ++R) {
+        if (Parent[R] >= 0)
+          continue;
+        if (Children[R].empty()) {
+          IsolatedSingletons.push_back(CandBBs[R]);
+          continue;
+        }
+        // Collect tree nodes in post-order for bottom-up DP
+        SmallVector<unsigned, 16> PostNodes;
+        std::function<void(unsigned)> collectPost = [&](unsigned U) {
+          for (unsigned C : Children[U])
+            collectPost(C);
+          PostNodes.push_back(U);
+        };
+        collectPost(R);
+
+        DenseMap<unsigned, double> Gain;
+        DenseMap<unsigned, double> DP;
+        DenseMap<unsigned, bool> Pick;
+        for (unsigned U : PostNodes) {
+          RegionAnalyzer MA(CandBBs[U], DT, PDT);
+          MA.computeRegionMatch();
+          bool TryDDGB2B = (MA.regionMatchSize() == 1 &&
+                            !MA.requireRegionReplication() &&
+                            !MA.getRegionMatchExitBlocks(0).first &&
+                            !MA.getRegionMatchExitBlocks(0).second);
+          double TotalG = 0.0;
+          if (MA.hasAnyProfitableMatch() || TryDDGB2B) {
+            RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI);
+            for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
+              if (!TryDDGB2B && !MA.isRegionMatchProfitable(I))
+                continue;
+              double G = 0.0;
+              if (RM.evaluateMergeGain(I, G) && G > 0.0)
+                TotalG += G;
+            }
+          }
+          Gain[U] = TotalG;
+          double ChildSum = 0.0;
+          for (unsigned C : Children[U])
+            ChildSum += DP[C];
+          if (TotalG > 0.0 && TotalG >= ChildSum) {
+            DP[U] = TotalG;
+            Pick[U] = true;
+          } else {
+            DP[U] = ChildSum;
+            Pick[U] = false;
+          }
+        }
+
+        if (DP[R] <= 0.0) {
+          for (unsigned U : PostNodes)
+            RejectedBBs.insert(CandBBs[U]);
+        } else {
+          std::function<void(unsigned)> collectChosen = [&](unsigned U) {
+            if (Pick[U]) {
+              SelectedNested.push_back({Gain[U], CandBBs[U]});
+              return;
+            }
+            for (unsigned C : Children[U])
+              collectChosen(C);
+          };
+          collectChosen(R);
+        }
+      }
+
+      std::stable_sort(SelectedNested.begin(), SelectedNested.end(),
+                       [](const std::pair<double, BasicBlock *> &A,
+                          const std::pair<double, BasicBlock *> &B) {
+                         return A.first > B.first;
+                       });
+      for (const auto &P : SelectedNested)
+        WorkBBs.push_back(P.second);
+      for (BasicBlock *BBPtr : IsolatedSingletons)
+        WorkBBs.push_back(BBPtr);
+    } else if (B2BMeldingMode == CFMelderB2BMode::DDG && UseBottomUpOrderInDDG) {
       for (BasicBlock *BBPtr : post_order(&F))
         WorkBBs.push_back(BBPtr);
     } else {
@@ -308,8 +443,12 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
 
     Changed |= LocalChange;
     MainLoopChanged |= LocalChange;
+    if (!LocalChange && B2BMeldingMode == CFMelderB2BMode::DDG &&
+        EnableRegionTreeDP && RejectedBBs.size() > RejectedBefore) {
+      TreeDPRetry = true;
+    }
 
-  } while (LocalChange);
+  } while (LocalChange || TreeDPRetry);
 
   // If the main B2B/R2R/B2R loop transformed the CFG (e.g. R2R unified two
   // outer SwitchInst regions), run a post-R2R MultiWayMelder sweep to fold any
