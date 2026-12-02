@@ -232,6 +232,10 @@ struct Stage1Instance {
   std::vector<std::pair<unsigned, unsigned>> EdgesR;
   std::vector<Stage1Cand> Cands;
   std::vector<Stage1Select> Selects;
+  // Constant select cost for canonical-diamond exit PHIs whose incoming values
+  // are not both internal matched-candidate instructions (included directly in
+  // the unified objective so Stage-1 ObjFull === Stage-2 NetGain).
+  double UnmodeledExitSel = 0.0;
 };
 
 struct Stage1LagConfig {

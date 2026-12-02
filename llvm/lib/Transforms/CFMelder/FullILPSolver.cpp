@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "FullILPSolver.h"
+#include "DARMCostModel.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -383,7 +384,16 @@ static DerivedSolution deriveFullSolution(const Stage1Instance &Inst,
 
   D.ObjStage1 = MatchBen - SelCost + ExitConst;
   D.SplitCost2Way = Kappa1 * D.Num1Way + Kappa2 * D.Num2Way;
-  D.ObjFull2Way = D.ObjStage1 - D.SplitCost2Way + Kappa0;
+  // Canonical unified objective (without ExitConst, subtracting UnmodeledExitSel)
+  // via DARMCostModel::evaluate(), plus shifted ObjFull2Way for internal A1/A2
+  // primal-dual arithmetic (which differs only by constant ExitConst + UnmodeledExitSel).
+  llvm::DARMCostTerms CanonicalTerms;
+  CanonicalTerms.MergedBenefit = MatchBen;
+  CanonicalTerms.SelectCost = SelCost + Inst.UnmodeledExitSel;
+  CanonicalTerms.GuardSegmentCost = D.SplitCost2Way;
+  CanonicalTerms.EliminatedBranchCredit = Kappa0;
+  const double CanonicalObj = llvm::getDARMCostModel().evaluate(CanonicalTerms);
+  D.ObjFull2Way = CanonicalObj + ExitConst + Inst.UnmodeledExitSel;
   D.ChosenCands = Chosen;
   D.FeasibleHmax = (D.H <= Cfg.MaxBranchSplits);
   D.Valid = true;
@@ -496,10 +506,19 @@ static FullILPResult makeResultFromDerived(const Stage1Instance &Inst,
   R.FallbackLag = FallbackLag;
   R.Status = Status;
   R.LimitHit = LimitHit;
-  R.ObjFull = D.ObjFull2Way;
-  R.DualBound = std::max(DualBound, D.ObjFull2Way);
-  R.GapPct = (R.DualBound > R.ObjFull && std::abs(R.DualBound) > 1e-6)
-                 ? 100.0 * (R.DualBound - R.ObjFull) / std::abs(R.DualBound)
+  // Report exact canonical DARMCostModel::evaluate() objective (including
+  // external exit-PHI selects Inst.UnmodeledExitSel, without ExitConst offset)
+  // so Stage-1 ObjFull matches Stage-2 NetGain directly to PosPen precision.
+  double ExitConst = 0.0;
+  for (const auto &S : Inst.Selects)
+    if (S.IsExit)
+      ExitConst += S.Sigma;
+  const double CanonicalShift = ExitConst + Inst.UnmodeledExitSel;
+  R.ObjFull = D.ObjFull2Way - CanonicalShift;
+  R.DualBound = std::max(DualBound, D.ObjFull2Way) - CanonicalShift;
+  const double GapDenom = std::max(1.0, std::abs(R.DualBound));
+  R.GapPct = (R.DualBound > R.ObjFull)
+                 ? 100.0 * (R.DualBound - R.ObjFull) / GapDenom
                  : 0.0;
   if (Certified)
     R.GapPct = 0.0;

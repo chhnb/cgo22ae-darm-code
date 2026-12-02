@@ -99,6 +99,12 @@ static cl::opt<bool>
         cl::desc("Log per-node (a/b/c) Tree DP values, chosen branches, and "
                  "option-(c) re-evaluation counts/timing to stderr"));
 
+static cl::opt<bool>
+    AuditCascadeIters(
+        "darm-audit-cascade", cl::init(false), cl::Hidden,
+        cl::desc("Log cascade loop iteration count and safety-cap status per "
+                 "function"));
+
 
     
 namespace {
@@ -276,8 +282,20 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   unsigned TreeDPClones = 0, TreeDPReevals = 0, TreeDPReused = 0;
   unsigned TreeDPCountA = 0, TreeDPCountB = 0, TreeDPCountC = 0;
   double TreeDPTotalCMs = 0.0;
+  const unsigned InitialBBCount = static_cast<unsigned>(F.size());
+  const unsigned MaxCascadeIters = std::max(256u, 4u * InitialBBCount);
+  unsigned CascadeIters = 0;
+  bool HitCascadeCap = false;
 
   do {
+    if (CascadeIters >= MaxCascadeIters) {
+      HitCascadeCap = true;
+      errs() << "WARNING: CFMelder cascade loop reached safety cap ("
+             << MaxCascadeIters << " iters) on function " << F.getName()
+             << "; stopping safely.\n";
+      break;
+    }
+    ++CascadeIters;
     LocalChange = false;
     TreeDPRetry = false;
     size_t RejectedBefore = RejectedBBs.size();
@@ -383,7 +401,8 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         MatchSig Sig;
         Sig.ReqRep = MA.requireRegionReplication();
         Sig.NumMatches = MA.regionMatchSize();
-        bool TryB2B = (MA.regionMatchSize() == 1 && !Sig.ReqRep &&
+        bool TryB2B = (MA.regionMatchSize() == 1 && !MA.hasB2RCandidates() &&
+                       !Sig.ReqRep &&
                        !MA.getRegionMatchExitBlocks(0).first &&
                        !MA.getRegionMatchExitBlocks(0).second);
         for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
@@ -431,7 +450,8 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         RegionAnalyzer MA(BB, TDT, TPDT);
         MA.computeRegionMatch();
         bool TryDDGB2B =
-            (MA.regionMatchSize() == 1 && !MA.requireRegionReplication() &&
+            (MA.regionMatchSize() == 1 && !MA.hasB2RCandidates() &&
+             !MA.requireRegionReplication() &&
              !MA.getRegionMatchExitBlocks(0).first &&
              !MA.getRegionMatchExitBlocks(0).second);
         if (!MA.hasAnyProfitableMatch() && !TryDDGB2B)
@@ -486,6 +506,110 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         DenseMap<unsigned, double> DP;
         DenseMap<unsigned, SmallVector<BasicBlock *, 16>> BestPlan;
 
+        auto evalSandboxChildPlan =
+            [&](unsigned U, const SmallVector<BasicBlock *, 16> &ChildPlan,
+                double ValB, const MatchSig &SigB, bool &OutReused,
+                double &OutMs) -> double {
+          double PostGain = 0.0;
+          OutReused = false;
+          OutMs = 0.0;
+          if (ChildPlan.empty())
+            return 0.0;
+          auto T0 = std::chrono::steady_clock::now();
+          TreeDPClones++;
+          ValueToValueMapTy VMap;
+          Function *TmpF = CloneFunction(&F, VMap);
+          DenseMap<const BasicBlock *, const BasicBlock *> InvBBMap;
+          for (const BasicBlock &OrigBB : F) {
+            auto It = VMap.find(&OrigBB);
+            if (It != VMap.end())
+              if (auto *TmpBB = dyn_cast_or_null<BasicBlock>(
+                      static_cast<Value *>(It->second)))
+                InvBBMap[TmpBB] = &OrigBB;
+          }
+          WeakTrackingVH TmpUVH = VMap[CandBBs[U]];
+          SmallVector<WeakTrackingVH, 16> TmpChildVHs;
+          TmpChildVHs.reserve(ChildPlan.size());
+          for (BasicBlock *OrigC : ChildPlan)
+            TmpChildVHs.push_back(VMap[OrigC]);
+
+          DominatorTree TmpDT(*TmpF);
+          PostDominatorTree TmpPDT(*TmpF);
+          LoopInfo TmpLI(TmpDT);
+          TargetLibraryInfoImpl TLII(
+              Triple(TmpF->getParent()->getTargetTriple()));
+          TargetLibraryInfo TmpTLI(TLII);
+
+          for (WeakTrackingVH &VH : TmpChildVHs) {
+            auto *TmpBB =
+                dyn_cast_or_null<BasicBlock>(static_cast<Value *>(VH));
+            if (!TmpBB || TmpBB->getParent() != TmpF)
+              continue;
+            AssumptionCache TmpAC(*TmpF);
+            BasicAAResult TmpBAA(TmpF->getParent()->getDataLayout(), *TmpF,
+                                 TmpTLI, TmpAC, &TmpDT);
+            AAResults TmpAA(TmpTLI);
+            TmpAA.addAAResult(TmpBAA);
+            std::unique_ptr<GPUDivergenceAnalysis> TmpGPUDA;
+            if (TTI.hasBranchDivergence())
+              TmpGPUDA = std::make_unique<GPUDivergenceAnalysis>(
+                  *TmpF, TmpDT, TmpPDT, TmpLI, TTI);
+            applyMergeOnBB(*TmpF, TmpBB, TmpDT, TmpPDT, TmpLI,
+                           TmpGPUDA.get(), &TmpAA, /*IsSandbox=*/true);
+          }
+
+          if (auto *TmpU = dyn_cast_or_null<BasicBlock>(
+                  static_cast<Value *>(TmpUVH))) {
+            if (TmpU->getParent() == TmpF &&
+                Utils::isValidMergeLocation(*TmpU, TmpPDT)) {
+              AssumptionCache TmpAC(*TmpF);
+              BasicAAResult TmpBAA(TmpF->getParent()->getDataLayout(), *TmpF,
+                                   TmpTLI, TmpAC, &TmpDT);
+              AAResults TmpAA(TmpTLI);
+              TmpAA.addAAResult(TmpBAA);
+              std::unique_ptr<GPUDivergenceAnalysis> TmpGPUDA;
+              if (TTI.hasBranchDivergence())
+                TmpGPUDA = std::make_unique<GPUDivergenceAnalysis>(
+                    *TmpF, TmpDT, TmpPDT, TmpLI, TTI);
+              if (!SkipUniformBranchInDDG || !TmpGPUDA || ForceMerging ||
+                  TmpGPUDA->isDivergent(*TmpU->getTerminator())) {
+                RegionAnalyzer PostMA(TmpU, TmpDT, TmpPDT);
+                PostMA.computeRegionMatch();
+                bool TryB2B = (PostMA.regionMatchSize() == 1 &&
+                               !PostMA.hasB2RCandidates() &&
+                               !PostMA.requireRegionReplication() &&
+                               !PostMA.getRegionMatchExitBlocks(0).first &&
+                               !PostMA.getRegionMatchExitBlocks(0).second);
+                if (PostMA.hasAnyProfitableMatch() || TryB2B) {
+                  MatchSig SigC = buildMatchSig(PostMA, &InvBBMap);
+                  if (ValB > 0.0 && sameMatchSig(SigB, SigC)) {
+                    PostGain = ValB;
+                    OutReused = true;
+                    TreeDPReused++;
+                  } else {
+                    TreeDPReevals++;
+                    RegionMelder PostRM(PostMA, &TTI, TmpGPUDA.get(), &TmpAA,
+                                        &TmpLI);
+                    PostRM.setSandboxDryRun(true, F.getName());
+                    for (unsigned I = 0; I < PostMA.regionMatchSize(); ++I) {
+                      if (!TryB2B && !PostMA.isRegionMatchProfitable(I))
+                        continue;
+                      double G = 0.0;
+                      if (PostRM.evaluateMergeGain(I, G) && G > 0.0)
+                        PostGain += G;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          TmpF->eraseFromParent();
+          auto T1 = std::chrono::steady_clock::now();
+          OutMs = std::chrono::duration<double, std::milli>(T1 - T0).count();
+          TreeDPTotalCMs += OutMs;
+          return PostGain;
+        };
+
         for (unsigned U : PostNodes) {
           // (a) Skip U: sum of optimal child solutions
           double ValA = 0.0;
@@ -503,6 +627,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             RegionAnalyzer MA(CandBBs[U], DT, PDT);
             MA.computeRegionMatch();
             bool TryB2B = (MA.regionMatchSize() == 1 &&
+                           !MA.hasB2RCandidates() &&
                            !MA.requireRegionReplication() &&
                            !MA.getRegionMatchExitBlocks(0).first &&
                            !MA.getRegionMatchExitBlocks(0).second);
@@ -519,107 +644,16 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             }
           }
 
-          // (c) Apply optimal child plans PlanA on a cloned sandbox CFG, then
-          //     re-run RegionAnalyzer + evaluateMergeGain on U in that CFG.
+          // (c) Apply optimal child plans (k=1; U1c ablation of k=2 showed 0/33
+          //     wins at 3.7x compile time) on a cloned sandbox CFG, then re-run
+          //     RegionAnalyzer + evaluateMergeGain on U in that CFG.
           double PostGainU = 0.0;
           double ValC = -1.0;
           bool ReusedMatch = false;
           double EvalCMs = 0.0;
           if (!PlanA.empty()) {
-            auto T0 = std::chrono::steady_clock::now();
-            TreeDPClones++;
-            ValueToValueMapTy VMap;
-            Function *TmpF = CloneFunction(&F, VMap);
-            // Build inverse BasicBlock map (TmpBB -> OrigBB) for match-sig reuse
-            DenseMap<const BasicBlock *, const BasicBlock *> InvBBMap;
-            for (const BasicBlock &OrigBB : F) {
-              auto It = VMap.find(&OrigBB);
-              if (It != VMap.end())
-                if (auto *TmpBB = dyn_cast_or_null<BasicBlock>(
-                        static_cast<Value *>(It->second)))
-                  InvBBMap[TmpBB] = &OrigBB;
-            }
-            WeakTrackingVH TmpUVH = VMap[CandBBs[U]];
-            SmallVector<WeakTrackingVH, 16> TmpChildVHs;
-            TmpChildVHs.reserve(PlanA.size());
-            for (BasicBlock *OrigC : PlanA)
-              TmpChildVHs.push_back(VMap[OrigC]);
-
-            DominatorTree TmpDT(*TmpF);
-            PostDominatorTree TmpPDT(*TmpF);
-            LoopInfo TmpLI(TmpDT);
-            TargetLibraryInfoImpl TLII(
-                Triple(TmpF->getParent()->getTargetTriple()));
-            TargetLibraryInfo TmpTLI(TLII);
-
-            // Apply optimal child merges inside sandbox TmpF
-            for (WeakTrackingVH &VH : TmpChildVHs) {
-              auto *TmpBB =
-                  dyn_cast_or_null<BasicBlock>(static_cast<Value *>(VH));
-              if (!TmpBB || TmpBB->getParent() != TmpF)
-                continue;
-              AssumptionCache TmpAC(*TmpF);
-              BasicAAResult TmpBAA(TmpF->getParent()->getDataLayout(), *TmpF,
-                                   TmpTLI, TmpAC, &TmpDT);
-              AAResults TmpAA(TmpTLI);
-              TmpAA.addAAResult(TmpBAA);
-              std::unique_ptr<GPUDivergenceAnalysis> TmpGPUDA;
-              if (TTI.hasBranchDivergence())
-                TmpGPUDA = std::make_unique<GPUDivergenceAnalysis>(
-                    *TmpF, TmpDT, TmpPDT, TmpLI, TTI);
-              applyMergeOnBB(*TmpF, TmpBB, TmpDT, TmpPDT, TmpLI,
-                             TmpGPUDA.get(), &TmpAA, /*IsSandbox=*/true);
-            }
-
-            // Re-evaluate U on the post-children sandbox CFG
-            if (auto *TmpU = dyn_cast_or_null<BasicBlock>(
-                    static_cast<Value *>(TmpUVH))) {
-              if (TmpU->getParent() == TmpF &&
-                  Utils::isValidMergeLocation(*TmpU, TmpPDT)) {
-                AssumptionCache TmpAC(*TmpF);
-                BasicAAResult TmpBAA(TmpF->getParent()->getDataLayout(), *TmpF,
-                                     TmpTLI, TmpAC, &TmpDT);
-                AAResults TmpAA(TmpTLI);
-                TmpAA.addAAResult(TmpBAA);
-                std::unique_ptr<GPUDivergenceAnalysis> TmpGPUDA;
-                if (TTI.hasBranchDivergence())
-                  TmpGPUDA = std::make_unique<GPUDivergenceAnalysis>(
-                      *TmpF, TmpDT, TmpPDT, TmpLI, TTI);
-                if (!SkipUniformBranchInDDG || !TmpGPUDA || ForceMerging ||
-                    TmpGPUDA->isDivergent(*TmpU->getTerminator())) {
-                  RegionAnalyzer PostMA(TmpU, TmpDT, TmpPDT);
-                  PostMA.computeRegionMatch();
-                  bool TryB2B = (PostMA.regionMatchSize() == 1 &&
-                                 !PostMA.requireRegionReplication() &&
-                                 !PostMA.getRegionMatchExitBlocks(0).first &&
-                                 !PostMA.getRegionMatchExitBlocks(0).second);
-                  if (PostMA.hasAnyProfitableMatch() || TryB2B) {
-                    MatchSig SigC = buildMatchSig(PostMA, &InvBBMap);
-                    if (ValB > 0.0 && sameMatchSig(SigB, SigC)) {
-                      PostGainU = ValB;
-                      ReusedMatch = true;
-                      TreeDPReused++;
-                    } else {
-                      TreeDPReevals++;
-                      RegionMelder PostRM(PostMA, &TTI, TmpGPUDA.get(), &TmpAA,
-                                          &TmpLI);
-                      PostRM.setSandboxDryRun(true, F.getName());
-                      for (unsigned I = 0; I < PostMA.regionMatchSize(); ++I) {
-                        if (!TryB2B && !PostMA.isRegionMatchProfitable(I))
-                          continue;
-                        double G = 0.0;
-                        if (PostRM.evaluateMergeGain(I, G) && G > 0.0)
-                          PostGainU += G;
-                      }
-                    }
-                  }
-                }
-              }
-            }
-            TmpF->eraseFromParent();
-            auto T1 = std::chrono::steady_clock::now();
-            EvalCMs = std::chrono::duration<double, std::milli>(T1 - T0).count();
-            TreeDPTotalCMs += EvalCMs;
+            PostGainU = evalSandboxChildPlan(U, PlanA, ValB, SigB, ReusedMatch,
+                                             EvalCMs);
             if (PostGainU > 0.0)
               ValC = ValA + PostGainU;
           }
@@ -755,7 +789,8 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         // directly instead of DARM's coarse opcode-frequency heuristic.
         bool TryDDGB2B =
             (B2BMeldingMode == CFMelderB2BMode::DDG &&
-             MA.regionMatchSize() == 1 && !MA.requireRegionReplication() &&
+             MA.regionMatchSize() == 1 && !MA.hasB2RCandidates() &&
+             !MA.requireRegionReplication() &&
              !MA.getRegionMatchExitBlocks(0).first &&
              !MA.getRegionMatchExitBlocks(0).second);
 
@@ -810,6 +845,14 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
 
   } while (LocalChange || TreeDPRetry);
+
+  if (AuditCascadeIters) {
+    errs() << "AUDIT_CASCADE fn=" << F.getName()
+           << " init_bbs=" << InitialBBCount
+           << " iters=" << CascadeIters
+           << " cap=" << MaxCascadeIters
+           << " hit_cap=" << (HitCascadeCap ? 1 : 0) << "\n";
+  }
 
   // If the main B2B/R2R/B2R loop transformed the CFG (e.g. R2R unified two
   // outer SwitchInst regions), run a post-R2R MultiWayMelder sweep to fold any

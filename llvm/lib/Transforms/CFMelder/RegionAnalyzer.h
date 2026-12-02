@@ -12,12 +12,20 @@
 
 namespace llvm {
 
+struct RegionIsomorphism {
+  DenseMap<BasicBlock *, BasicBlock *> Mapping;
+  DenseSet<BasicBlock *> FlippedLeftBranches;
+};
+
 class RegionComparator {
 private:
   const Region *R1;
   const Region *R2;
   DenseMap<BasicBlock *, BasicBlock *> Mapping;
   DenseSet<BasicBlock *> FlippedLeftBranches;
+  SmallVector<RegionIsomorphism, 8> AllIsos;
+  unsigned NumFlippableBranches = 0;
+  bool UsedBudgetFallback = false;
 
 public:
   RegionComparator(const Region *R1, const Region *R2) : R1(R1), R2(R2) {}
@@ -29,6 +37,11 @@ public:
   void getFlippedBranches(DenseSet<BasicBlock *> &Result) const {
     Result = FlippedLeftBranches;
   }
+  const SmallVectorImpl<RegionIsomorphism> &getAllIsomorphisms() const {
+    return AllIsos;
+  }
+  unsigned getNumFlippableBranches() const { return NumFlippableBranches; }
+  bool usedBudgetFallback() const { return UsedBudgetFallback; }
 };
 
 class MergeableRegionPair {
@@ -39,6 +52,9 @@ private:
   double SimilarityScore{0.0};
   DenseMap<BasicBlock *, BasicBlock *> Mapping;
   DenseSet<BasicBlock *> FlippedLeftBranches;
+  SmallVector<RegionIsomorphism, 8> CandidateIsos;
+  unsigned NumFlippableBranches = 0;
+  bool UsedBudgetFallback = false;
 
   // void CalculateSimilarityScore();
 
@@ -48,6 +64,17 @@ public:
   double getSimilarityScore() const { return SimilarityScore; }
   const DenseSet<BasicBlock *> &getFlippedBranches() const {
     return FlippedLeftBranches;
+  }
+  const SmallVectorImpl<RegionIsomorphism> &getCandidateIsomorphisms() const {
+    return CandidateIsos;
+  }
+  unsigned getNumFlippableBranches() const { return NumFlippableBranches; }
+  bool usedBudgetFallback() const { return UsedBudgetFallback; }
+  void selectIsomorphism(unsigned IsoIdx) {
+    if (IsoIdx < CandidateIsos.size()) {
+      Mapping = CandidateIsos[IsoIdx].Mapping;
+      FlippedLeftBranches = CandidateIsos[IsoIdx].FlippedLeftBranches;
+    }
   }
 
   bool operator<(const MergeableRegionPair &RegionPair) {
@@ -132,6 +159,10 @@ private:
   std::pair<BasicBlock *, BasicBlock *> BestBbMatch{nullptr, nullptr};
   bool HasBbMatch = false;
   double BestBbMatchSimilarityScore = 0.0;
+  // B2R exact candidate enumeration (DDG mode): all MergeableBlocks on the
+  // region side when one arm is a single BB and the other contains regions.
+  SmallVector<BasicBlock *, 16> B2RCandidates;
+  bool B2RExpandingLeft = false;
 
   void findMergeableRegions(BasicBlock &BB);
   BasicBlock *findMostSimilarBb(BasicBlock *BB, BasicBlock *PathEntry,
@@ -154,6 +185,26 @@ public:
   // region analyzer's result
   DenseMap<BasicBlock *, BasicBlock *> getRegionMatch(unsigned Index);
   DenseSet<BasicBlock *> getFlippedBranches(unsigned Index) const;
+  const SmallVectorImpl<RegionIsomorphism> &
+  getCandidateIsomorphisms(unsigned Index) const;
+  unsigned getR2RNumFlippableBranches(unsigned Index) const;
+  bool r2rUsedBudgetFallback(unsigned Index) const;
+  void selectRegionIsomorphism(unsigned Index, unsigned IsoIdx);
+  bool hasB2RCandidates() const { return HasBbMatch && !B2RCandidates.empty(); }
+  const SmallVectorImpl<BasicBlock *> &getB2RCandidateBlocks() const {
+    return B2RCandidates;
+  }
+  bool isB2RExpandingLeft() const { return B2RExpandingLeft; }
+  void selectB2RMatchBlock(BasicBlock *MatchedBB) {
+    if (!MatchedBB)
+      return;
+    if (B2RExpandingLeft)
+      BestBbMatch.second = MatchedBB;
+    else
+      BestBbMatch.first = MatchedBB;
+    BestBbMatchSimilarityScore =
+        Utils::computeBBSimilarty(BestBbMatch.first, BestBbMatch.second);
+  }
   std::pair<BasicBlock *, BasicBlock *> getRegionMatchEntryBlocks(unsigned Index);
   std::pair<BasicBlock *, BasicBlock *> getRegionMatchExitBlocks(unsigned Index);
   // bool isInsideRegionMatch(BasicBlock *BB, unsigned Index);

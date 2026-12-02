@@ -15,6 +15,8 @@
 #ifndef LLVM_TRANSFORMS_CFMELDER_DARMCOSTMODEL_H
 #define LLVM_TRANSFORMS_CFMELDER_DARMCOSTMODEL_H
 
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/CommandLine.h"
@@ -71,6 +73,38 @@ struct SelectSigmaTable {
   }
 };
 
+/// Unified IR-level cost terms shared across all three optimization layers
+/// (Stage-1 ILP, Stage-2 B2B, and Region-level B2B/R2R/B2R).
+///
+/// Every term is priced in normalized 32-bit VALU units (1.0 = one 32-bit
+/// VALU / v_cndmask_b32 on gfx906) and derived from hardware instruction
+/// lowering measurements (`experiments/sigma_microbench/`):
+///   - MergedBenefit:          sum of merged instruction benefits + coalescing
+///   - SelectCost:             sum of sigma(A, B) for data, exit-PHI, & branch
+///                             selects (r2r.cond.sel / B2R ExtraCondBr / RMW)
+///   - GuardSegmentCost:       kappa1 * Num1Way + kappa2 * Num2Way (including
+///                             B2R GuardedBBs & R2R exit mismatch) + B2R
+///                             SafeRMW scratch-load overhead
+///   - FlipXorCost:            non-foldable r2r.flip.cond xor cost (0.0 for
+///                             CmpInst/Constant, 1.0 for s_xor_b64)
+///   - EliminatedBranchCredit: kappa2 when an outer 2-way divergent branch is
+///                             eliminated (canonical diamond B2B, R2R, B2R)
+struct DARMCostTerms {
+  double MergedBenefit = 0.0;
+  double SelectCost = 0.0;
+  double GuardSegmentCost = 0.0;
+  double FlipXorCost = 0.0;
+  double EliminatedBranchCredit = 0.0;
+
+  void addScaled(const DARMCostTerms &Other, double Scale) {
+    MergedBenefit += Scale * Other.MergedBenefit;
+    SelectCost += Scale * Other.SelectCost;
+    GuardSegmentCost += Scale * Other.GuardSegmentCost;
+    FlipXorCost += Scale * Other.FlipXorCost;
+    EliminatedBranchCredit += Scale * Other.EliminatedBranchCredit;
+  }
+};
+
 /// GPU cost-model parameters (all units normalized to 1.0 = one 32-bit VALU
 /// throughput unit). Continuous register-pressure terms, SpecCost, and all 8
 /// ablated register/speculation gates were removed in U1b after empirical
@@ -80,7 +114,14 @@ struct DARMCostModel {
   double CostSelectUnit = 1.0;        // Cost per 32-bit divergent select (v_cndmask_b32)
   double CostSplit1Way = 4.0;         // AMDGPU EXEC-mask + branch cost for a 1-way if split (kappa1)
   double CostSplit2Way = 7.0;         // AMDGPU EXEC-mask + branch cost for a 2-way if-else split (kappa2)
-  double MinNetGainThreshold = 1.0;   // Minimum GPU NetGain required to commit a B2B/R2R/B2R merge
+  double MinNetGainThreshold = 0.0;   // Minimum GPU NetGain required to commit (strict > 0 when 0.0)
+  // Empirically measured gfx906 scratch load overhead per 32-bit word for B2R
+  // SafeRMWStore (`rr.redun.load`: buffer_load_dword + s_waitcnt + hazard = 3.0;
+  // plus rr.store.sel sigma = 1.0 -> 4.0 total for i32, 8.0 for i64 vs measured +4/+9).
+  double SafeRMWLoadPer32bWord = 3.0;
+  // Empirically measured gfx906 cost for non-foldable `xor i1 %c, true`
+  // (s_xor_b64 = 1.0; 0.0 when operand is CmpInst or Constant).
+  double NonFoldableFlipXorCost = 1.0;
 
   // --- Pure diamond / ladder branchless flattening knobs ---
   bool EnablePureDiamondFlatten = true; // Enable bottom-up branchless flattening of pure diamonds
@@ -94,9 +135,47 @@ struct DARMCostModel {
   bool EnableBranchCoalescing = true;   // Coalesce legally reorderable fragmented BRANCH segments
   unsigned LagrangianMaxIters = 50;     // Max Polyak subgradient iterations in LagFlow solver
 
+  /// Single canonical objective function shared by Stage-1 ILP, Stage-2 B2B,
+  /// and Region-level B2B/R2R/B2R evaluation:
+  ///   MergedBenefit - SelectCost - GuardSegmentCost - FlipXorCost
+  ///   + EliminatedBranchCredit
+  double evaluate(const DARMCostTerms &T) const {
+    return T.MergedBenefit - T.SelectCost - T.GuardSegmentCost -
+           T.FlipXorCost + T.EliminatedBranchCredit;
+  }
+
+  /// Profitability predicate against "do not merge" (0.0 when threshold == 0.0,
+  /// or >= MinNetGainThreshold when an explicit positive margin is configured).
+  bool isProfitableGain(double Gain) const {
+    if (MinNetGainThreshold <= 0.0)
+      return Gain > 1e-9;
+    return Gain >= MinNetGainThreshold;
+  }
+
+  /// Single canonical loop-depth multiplier shared across B2B, R2R, and B2R.
+  double getLoopWeight(const BasicBlock *BB, const LoopInfo *LI) const;
+
+  /// Empirical scratch-load cost for B2R predicated RMW (`rr.redun.load`).
+  double getSafeRMWLoadCost(Type *ValTy, const DataLayout &DL,
+                            bool IsNVPTX = false) const;
+
+  /// Empirical select cost for B2R predicated RMW (`rr.store.sel`:
+  /// select i1 %div, T %old_var, T %new_val).
+  double getSafeRMWSelectCost(const Value *NewVal, const DataLayout &DL,
+                              bool IsNVPTX = false) const;
+
+  /// Empirical cost of `r2r.cond.sel` and `r2r.flip.cond` emitted by
+  /// `RegionMelder::setOperendsForBr` for an internal conditional branch.
+  /// Adds select cost to OutSelectCost and non-foldable xor cost to OutFlipXorCost.
+  void addR2RBranchCondCost(const Value *LeftCond, const Value *RightCond,
+                            bool IsFlipped, bool CondsMerged,
+                            const DataLayout &DL, bool IsNVPTX,
+                            double &OutSelectCost,
+                            double &OutFlipXorCost) const;
+
   /// Single canonical select cost sigma(A, B) shared by ILP (Stage-1),
-  /// Stage-2 breakdown, and B3 audit. Uses the empirically derived gfx906
-  /// table on AMDGPU and the unmeasured legacy fallback on NVPTX.
+  /// Stage-2 breakdown, Region layer, and B3 audit. Uses the empirically
+  /// derived gfx906 table on AMDGPU and the unmeasured legacy fallback on NVPTX.
   double getSelectCost(const Value *A, const Value *B, const DataLayout &DL,
                        bool IsNVPTX = false) const;
 

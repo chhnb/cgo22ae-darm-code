@@ -58,7 +58,7 @@ private:
   DenseMap<Instruction *, bool> SwapRightOperandsMap;
   DenseSet<BasicBlock *> FlippedLeftBranches;
   SmallPtrSet<BasicBlock *, 16> ActiveReplicatedOrigBBs;
-  SmallPtrSet<const StoreInst *, 16> PredicatedRMWStores;
+  SmallPtrSet<const Instruction *, 32> PredicatedRMWInsts;
 
   // entry and exits of currently merging regions
   // if single BB, exit is null

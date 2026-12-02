@@ -9,6 +9,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TableGen/Record.h"
 #include <algorithm>
+#include <limits>
 #include <memory>
 
 using namespace llvm;
@@ -38,6 +39,9 @@ static cl::opt<bool> EnableBranchFlipR2R(
 bool RegionComparator::compare() {
   Mapping.clear();
   FlippedLeftBranches.clear();
+  AllIsos.clear();
+  NumFlippableBranches = 0;
+  UsedBudgetFallback = false;
 
   // Helper: check if two terminators are structurally compatible for R2R
   // melding (either matching BranchInsts or SwitchInsts with identical case
@@ -109,15 +113,57 @@ bool RegionComparator::compare() {
         }
       }
     }
+    AllIsos.push_back({Mapping, {}});
     return true;
   }
 
+  // Count flippable 2-way conditional branches inside R1 (excluding exit) to
+  // decide between exhaustive 2^k enumeration (k <= 6) and bounded search.
+  for (BasicBlock *BB : R1->blocks()) {
+    if (BB == R1->getExit())
+      continue;
+    if (auto *BI = dyn_cast<BranchInst>(BB->getTerminator()))
+      if (BI->isConditional() && BI->getSuccessor(0) != BI->getSuccessor(1))
+        ++NumFlippableBranches;
+  }
+  const bool Exhaustive = (NumFlippableBranches <= 6);
+  UsedBudgetFallback = !Exhaustive;
+
   // DDG mode: seed with a fast O(N) unflipped DFS first so large regions never
   // fail due to backtracking budget exhaustion, then run branch-inversion-aware
-  // recursive isomorphism with bounded backtracking to pick highest similarity.
+  // recursive isomorphism (exhaustive for k <= 6, bounded fallback for k > 6)
+  // collecting ALL valid candidate isomorphisms for exact ILP evaluation.
   DenseMap<BasicBlock *, BasicBlock *> BestMap;
   DenseSet<BasicBlock *> BestFlips;
   double BestScore = -1.0;
+
+  auto recordIso = [&](const DenseMap<BasicBlock *, BasicBlock *> &M,
+                       const DenseSet<BasicBlock *> &F) {
+    for (const auto &Ex : AllIsos) {
+      if (Ex.FlippedLeftBranches.size() == F.size() &&
+          Ex.Mapping.size() == M.size()) {
+        bool Same = true;
+        for (BasicBlock *FB : F) {
+          if (!Ex.FlippedLeftBranches.count(FB)) {
+            Same = false;
+            break;
+          }
+        }
+        if (Same) {
+          for (const auto &KV : M) {
+            auto It = Ex.Mapping.find(KV.first);
+            if (It == Ex.Mapping.end() || It->second != KV.second) {
+              Same = false;
+              break;
+            }
+          }
+        }
+        if (Same)
+          return;
+      }
+    }
+    AllIsos.push_back({M, F});
+  };
 
   {
     DenseMap<BasicBlock *, int> Lab1, Lab2;
@@ -172,11 +218,12 @@ bool RegionComparator::compare() {
     }
     if (UnflippedOk && !UnflippedMap.empty()) {
       BestScore = Utils::computeRegionSimilarity(UnflippedMap, R1->getExit());
+      recordIso(UnflippedMap, DenseSet<BasicBlock *>());
       BestMap = std::move(UnflippedMap);
     }
   }
 
-  unsigned Budget = 64;
+  unsigned Budget = Exhaustive ? std::numeric_limits<unsigned>::max() : 64;
 
   using StackTy = SmallVector<std::pair<BasicBlock *, BasicBlock *>, 16>;
 
@@ -311,8 +358,9 @@ bool RegionComparator::compare() {
           return;
         }
 
-        // Complete isomorphism found: evaluate similarity (tiny tie-breaker
-        // against unnecessary branch flips).
+        // Complete isomorphism found: record for exact ILP scoring and update
+        // similarity-based default mapping.
+        recordIso(CurMap, CurFlips);
         double Sim = Utils::computeRegionSimilarity(CurMap, R1->getExit()) -
                      0.001 * static_cast<double>(CurFlips.size());
         if (Sim > BestScore) {
@@ -349,6 +397,10 @@ MergeableRegionPair::MergeableRegionPair(Region &R1, Region &R2,
   RExit = R2.getExit();
   Comparator.getMapping(this->Mapping);
   Comparator.getFlippedBranches(this->FlippedLeftBranches);
+  const auto &Isos = Comparator.getAllIsomorphisms();
+  CandidateIsos.assign(Isos.begin(), Isos.end());
+  NumFlippableBranches = Comparator.getNumFlippableBranches();
+  UsedBudgetFallback = Comparator.usedBudgetFallback();
   // CalculateSimilarityScore();
   SimilarityScore = Utils::computeRegionSimilarity(Mapping, LExit);
   // errs() << "Similarity score : " << similarityScore << "\n";
@@ -526,6 +578,8 @@ void RegionAnalyzer::computeRegionMatch() {
       assert(LeftRegions.size() > 0 && BestBbMatch.second);
       findMergeableBBsInPath(LeftEntry, IPDom, MergeableBlocks);
       if (MergeableBlocks.size()) {
+        B2RCandidates.assign(MergeableBlocks.begin(), MergeableBlocks.end());
+        B2RExpandingLeft = false;
         BestBbMatch.first =
             findMostSimilarBb(BestBbMatch.second, LeftEntry, MergeableBlocks);
       }
@@ -536,6 +590,8 @@ void RegionAnalyzer::computeRegionMatch() {
       MergeableBlocks.clear();
       findMergeableBBsInPath(RightEntry, IPDom, MergeableBlocks);
       if (MergeableBlocks.size()) {
+        B2RCandidates.assign(MergeableBlocks.begin(), MergeableBlocks.end());
+        B2RExpandingLeft = true;
         BestBbMatch.second =
             findMostSimilarBb(BestBbMatch.first, RightEntry, MergeableBlocks);
       }
@@ -830,6 +886,31 @@ RegionAnalyzer::getFlippedBranches(unsigned Index) const {
   return BestRegionMatch[Index]->getFlippedBranches();
 }
 
+const SmallVectorImpl<RegionIsomorphism> &
+RegionAnalyzer::getCandidateIsomorphisms(unsigned Index) const {
+  static const SmallVector<RegionIsomorphism, 1> Empty;
+  if (HasBbMatch || Index >= BestRegionMatch.size())
+    return Empty;
+  return BestRegionMatch[Index]->getCandidateIsomorphisms();
+}
+
+unsigned RegionAnalyzer::getR2RNumFlippableBranches(unsigned Index) const {
+  if (HasBbMatch || Index >= BestRegionMatch.size())
+    return 0;
+  return BestRegionMatch[Index]->getNumFlippableBranches();
+}
+
+bool RegionAnalyzer::r2rUsedBudgetFallback(unsigned Index) const {
+  if (HasBbMatch || Index >= BestRegionMatch.size())
+    return false;
+  return BestRegionMatch[Index]->usedBudgetFallback();
+}
+
+void RegionAnalyzer::selectRegionIsomorphism(unsigned Index, unsigned IsoIdx) {
+  if (!HasBbMatch && Index < BestRegionMatch.size())
+    BestRegionMatch[Index]->selectIsomorphism(IsoIdx);
+}
+
 // if the region's exit has predecessors from outside the region
 // region needs a simplification
 bool RegionAnalyzer::requireRegionSimplification(Region *R) {
@@ -895,19 +976,30 @@ bool RegionAnalyzer::hasAnyProfitableMatch() {
 
     // }
 
-    // if merging 2 basic blocks, avoid merging single branch blocks (size > 1)
+    // In DDG mode, profitability is decided solely by DARMCostModel::evaluate()
+    // > 0 (U1c ablation showed similarity >= 0.2 blocked a genuine -582 ISA
+    // profitable merge on hydro_cal). SW mode retains SimilarityThreshold.
+    if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+      if (!B2RCandidates.empty()) {
+        BasicBlock *FixedBB =
+            B2RExpandingLeft ? BestBbMatch.first : BestBbMatch.second;
+        if (!FixedBB || FixedBB->size() <= 1)
+          return false;
+        for (BasicBlock *C : B2RCandidates)
+          if (C->size() > 1)
+            return true;
+        return false;
+      }
+      return BestBbMatch.first && BestBbMatch.second &&
+             BestBbMatch.first->size() > 1 && BestBbMatch.second->size() > 1;
+    }
     return BestBbMatchSimilarityScore >= SimilarityThreshold &&
            (BestBbMatch.first->size() > 1 && BestBbMatch.second->size() > 1);
   }
 
   if (BestRegionMatch.size() > 0) {
-    if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-      for (const auto &RP : BestRegionMatch) {
-        if (RP->getSimilarityScore() >= SimilarityThreshold)
-          return true;
-      }
-      return false;
-    }
+    if (B2BMeldingMode == CFMelderB2BMode::DDG)
+      return true;
     return BestRegionMatch[0]->getSimilarityScore() >= SimilarityThreshold;
   }
 
@@ -919,6 +1011,8 @@ bool RegionAnalyzer::isRegionMatchProfitable(unsigned Index) {
   if (HasBbMatch) {
     return hasAnyProfitableMatch();
   }
+  if (B2BMeldingMode == CFMelderB2BMode::DDG)
+    return true;
   return BestRegionMatch[Index]->getSimilarityScore() >= SimilarityThreshold;
 }
 

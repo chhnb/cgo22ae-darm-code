@@ -1,6 +1,7 @@
 #ifndef LLVM_LIB_TRANSFORMS_DDG_B2B_MELDER_H
 #define LLVM_LIB_TRANSFORMS_DDG_B2B_MELDER_H
 
+#include "DARMCostModel.h"
 #include "SeqAlignmentUtils.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
@@ -47,9 +48,21 @@ struct B2BCostBreakdown {
   unsigned NumBranch2Way = 0;
   unsigned NumSelects = 0;
   unsigned NumCommutativeSwaps = 0;
+  bool IsCanonicalDiamond = false;
+
+  DARMCostTerms toCostTerms() const {
+    const DARMCostModel &CM = getDARMCostModel();
+    DARMCostTerms T;
+    T.MergedBenefit = DivBenefit;
+    T.SelectCost = SelectCost;
+    T.GuardSegmentCost =
+        NumBranch1Way * CM.CostSplit1Way + NumBranch2Way * CM.CostSplit2Way;
+    T.EliminatedBranchCredit = IsCanonicalDiamond ? CM.CostSplit2Way : 0.0;
+    return T;
+  }
 
   double getNetGain() const {
-    return DivBenefit - SelectCost - SplitCostDelta;
+    return getDARMCostModel().evaluate(toCostTerms());
   }
 
   void print(raw_ostream &OS) const;
@@ -195,6 +208,12 @@ public:
   B2BPlan planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                         BasicBlock *DivergentBB, Value *DivergentCond,
                         BasicBlock *ExplicitMergeBB = nullptr);
+
+  /// Fast mathematically admissible upper bound on B2B `DivBenefit` for exact
+  /// branch-and-bound pruning during B2R Match-block enumeration (never prunes
+  /// a candidate whose true ILP objective could beat BestGain).
+  double estimateBlockPairBenefitUpperBound(BasicBlock *LeftBB,
+                                            BasicBlock *RightBB) const;
 
   /// Emit ultra-clean 3-state IR directly for a canonical diamond plan.
   /// Returns true if IR was transformed.

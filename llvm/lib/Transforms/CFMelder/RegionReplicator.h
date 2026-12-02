@@ -11,8 +11,9 @@ private:
   bool IsExpandingLeft;
   // mapping from orig to replicated basic blocks
   DenseMap<BasicBlock *, BasicBlock *> Mapping;
-  // stores converted into branchless predicated RMW by fullPredicateStores
-  SmallPtrSet<const StoreInst *, 16> PredicatedStores;
+  // instructions belonging to branchless predicated RMW sequences
+  // (rr.redun.load, rr.store.sel, store) created by fullPredicateStores
+  SmallPtrSet<const Instruction *, 32> PredicatedRMWInsts;
 
   BasicBlock *replicateCFG(BasicBlock *ExpandedBlock, BasicBlock *MatchedBlock,
                            Region *RegionToReplicate);
@@ -31,8 +32,8 @@ public:
                     Region *RegionToReplicate);
   void getBasicBlockMapping(DenseMap<BasicBlock *, BasicBlock *> &Map,
                             bool IsExpandingLeft);
-  const SmallPtrSet<const StoreInst *, 16> &getPredicatedStores() const {
-    return PredicatedStores;
+  const SmallPtrSet<const Instruction *, 32> &getPredicatedRMWInsts() const {
+    return PredicatedRMWInsts;
   }
 
   /// Returns true iff SI can be safely converted into a branchless

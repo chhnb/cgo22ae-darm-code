@@ -289,7 +289,10 @@ void RegionReplicator::fullPredicateStores(
       // give right value to store
       SI->setOperand(0, SelectI);
       SI->setOperand(1, Addr);
-      PredicatedStores.insert(SI);
+      PredicatedRMWInsts.insert(OldData);
+      if (auto *SelInst = dyn_cast<Instruction>(SelectI))
+        PredicatedRMWInsts.insert(SelInst);
+      PredicatedRMWInsts.insert(SI);
 
     }
 

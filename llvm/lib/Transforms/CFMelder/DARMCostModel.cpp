@@ -10,7 +10,10 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Type.h"
+#include <algorithm>
+#include <cmath>
 
 using namespace llvm;
 
@@ -30,8 +33,8 @@ cl::opt<double> OptCostSplit2Way(
     cl::desc("Normalized AMDGPU EXEC mask + branch cost for a 2-way if-else split"));
 
 cl::opt<double> OptMinNetGainThreshold(
-    "darm-min-net-gain", cl::init(1.0), cl::Hidden,
-    cl::desc("Minimum GPU NetGain required to commit a B2B merge"));
+    "darm-min-net-gain", cl::init(0.0), cl::Hidden,
+    cl::desc("Minimum GPU NetGain required to commit a merge (0.0 => > 0)"));
 
 // --- Pure diamond / ladder branchless flattening knobs ---
 cl::opt<bool> OptEnablePureDiamondFlatten(
@@ -209,4 +212,112 @@ double DARMCostModel::getSelectCost(const Value *A, const Value *B,
            CostSelectUnit;
 
   return Slots * Tbl.PerDiffering32bWord * CostSelectUnit;
+}
+
+double DARMCostModel::getLoopWeight(const BasicBlock *BB,
+                                    const LoopInfo *LI) const {
+  if (!BB || !LI)
+    return 1.0;
+  // Single canonical loop-depth multiplier shared across B2B, R2R, and B2R.
+  // U1c ablation across all 33 configs showed 0/33 IR diffs between 1+depth,
+  // 1+2*depth, and constant trip-count estimates; 1+depth removes the
+  // arbitrary 2x factor cleanly.
+  return 1.0 + static_cast<double>(LI->getLoopDepth(BB));
+}
+
+double DARMCostModel::getSafeRMWLoadCost(Type *ValTy, const DataLayout &DL,
+                                         bool IsNVPTX) const {
+  int Slots = std::max(1, getTypeVGPRSlots(ValTy, DL));
+  if (IsNVPTX)
+    return static_cast<double>(Slots);
+  return SafeRMWLoadPer32bWord * static_cast<double>(Slots);
+}
+
+double DARMCostModel::getSafeRMWSelectCost(const Value *NewVal,
+                                           const DataLayout &DL,
+                                           bool IsNVPTX) const {
+  if (!NewVal)
+    return 0.0;
+  Type *Ty = NewVal->getType();
+  SelectSigmaTable Tbl = IsNVPTX ? SelectSigmaTable::forNVPTXLegacy()
+                                 : SelectSigmaTable::forGFX906();
+  if (Ty->isIntegerTy(1)) {
+    if (Tbl.UseLegacyNVPTX)
+      return Tbl.I1VarVar * CostSelectUnit;
+    return (isa<Constant>(NewVal) ? Tbl.I1VarConst : Tbl.I1VarVar) *
+           CostSelectUnit;
+  }
+  int Slots = std::max(1, getTypeVGPRSlots(Ty, DL));
+  if (Tbl.UseLegacyNVPTX)
+    return Slots * Tbl.PerDiffering32bWord * CostSelectUnit;
+  if (isa<Constant>(NewVal)) {
+    SmallVector<uint32_t, 4> W;
+    if (extractConst32bWords(NewVal, Slots, W)) {
+      int NonInl = 0;
+      for (int K = 0; K < Slots; ++K)
+        if (!isAMDGPUInline32bWord(W[K]))
+          ++NonInl;
+      return (Slots * Tbl.PerDiffering32bWord +
+              NonInl * Tbl.PerNonInline32bConstWord) *
+             CostSelectUnit;
+    }
+    if (Ty->isPointerTy())
+      return (Slots * Tbl.PerDiffering32bWord + Tbl.PtrVarConstExtra) *
+             CostSelectUnit;
+  }
+  return Slots * Tbl.PerDiffering32bWord * CostSelectUnit;
+}
+
+static bool stripNotConst(const Value *&V) {
+  auto *BO = dyn_cast_or_null<BinaryOperator>(V);
+  if (!BO || BO->getOpcode() != Instruction::Xor ||
+      !BO->getType()->isIntegerTy(1))
+    return false;
+  if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+    if (C->isOne()) {
+      V = BO->getOperand(0);
+      return true;
+    }
+  }
+  if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(0))) {
+    if (C->isOne()) {
+      V = BO->getOperand(1);
+      return true;
+    }
+  }
+  return false;
+}
+
+void DARMCostModel::addR2RBranchCondCost(const Value *LeftCond,
+                                         const Value *RightCond, bool IsFlipped,
+                                         bool CondsMerged, const DataLayout &DL,
+                                         bool IsNVPTX, double &OutSelectCost,
+                                         double &OutFlipXorCost) const {
+  if (!LeftCond || !RightCond)
+    return;
+  bool SameCond = CondsMerged || (LeftCond == RightCond);
+  if (IsFlipped) {
+    const Value *StrippedR = RightCond;
+    if (stripNotConst(StrippedR)) {
+      if (LeftCond == StrippedR)
+        return; // unwrapping NOT made both conditions identical -> 0 cost
+      OutSelectCost += getSelectCost(LeftCond, StrippedR, DL, IsNVPTX);
+      return;
+    }
+    if (SameCond) {
+      // select i1 %div, %c, !%c folds to s_xor_b64 (measured +1 on gfx906)
+      OutFlipXorCost += NonFoldableFlipXorCost;
+      return;
+    }
+    // Empirically verified on gfx906: xor i1 (CmpInst), true folds into
+    // inverted v_cmp opcode at +0 ISA; non-CmpInst / non-Constant costs +1
+    // (s_xor_b64).
+    if (!isa<CmpInst>(RightCond) && !isa<Constant>(RightCond))
+      OutFlipXorCost += NonFoldableFlipXorCost;
+    OutSelectCost += getSelectCost(LeftCond, RightCond, DL, IsNVPTX);
+    return;
+  }
+  if (SameCond)
+    return; // select i1 %div, %c, %c folds to %c -> 0 cost
+  OutSelectCost += getSelectCost(LeftCond, RightCond, DL, IsNVPTX);
 }

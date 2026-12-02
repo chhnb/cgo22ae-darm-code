@@ -145,7 +145,7 @@ bool B2BPlan::isProfitable() const {
     return false;
   if (TotalSplits > CM.MaxBranchSplitsPerBlock)
     return false;
-  return Cost.getNetGain() >= CM.MinNetGainThreshold;
+  return CM.isProfitableGain(Cost.getNetGain());
 }
 
 void B2BPlan::print(raw_ostream &OS) const {
@@ -1043,6 +1043,42 @@ bool DDGB2BMelder::shouldSpeculateUnmatched(Instruction *I) const {
 // Plan Construction: DDG + Seed-and-Grow + Dual Ready-Queue Co-Scheduling
 //===----------------------------------------------------------------------===//
 
+double DDGB2BMelder::estimateBlockPairBenefitUpperBound(
+    BasicBlock *LeftBB, BasicBlock *RightBB) const {
+  if (!LeftBB || !RightBB)
+    return 0.0;
+  const DARMCostModel &CM = getDARMCostModel();
+  DenseMap<unsigned, SmallVector<double, 8>> BuckL, BuckR;
+  for (Instruction &I : *LeftBB) {
+    if (isa<PHINode>(&I) || I.isTerminator() || isa<DbgInfoIntrinsic>(&I) ||
+        I.isLifetimeStartOrEnd())
+      continue;
+    BuckL[I.getOpcode()].push_back(getInstructionBenefit(&I));
+  }
+  for (Instruction &I : *RightBB) {
+    if (isa<PHINode>(&I) || I.isTerminator() || isa<DbgInfoIntrinsic>(&I) ||
+        I.isLifetimeStartOrEnd())
+      continue;
+    BuckR[I.getOpcode()].push_back(getInstructionBenefit(&I));
+  }
+  double UB = 0.0;
+  for (auto &KV : BuckL) {
+    auto ItR = BuckR.find(KV.first);
+    if (ItR == BuckR.end())
+      continue;
+    auto &VL = KV.second;
+    auto &VR = ItR->second;
+    std::sort(VL.begin(), VL.end(), std::greater<double>());
+    std::sort(VR.begin(), VR.end(), std::greater<double>());
+    size_t K = std::min(VL.size(), VR.size());
+    for (size_t I = 0; I < K; ++I)
+      UB += std::min(VL[I], VR[I]);
+    if (KV.first == Instruction::Load || KV.first == Instruction::Store)
+      UB += static_cast<double>(K) * CM.CoalesceBonusWeight;
+  }
+  return UB;
+}
+
 B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                                     BasicBlock *DivergentBB,
                                     Value *DivergentCond,
@@ -1076,6 +1112,10 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   Plan.Cost.PeakVGPROrig = std::max(PeakL, PeakR);
 
   if (NL == 0 && NR == 0) {
+    Plan.Cost.IsCanonicalDiamond = Plan.IsCanonicalDiamond;
+    const DARMCostModel &CM0 = getDARMCostModel();
+    const bool IsNVPTX0 =
+        Triple(LeftBB->getModule()->getTargetTriple()).isNVPTX();
     if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
       DenseSet<std::pair<const Value *, const Value *>> SeenSel;
       for (PHINode &PN : Plan.MergeBB->phis()) {
@@ -1087,12 +1127,11 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           if (VL != VR && !isa<UndefValue>(VL) && !isa<UndefValue>(VR) &&
               SeenSel.insert({VL, VR}).second) {
             Plan.Cost.NumSelects++;
-            Plan.Cost.SelectCost +=
-                getDARMCostModel().CostSelectUnit * getVGPRSlots(PN.getType(), DL);
+            Plan.Cost.SelectCost += CM0.getSelectCost(VL, VR, DL, IsNVPTX0);
           }
         }
       }
-      Plan.Cost.SplitCostDelta = -getDARMCostModel().CostSplit2Way;
+      Plan.Cost.SplitCostDelta = -CM0.CostSplit2Way;
     }
     return Plan;
   }
@@ -1176,6 +1215,31 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         },
         [&](const Instruction *I) { return canSafelySpeculate(I); }, getSigma,
         &CompatPairCount);
+
+    // Account for canonical-diamond exit-PHI external selects (UnmodeledExitSel)
+    // directly inside Stage1Instance so Stage-1 ObjFull matches Stage-2 NetGain
+    // via DARMCostModel::evaluate() with zero offset (resolves KNOWN_ISSUES #4).
+    if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
+      DenseSet<std::pair<const Value *, const Value *>> SeenUnm;
+      for (PHINode &PN : Plan.MergeBB->phis()) {
+        int IdxL = PN.getBasicBlockIndex(LeftBB);
+        int IdxR = PN.getBasicBlockIndex(RightBB);
+        if (IdxL < 0 || IdxR < 0)
+          continue;
+        Value *VL = PN.getIncomingValue(IdxL);
+        Value *VR = PN.getIncomingValue(IdxR);
+        if (VL == VR || isa<UndefValue>(VL) || isa<UndefValue>(VR))
+          continue;
+        auto *IL = dyn_cast<Instruction>(VL);
+        auto *IR = dyn_cast<Instruction>(VR);
+        bool InSeed =
+            (IL && IR && IL->getParent() == LeftBB &&
+             IR->getParent() == RightBB &&
+             MergePhiSeedSet.count({DDGL.InstToIdx[IL], DDGR.InstToIdx[IR]}));
+        if (!InSeed && SeenUnm.insert({VL, VR}).second)
+          S1Inst.UnmodeledExitSel += getSigma(VL, VR);
+      }
+    }
 
     if (!S1Inst.Cands.empty() && CompatPairCount <= ILPMaxCands) {
       // Optional offline ILP plan directory (<hash16>.json) for exact replay
@@ -1358,7 +1422,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           HashFnNameOverride.empty() ? S1Inst.Fn : HashFnNameOverride;
       std::string CacheKey =
           HashHex + "|" + (Plan.IsCanonicalDiamond ? "1" : "0") + "|" +
-          std::to_string(ILPMaxLpIters.getValue()) + "|" +
+          std::to_string(
+              static_cast<int64_t>(std::llround(S1Inst.UnmodeledExitSel * 1000.0))) +
+          "|" + std::to_string(ILPMaxLpIters.getValue()) + "|" +
           std::to_string(ILPMaxNodes.getValue()) + "|" +
           std::to_string(
               static_cast<int>(std::llround(ILPTimeLimit.getValue() * 10.0)));
@@ -1453,31 +1519,11 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         DirectPlan.HL.assign(ILPRes.HL.begin(), ILPRes.HL.end());
         DirectPlan.HR.assign(ILPRes.HR.begin(), ILPRes.HR.end());
 
-        for (const auto &S : S1Inst.Selects)
-          if (S.IsExit)
-            DirectPlan.ExitConst += S.Sigma;
-        if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
-          DenseSet<std::pair<const Value *, const Value *>> SeenUnm;
-          for (PHINode &PN : Plan.MergeBB->phis()) {
-            int IdxL = PN.getBasicBlockIndex(LeftBB);
-            int IdxR = PN.getBasicBlockIndex(RightBB);
-            if (IdxL < 0 || IdxR < 0)
-              continue;
-            Value *VL = PN.getIncomingValue(IdxL);
-            Value *VR = PN.getIncomingValue(IdxR);
-            if (VL == VR || isa<UndefValue>(VL) || isa<UndefValue>(VR))
-              continue;
-            auto *IL = dyn_cast<Instruction>(VL);
-            auto *IR = dyn_cast<Instruction>(VR);
-            bool InSeed =
-                (IL && IR && IL->getParent() == LeftBB &&
-                 IR->getParent() == RightBB &&
-                 MergePhiSeedSet.count(
-                     {DDGL.InstToIdx[IL], DDGR.InstToIdx[IR]}));
-            if (!InSeed && SeenUnm.insert({VL, VR}).second)
-              DirectPlan.UnmodeledExitSel += getSigma(VL, VR);
-          }
-        }
+        // Built-in ILP now reports canonical DARMCostModel::evaluate() directly
+        // (including external exit-PHI selects UnmodeledExitSel, without ExitConst),
+        // so ExitConst and UnmodeledExitSel offsets are identically 0.0.
+        DirectPlan.ExitConst = 0.0;
+        DirectPlan.UnmodeledExitSel = 0.0;
         QAPRes.QAPObjective = DirectPlan.ObjFull;
         QAPRes.AcyclicComponents = QAPRes.Matching.size();
         UsedExternalILP = true;
@@ -1847,6 +1893,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         SharedSeg.IsBranch = false;
         unsigned EmittedInSlot = 0;
         while (!SlotReady.empty()) {
+          // Retained after U1c ablation: naive topological intra-layer order
+          // pushed lud_bs16 from 247 VGPR (0 spill) to 256 VGPR + 100B scratch
+          // spill on gfx906.
           bool HighReg = (SchedCurVGPR >= LocalRegHeadroom);
           int BestPos = -1;
           double BestPosNorm = 1e9;
@@ -2586,6 +2635,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       }
     }
 
+    Cost.IsCanonicalDiamond = Plan.IsCanonicalDiamond;
     double NewSplitCost = Cost.NumBranch1Way * CM.CostSplit1Way +
                           Cost.NumBranch2Way * CM.CostSplit2Way;
     if (Plan.IsCanonicalDiamond) {
@@ -2612,7 +2662,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     bool RescuesSplitLimit =
         (OrigSplits > CM.MaxBranchSplitsPerBlock &&
          CoalSplits <= CM.MaxBranchSplitsPerBlock &&
-         CoalCost.getNetGain() >= CM.MinNetGainThreshold);
+         CM.isProfitableGain(CoalCost.getNetGain()));
     if (CoalCost.getNetGain() >= OrigCost.getNetGain() - 1e-6 ||
         RescuesSplitLimit) {
       Plan.Cost = CoalCost;
@@ -3336,6 +3386,7 @@ bool DDGB2BMelder::emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
   for (const auto &Seg : Plan.Segments) {
     if (!Seg.IsBranch) {
       IRBuilder<> Builder(CurBB);
+      SmallVector<Instruction *, 16> EmittedSpecs;
       for (const auto &St : Seg.SharedSteps) {
         if (St.StepKind == B2BStep::MERGE) {
           Instruction *U = St.LeftI;
@@ -3364,6 +3415,7 @@ bool DDGB2BMelder::emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
             NewI->setOperand(K, resolveVal(U->getOperand(K), MapL));
           Builder.Insert(NewI);
           MapL[U] = NewI;
+          EmittedSpecs.push_back(NewI);
         } else if (St.StepKind == B2BStep::SPECULATE_R) {
           Instruction *V = St.RightI;
           Instruction *NewI = V->clone();
@@ -3372,6 +3424,38 @@ bool DDGB2BMelder::emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
             NewI->setOperand(K, resolveVal(V->getOperand(K), MapR));
           Builder.Insert(NewI);
           MapR[V] = NewI;
+          EmittedSpecs.push_back(NewI);
+        }
+      }
+      // U1c: Place pure SPECULATE_L/R instructions immediately before their
+      // first user in CurBB (consistent with select placement), processing in
+      // reverse emission order so chains of speculative ops sink cleanly.
+      if (!EmittedSpecs.empty()) {
+        for (auto It = EmittedSpecs.rbegin(), E = EmittedSpecs.rend();
+             It != E; ++It) {
+          Instruction *SpecI = *It;
+          Instruction *FirstUser = nullptr;
+          for (Instruction *Cur = SpecI->getNextNode(); Cur;
+               Cur = Cur->getNextNode()) {
+            bool UsesSpec = false;
+            for (const Use &U : Cur->operands()) {
+              if (U.get() == SpecI) {
+                UsesSpec = true;
+                break;
+              }
+            }
+            if (UsesSpec) {
+              FirstUser = Cur;
+              break;
+            }
+          }
+          if (FirstUser) {
+            if (SpecI->getNextNode() != FirstUser)
+              SpecI->moveBefore(FirstUser);
+          } else if (CurBB->size() > 1 && &CurBB->back() != SpecI) {
+            // Used only in a later block/branch/exit PHI: sink to end of CurBB.
+            SpecI->moveAfter(&CurBB->back());
+          }
         }
       }
     } else {
