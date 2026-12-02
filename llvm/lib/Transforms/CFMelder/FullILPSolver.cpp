@@ -203,7 +203,9 @@ static DerivedSolution deriveFullSolution(const Stage1Instance &Inst,
   const unsigned NumC = Inst.Cands.size(), NumS = Inst.Selects.size();
   const double Kappa1 = Cfg.CostSplit1Way;
   const double Kappa2 = Cfg.CostSplit2Way;
-  const double Kappa0 = Cfg.IsCanonicalDiamond ? Kappa2 : 0.0;
+  const double Kappa0 = (Cfg.OuterBranchCredit >= 0.0)
+                            ? Cfg.OuterBranchCredit
+                            : (Cfg.IsCanonicalDiamond ? Kappa2 : 0.0);
 
   std::vector<uint8_t> MatchedL(NL, 0), MatchedR(NR, 0);
   std::vector<std::pair<unsigned, unsigned>> Pairs;
@@ -389,11 +391,12 @@ static DerivedSolution deriveFullSolution(const Stage1Instance &Inst,
   // primal-dual arithmetic (which differs only by constant ExitConst + UnmodeledExitSel).
   llvm::DARMCostTerms CanonicalTerms;
   CanonicalTerms.MergedBenefit = MatchBen;
+  CanonicalTerms.SpecCost = Inst.BaseSpecCost;
   CanonicalTerms.SelectCost = SelCost + Inst.UnmodeledExitSel;
   CanonicalTerms.GuardSegmentCost = D.SplitCost2Way;
   CanonicalTerms.EliminatedBranchCredit = Kappa0;
   const double CanonicalObj = llvm::getDARMCostModel().evaluate(CanonicalTerms);
-  D.ObjFull2Way = CanonicalObj + ExitConst + Inst.UnmodeledExitSel;
+  D.ObjFull2Way = CanonicalObj + ExitConst + Inst.UnmodeledExitSel + Inst.BaseSpecCost;
   D.ChosenCands = Chosen;
   D.FeasibleHmax = (D.H <= Cfg.MaxBranchSplits);
   D.Valid = true;
@@ -513,9 +516,11 @@ static FullILPResult makeResultFromDerived(const Stage1Instance &Inst,
   for (const auto &S : Inst.Selects)
     if (S.IsExit)
       ExitConst += S.Sigma;
-  const double CanonicalShift = ExitConst + Inst.UnmodeledExitSel;
-  R.ObjFull = D.ObjFull2Way - CanonicalShift;
-  R.DualBound = std::max(DualBound, D.ObjFull2Way) - CanonicalShift;
+  const double CanonicalShift =
+      ExitConst + Inst.UnmodeledExitSel + Inst.BaseSpecCost;
+  const double Scale = Inst.NMergedScale;
+  R.ObjFull = Scale * (D.ObjFull2Way - CanonicalShift);
+  R.DualBound = Scale * (std::max(DualBound, D.ObjFull2Way) - CanonicalShift);
   const double GapDenom = std::max(1.0, std::abs(R.DualBound));
   R.GapPct = (R.DualBound > R.ObjFull)
                  ? 100.0 * (R.DualBound - R.ObjFull) / GapDenom
@@ -996,7 +1001,9 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
   const auto T0 = Clock::now();
   const unsigned NumC = Inst.Cands.size();
   const double Kappa2 = Cfg.CostSplit2Way;
-  const double Kappa0 = Cfg.IsCanonicalDiamond ? Kappa2 : 0.0;
+  const double Kappa0 = (Cfg.OuterBranchCredit >= 0.0)
+                            ? Cfg.OuterBranchCredit
+                            : (Cfg.IsCanonicalDiamond ? Kappa2 : 0.0);
 
   // Step 0: Run built-in LagFlow for warm start + fast exact A2 closure + fallback
   Stage1LagConfig LagCfg;

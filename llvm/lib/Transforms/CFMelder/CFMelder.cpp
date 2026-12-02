@@ -269,7 +269,8 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // B2B/R2R/B2R loop so it never asymmetrically flattens one side of an
   // isomorphic R2R region pair before RegionMelder can merge them.
   if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging)) {
+    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging,
+                            &FuncProfile)) {
       Changed = true;
       if (!NoSimplifyCFGAfterMelding) {
         if (simplifyFunction(F, TTI)) {
@@ -444,7 +445,8 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       auto applyMergeOnBB = [&](Function &TargetF, BasicBlock *BB,
                                 DominatorTree &TDT, PostDominatorTree &TPDT,
                                 LoopInfo &TLI, GPUDivergenceAnalysis *TGPUDA,
-                                AAResults *TAA, bool IsSandbox) -> bool {
+                                AAResults *TAA, DARMProfileInfo *TProfile,
+                                bool IsSandbox) -> bool {
         if (!BB || BB->getParent() != &TargetF)
           return false;
         if (!Utils::isValidMergeLocation(*BB, TPDT))
@@ -467,7 +469,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
           if (!TryDDGB2B && !MA.isRegionMatchProfitable(I))
             continue;
-          RegionMelder RM(MA, &TTI, TGPUDA, TAA, &TLI);
+          RegionMelder RM(MA, &TTI, TGPUDA, TAA, &TLI, TProfile);
           if (IsSandbox)
             RM.setSandboxDryRun(true, F.getName());
           if (RM.merge(I)) {
@@ -525,6 +527,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
           TreeDPClones++;
           ValueToValueMapTy VMap;
           Function *TmpF = CloneFunction(&F, VMap);
+          DARMProfileInfo TmpProfile = FuncProfile.cloneViaVMap(VMap);
           DenseMap<const BasicBlock *, const BasicBlock *> InvBBMap;
           for (const BasicBlock &OrigBB : F) {
             auto It = VMap.find(&OrigBB);
@@ -561,7 +564,8 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
               TmpGPUDA = std::make_unique<GPUDivergenceAnalysis>(
                   *TmpF, TmpDT, TmpPDT, TmpLI, TTI);
             applyMergeOnBB(*TmpF, TmpBB, TmpDT, TmpPDT, TmpLI,
-                           TmpGPUDA.get(), &TmpAA, /*IsSandbox=*/true);
+                           TmpGPUDA.get(), &TmpAA, &TmpProfile,
+                           /*IsSandbox=*/true);
           }
 
           if (auto *TmpU = dyn_cast_or_null<BasicBlock>(
@@ -595,7 +599,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                   } else {
                     TreeDPReevals++;
                     RegionMelder PostRM(PostMA, &TTI, TmpGPUDA.get(), &TmpAA,
-                                        &TmpLI);
+                                        &TmpLI, &TmpProfile);
                     PostRM.setSandboxDryRun(true, F.getName());
                     for (unsigned I = 0; I < PostMA.regionMatchSize(); ++I) {
                       if (!TryB2B && !PostMA.isRegionMatchProfitable(I))
@@ -639,7 +643,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                            !MA.getRegionMatchExitBlocks(0).second);
             if (MA.hasAnyProfitableMatch() || TryB2B) {
               SigB = buildMatchSig(MA, nullptr);
-              RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI);
+              RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI, &FuncProfile);
               for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
                 if (!TryB2B && !MA.isRegionMatchProfitable(I))
                   continue;
@@ -729,7 +733,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
               GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI,
                                                               TTI);
             if (applyMergeOnBB(F, BB, DT, PDT, LI, GPUDA.get(), AA,
-                               /*IsSandbox=*/false)) {
+                               &FuncProfile, /*IsSandbox=*/false)) {
               TreeMergedAny = true;
               LocalChange = true;
               if (RunMeldingOnce)
@@ -807,7 +811,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             // skip unprofitable melding (unless DDG B2B will evaluate NetGain)
             if (!TryDDGB2B && !MA.isRegionMatchProfitable(I))
               continue;
-            RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI);
+            RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI, &FuncProfile);
             if (RM.merge(I)) {
               LocalChange = true;
               MA.recomputeControlFlowAnalyses();
@@ -866,7 +870,8 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // flattening.
   if (B2BMeldingMode == CFMelderB2BMode::DDG && MainLoopChanged &&
       !RunMeldingOnce) {
-    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging)) {
+    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging,
+                            &FuncProfile)) {
       Changed = true;
       if (!NoSimplifyCFGAfterMelding) {
         if (simplifyFunction(F, TTI)) {
@@ -881,7 +886,8 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
 
   if (B2BMeldingMode == CFMelderB2BMode::DDG && !RunMeldingOnce) {
     if (DDGB2BMelder::flattenDivergentPureDiamonds(F, DT, PDT, LI, TTI,
-                                                   ForceMerging)) {
+                                                   ForceMerging,
+                                                   &FuncProfile)) {
       Changed = true;
       if (!NoSimplifyCFGAfterMelding) {
         if (simplifyFunction(F, TTI)) {

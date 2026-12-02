@@ -35,7 +35,8 @@ public:
   /// Run multi-way melding across function F. Returns true if IR was modified.
   static bool run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                   LoopInfo &LI, const TargetTransformInfo &TTI,
-                  AAResults *AA, bool ForceMerging = false);
+                  AAResults *AA, bool ForceMerging = false,
+                  DARMProfileInfo *Profile = nullptr);
 };
 
 } // namespace llvm

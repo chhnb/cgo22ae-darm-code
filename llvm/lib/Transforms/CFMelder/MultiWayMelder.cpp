@@ -1,10 +1,13 @@
 #include "MultiWayMelder.h"
 #include "CFMelderUtils.h"
+#include "DARMCostModel.h"
+#include "DARMProfile.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/DivergenceAnalysis.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
@@ -825,7 +828,8 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
                                 const GPUDivergenceAnalysis *GPUDA,
                                 bool ForceMerging,
                                 int *CachedHotPeak,
-                                SmallPtrSetImpl<BasicBlock *> &ErasedOut) {
+                                SmallPtrSetImpl<BasicBlock *> &ErasedOut,
+                                DARMProfileInfo *Profile = nullptr) {
   // Skip uniform multi-way branches (no SIMT divergence to save)
   if (!ForceMerging && GPUDA) {
     bool AnyDivergent = false;
@@ -901,6 +905,10 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
     double SumBlockGain = 0.0;
     double ExtraSelectCost = 0.0;
 
+    const DARMCostModel &CM = getDARMCostModel();
+    const bool IsNVPTX =
+        F->getParent() &&
+        Triple(F->getParent()->getTargetTriple()).isNVPTX();
     for (unsigned K = 0; K < M; ++K) {
       BasicBlock *BA = BlocksA[K];
       BasicBlock *BB = RP.MatchedB[K];
@@ -910,6 +918,7 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
         return RP;
       TotalMerged += BP.Cost.NumMerged;
       SumBlockGain += BP.Cost.getNetGain();
+      double NM = BP.Cost.NMergedCount;
 
       // Track merged instruction pairs in this block to avoid overcharging
       // JoinBB PHI selects or branch condition selects on already-unified vals.
@@ -928,8 +937,11 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       if (TermA->isConditional()) {
         Value *CA = TermA->getCondition();
         Value *CB = TermB->getCondition();
-        if (RP.FlipB[K] || (CA != CB && !MergedPairs.count({CA, CB})))
-          ExtraSelectCost += 0.5;
+        double BrSel = 0.0, BrFlip = 0.0;
+        CM.addR2RBranchCondCost(CA, CB, RP.FlipB[K],
+                                MergedPairs.count({CA, CB}) != 0, DL, IsNVPTX,
+                                BrSel, BrFlip);
+        ExtraSelectCost += NM * (BrSel + BrFlip);
       }
 
       bool ExitsToJoin = false;
@@ -949,9 +961,8 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
             Value *VA = PN.getIncomingValue(IdxA);
             Value *VB = PN.getIncomingValue(IdxB);
             if (VA != VB && !MergedPairs.count({VA, VB})) {
-              int Slots =
-                  std::max(1, DDGB2BMelder::getVGPRSlots(PN.getType(), DL));
-              ExtraSelectCost += static_cast<double>(Slots);
+              ExtraSelectCost +=
+                  NM * CM.getSelectCost(VA, VB, DL, IsNVPTX);
             }
           }
         }
@@ -962,8 +973,16 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
 
     if (TotalMerged == 0)
       return RP;
-    // Credit CostSplit2Way once for eliminating one outer 2-way divergent arm.
-    RP.NetGain = SumBlockGain + DDGB2BMelder::getCostSplit2Way() - ExtraSelectCost;
+    // Credit eliminating one outer 2-way divergent arm weighted by actual
+    // wavefront execution counts.
+    double OuterCredit = CM.CostSplit2Way;
+    if (Profile) {
+      DARMPairCounts EC = Profile->getPairCounts(
+          Pat.EntryBB, BlocksA[0], RP.MatchedB[0], /*IsB2B=*/false, 0, 0);
+      OuterCredit = EC.NBoth * CM.CostSplit2Way +
+                    std::max(0.0, EC.NMerged - EC.NBoth) * CM.CostSplit1Way;
+    }
+    RP.NetGain = SumBlockGain + OuterCredit - ExtraSelectCost;
     RP.Valid = (RP.NetGain >= DDGB2BMelder::getMinNetGainThreshold());
     return RP;
   };
@@ -1352,6 +1371,13 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
       return false;
     Melder.markFreshDivergentBlock(NewEntry);
     Melder.markFreshDivergentBlock(NewExit);
+    if (Profile) {
+      Profile->recordMergedBlock(NewEntry, A.EntryBB, B.EntryBB,
+                                 Plan.Cost.NMergedCount);
+      if (NewExit != NewEntry)
+        Profile->recordMergedBlock(NewExit, A.EntryBB, B.EntryBB,
+                                   Plan.Cost.NMergedCount);
+    }
 
     BlocksToEraseLater.push_back(A.EntryBB);
     BlocksToEraseLater.push_back(B.EntryBB);
@@ -1461,6 +1487,13 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
         return false;
       NewExits[K] = ExitK;
       Melder.markFreshDivergentBlock(ExitK);
+      if (Profile) {
+        Profile->recordMergedBlock(NewEntries[K], BA, BB,
+                                   RPlan.BlockPlans[K].Cost.NMergedCount);
+        if (ExitK != NewEntries[K])
+          Profile->recordMergedBlock(ExitK, BA, BB,
+                                     RPlan.BlockPlans[K].Cost.NMergedCount);
+      }
       if (ExitK != NewEntries[K])
         AllClean = false;
 
@@ -1921,7 +1954,8 @@ static bool tryMeldOpaqueTailElseIfPair(
     BasicBlock *B0, DDGB2BMelder &Melder, const DominatorTree &DT,
     const LoopInfo &LI, const GPUDivergenceAnalysis *GPUDA, bool ForceMerging,
     SmallPtrSetImpl<BasicBlock *> &WaveTouchedBBs,
-    SmallPtrSetImpl<BasicBlock *> &VisitedEntries) {
+    SmallPtrSetImpl<BasicBlock *> &VisitedEntries,
+    DARMProfileInfo *Profile = nullptr) {
   auto *Br0 = dyn_cast<BranchInst>(B0->getTerminator());
   if (!Br0 || !Br0->isConditional())
     return false;
@@ -2042,11 +2076,19 @@ static bool tryMeldOpaqueTailElseIfPair(
           }
           B1OutsideDefs.push_back(&DefI);
           if (UsedInArm1) {
-            int Slots = 1;
-            Type *Ty = DefI.getType();
-            if (Ty->isSized())
-              Slots = std::max(1, static_cast<int>((DL.getTypeSizeInBits(Ty) + 31) / 32));
-            BridgePhiCost += DDGB2BMelder::getCostSelectUnit() * Slots;
+            const DARMCostModel &CM = getDARMCostModel();
+            const bool IsNVPTX =
+                F->getParent() &&
+                Triple(F->getParent()->getTargetTriple()).isNVPTX();
+            Value *ZeroOrUndef =
+                (DefI.getType()->isIntOrIntVectorTy() ||
+                 DefI.getType()->isFPOrFPVectorTy() ||
+                 DefI.getType()->isPointerTy())
+                    ? static_cast<Value *>(
+                          Constant::getNullValue(DefI.getType()))
+                    : static_cast<Value *>(UndefValue::get(DefI.getType()));
+            BridgePhiCost +=
+                CM.getSelectCost(ZeroOrUndef, &DefI, DL, IsNVPTX);
           }
         }
       }
@@ -2058,12 +2100,19 @@ static bool tryMeldOpaqueTailElseIfPair(
       // Because DecisionGate retains two outer divergent branches (B0->B1 and
       // DecisionGate->{MergeGate,TailBB}) rather than eliminating one, subtract
       // back the canonical-diamond outer branch credit plus the i1 TakePhi and
-      // any Arm1 bridge PHI slots introduced at DecisionGate.
+      // any Arm1 bridge PHI slots introduced at DecisionGate, scaled by
+      // NMergedCount.
       auto *DummyCond = ConstantInt::getTrue(Type::getInt1Ty(Ctx));
       B2BPlan Plan = Melder.planBlockPair(Arm0, Arm1, B0, DummyCond, JoinBB);
-      double GateOverhead = DDGB2BMelder::getCostSplit2Way() +
-                            0.5 * DDGB2BMelder::getCostSelectUnit() +
-                            BridgePhiCost;
+      const DARMCostModel &CM = getDARMCostModel();
+      const bool IsNVPTX =
+          F->getParent() &&
+          Triple(F->getParent()->getTargetTriple()).isNVPTX();
+      double TakePhiUnit = CM.getSelectCost(
+          ConstantInt::getTrue(Ctx), Br1->getCondition(), DL, IsNVPTX);
+      double GateOverhead = Plan.Cost.OuterBranchCredit +
+                            Plan.Cost.NMergedCount *
+                                (TakePhiUnit + BridgePhiCost);
       double EffectiveNetGain = Plan.Cost.getNetGain() - GateOverhead;
       if (!ForceMerging &&
           (!Plan.isProfitable() || Plan.Cost.NumMerged == 0 ||
@@ -2165,6 +2214,13 @@ static bool tryMeldOpaqueTailElseIfPair(
                                                 JoinBB, MapL, MapR, ExitBB);
       assert(Emitted && "emitMergedBlockBody failed for opaque-tail else-if!");
       (void)Emitted;
+      if (Profile) {
+        Profile->recordMergedBlock(MergeGate, Arm0, Arm1,
+                                   Plan.Cost.NMergedCount);
+        if (ExitBB && ExitBB != MergeGate)
+          Profile->recordMergedBlock(ExitBB, Arm0, Arm1,
+                                     Plan.Cost.NMergedCount);
+      }
 
       // Update JoinBB PHIs to select between Arm0 and Arm1 incoming values.
       IRBuilder<> ExitBld(ExitBB);
@@ -2218,7 +2274,8 @@ static bool tryMeldOpaqueTailElseIfPair(
 
 bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                          LoopInfo &LI, const TargetTransformInfo &TTI,
-                         AAResults *AA, bool ForceMerging) {
+                         AAResults *AA, bool ForceMerging,
+                         DARMProfileInfo *Profile) {
   if (MultiWayMode == MultiWayOrderMode::Off)
     return false;
 
@@ -2234,6 +2291,7 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
 
     DDGB2BMelder Melder(&TTI, GPUDA.get(), AA, &DT, &LI);
+    Melder.setProfile(Profile);
     int RoundHotPeak = -1;
 
     // Collect post-order snapshot so inner multi-way patterns fold before outer.
@@ -2255,7 +2313,7 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       if (!Found) {
         if (tryMeldOpaqueTailElseIfPair(BB, Melder, DT, LI, GPUDA.get(),
                                         ForceMerging, WaveTouchedBBs,
-                                        VisitedEntries)) {
+                                        VisitedEntries, Profile)) {
           AnyChanged = true;
           LocalChanged = true;
         }
@@ -2302,7 +2360,7 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       VisitedEntries.insert(BB);
       SmallPtrSet<BasicBlock *, 32> ErasedBBs;
       if (meldMultiWayPattern(Pat, Melder, DT, LI, GPUDA.get(), ForceMerging,
-                              &RoundHotPeak, ErasedBBs)) {
+                              &RoundHotPeak, ErasedBBs, Profile)) {
         for (BasicBlock *TB : PatFootprint)
           WaveTouchedBBs.insert(TB);
         for (BasicBlock *Dead : ErasedBBs) {

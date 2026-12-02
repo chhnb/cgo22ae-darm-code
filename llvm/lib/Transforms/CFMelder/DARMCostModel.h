@@ -115,6 +115,7 @@ struct SelectSigmaTable {
 ///                             eliminated (canonical diamond B2B, R2R, B2R)
 struct DARMCostTerms {
   double MergedBenefit = 0.0;
+  double SpecCost = 0.0;
   double SelectCost = 0.0;
   double GuardSegmentCost = 0.0;
   double FlipXorCost = 0.0;
@@ -122,6 +123,7 @@ struct DARMCostTerms {
 
   void addScaled(const DARMCostTerms &Other, double Scale) {
     MergedBenefit += Scale * Other.MergedBenefit;
+    SpecCost += Scale * Other.SpecCost;
     SelectCost += Scale * Other.SelectCost;
     GuardSegmentCost += Scale * Other.GuardSegmentCost;
     FlipXorCost += Scale * Other.FlipXorCost;
@@ -160,11 +162,11 @@ struct DARMCostModel {
   unsigned LagrangianMaxIters = 50;     // Max Polyak subgradient iterations in LagFlow solver
 
   /// Single canonical objective function shared by Stage-1 ILP, Stage-2 B2B,
-  /// and Region-level B2B/R2R/B2R evaluation:
-  ///   MergedBenefit - SelectCost - GuardSegmentCost - FlipXorCost
+  /// and Region-level B2B/R2R/B2R evaluation (in dynamic wavefront-count units):
+  ///   MergedBenefit - SpecCost - SelectCost - GuardSegmentCost - FlipXorCost
   ///   + EliminatedBranchCredit
   double evaluate(const DARMCostTerms &T) const {
-    return T.MergedBenefit - T.SelectCost - T.GuardSegmentCost -
+    return T.MergedBenefit - T.SpecCost - T.SelectCost - T.GuardSegmentCost -
            T.FlipXorCost + T.EliminatedBranchCredit;
   }
 
@@ -175,9 +177,6 @@ struct DARMCostModel {
       return Gain > 1e-9;
     return Gain >= MinNetGainThreshold;
   }
-
-  /// Single canonical loop-depth multiplier shared across B2B, R2R, and B2R.
-  double getLoopWeight(const BasicBlock *BB, const LoopInfo *LI) const;
 
   /// Empirical scratch-load cost for B2R predicated RMW (`rr.redun.load`).
   double getSafeRMWLoadCost(Type *ValTy, const DataLayout &DL,

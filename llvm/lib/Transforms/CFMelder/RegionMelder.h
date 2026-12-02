@@ -46,6 +46,7 @@ private:
   const GPUDivergenceAnalysis *GPUDA = nullptr;
   AAResults *AA = nullptr;
   const LoopInfo *LI = nullptr;
+  DARMProfileInfo *Profile = nullptr;
   bool SandboxDryRun = false;
   std::string HashFnNameOverride;
 
@@ -161,8 +162,10 @@ private:
 public:
   RegionMelder(RegionAnalyzer &MA, const TargetTransformInfo *TTI = nullptr,
                const GPUDivergenceAnalysis *GPUDA = nullptr,
-               AAResults *AA = nullptr, const LoopInfo *LI = nullptr)
-      : MA(MA), TTI(TTI), GPUDA(GPUDA), AA(AA), LI(LI) {}
+               AAResults *AA = nullptr, const LoopInfo *LI = nullptr,
+               DARMProfileInfo *Profile = nullptr)
+      : MA(MA), TTI(TTI), GPUDA(GPUDA), AA(AA), LI(LI), Profile(Profile) {}
+  void setProfile(DARMProfileInfo *P) { Profile = P; }
   // Enable silent sandbox mode (suppresses audit logs, JSON dumps, and stats;
   // OrigFnName keeps ILP plan hash lookups identical on cloned functions).
   void setSandboxDryRun(bool S, StringRef OrigFnName = "") {

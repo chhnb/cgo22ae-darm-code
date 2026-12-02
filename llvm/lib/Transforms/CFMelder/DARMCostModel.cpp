@@ -214,17 +214,6 @@ double DARMCostModel::getSelectCost(const Value *A, const Value *B,
   return Slots * Tbl.PerDiffering32bWord * CostSelectUnit;
 }
 
-double DARMCostModel::getLoopWeight(const BasicBlock *BB,
-                                    const LoopInfo *LI) const {
-  if (!BB || !LI)
-    return 1.0;
-  // Single canonical loop-depth multiplier shared across B2B, R2R, and B2R.
-  // U1c ablation across all 33 configs showed 0/33 IR diffs between 1+depth,
-  // 1+2*depth, and constant trip-count estimates; 1+depth removes the
-  // arbitrary 2x factor cleanly.
-  return 1.0 + static_cast<double>(LI->getLoopDepth(BB));
-}
-
 double DARMCostModel::getSafeRMWLoadCost(Type *ValTy, const DataLayout &DL,
                                          bool IsNVPTX) const {
   int Slots = std::max(1, getTypeVGPRSlots(ValTy, DL));

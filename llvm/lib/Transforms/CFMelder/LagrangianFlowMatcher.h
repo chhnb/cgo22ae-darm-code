@@ -236,6 +236,15 @@ struct Stage1Instance {
   // are not both internal matched-candidate instructions (included directly in
   // the unified objective so Stage-1 ObjFull === Stage-2 NetGain).
   double UnmodeledExitSel = 0.0;
+  // Normalized baseline speculation cost when no speculable instructions are
+  // merged: sum_{u in SpecL} SpecLMult * W_u + sum_{v in SpecR} SpecRMult * W_v.
+  // Merging (u, v) avoids speculating u and v, so Cand.B includes
+  // SpecLMult * W_u + SpecRMult * W_v; subtracting BaseSpecCost yields the exact
+  // net objective MergedBenefit - SpecCost with zero new ILP vars/constraints.
+  double BaseSpecCost = 0.0;
+  // Dynamic wavefront execution count n_merged of the merged block (used to
+  // rescale the normalized ILP objective back to wavefront-count units).
+  double NMergedScale = 1.0;
 };
 
 struct Stage1LagConfig {
@@ -1552,10 +1561,12 @@ computeStage1StructuralHash(const Stage1Instance &Inst, bool IsCanonicalDiamond,
     fnvU32(C.U);
     fnvU32(C.V);
     fnvU32(C.O);
+    fnvU32(static_cast<uint32_t>(std::llround(C.B * 10000.0)));
     fnvU32(static_cast<uint32_t>(C.Reqs.size()));
     for (unsigned RIdx : C.Reqs)
       fnvU32(RIdx);
   }
+  fnvU32(static_cast<uint32_t>(std::llround(Inst.BaseSpecCost * 10000.0)));
   fnvU32(static_cast<uint32_t>(Inst.Selects.size()));
   for (const auto &S : Inst.Selects) {
     fnvU32(static_cast<uint32_t>(std::llround(S.Sigma * 100.0)));
@@ -1637,10 +1648,11 @@ template <typename BlockDDGT, typename CanMatchFn, typename IsCommFn,
 darm_stage1::Stage1Instance buildStage1Instance(
     const BasicBlock *LeftBB, const BasicBlock *RightBB, const BlockDDGT &DDGL,
     const BlockDDGT &DDGR, const DenseSet<PairKey> &MergePhiSeedSet,
-    const DenseSet<ValPair> &FreeExtSelects, double SpecAlpha,
-    CanMatchFn &&canMatch, IsCommFn &&isComm2Op, InstBenFn &&getInstBen,
-    CoalesceFn &&getCoalesce, IsSpecFn &&canSpec,
-    SelectCostFn &&getSelectCost, unsigned *OutCompatPairCount = nullptr) {
+    const DenseSet<ValPair> &FreeExtSelects, double MergeMult,
+    double SpecLMult, double SpecRMult, CanMatchFn &&canMatch,
+    IsCommFn &&isComm2Op, InstBenFn &&getInstBen, CoalesceFn &&getCoalesce,
+    IsSpecFn &&canSpec, SelectCostFn &&getSelectCost,
+    unsigned *OutCompatPairCount = nullptr) {
   darm_stage1::Stage1Instance Inst;
   const unsigned NL = DDGL.Insts.size();
   const unsigned NR = DDGR.Insts.size();
@@ -1670,10 +1682,20 @@ darm_stage1::Stage1Instance buildStage1Instance(
   Inst.NR = NR;
   Inst.NonSpecL.resize(NL, 0);
   Inst.NonSpecR.resize(NR, 0);
-  for (unsigned U = 0; U < NL; ++U)
-    Inst.NonSpecL[U] = canSpec(DDGL.Insts[U]) ? 0 : 1;
-  for (unsigned V = 0; V < NR; ++V)
-    Inst.NonSpecR[V] = canSpec(DDGR.Insts[V]) ? 0 : 1;
+  double BaseSpec = 0.0;
+  for (unsigned U = 0; U < NL; ++U) {
+    bool S = canSpec(DDGL.Insts[U]);
+    Inst.NonSpecL[U] = S ? 0 : 1;
+    if (S && SpecLMult > 0.0)
+      BaseSpec += SpecLMult * getInstBen(DDGL.Insts[U]);
+  }
+  for (unsigned V = 0; V < NR; ++V) {
+    bool S = canSpec(DDGR.Insts[V]);
+    Inst.NonSpecR[V] = S ? 0 : 1;
+    if (S && SpecRMult > 0.0)
+      BaseSpec += SpecRMult * getInstBen(DDGR.Insts[V]);
+  }
+  Inst.BaseSpecCost = BaseSpec;
 
   for (unsigned U = 0; U < NL; ++U)
     for (unsigned S : DDGL.Succs[U])
@@ -1738,9 +1760,9 @@ darm_stage1::Stage1Instance buildStage1Instance(
     bool SpecU = canSpec(IU), SpecV = canSpec(IV);
     double PosPen =
         1e-4 * std::abs(double(U) / double(NL) - double(V) / double(NR));
-    double BaseB = std::min(Wu, Wv) + getCoalesce(IU, IV) +
-                   SpecAlpha * ((SpecU ? Wu : 0.0) + (SpecV ? Wv : 0.0)) -
-                   PosPen;
+    double BaseB = MergeMult * (std::min(Wu, Wv) + getCoalesce(IU, IV)) +
+                   (SpecU ? SpecLMult * Wu : 0.0) +
+                   (SpecV ? SpecRMult * Wv : 0.0) - PosPen;
     unsigned MaxO = (isComm2Op(IU) && IU->getNumOperands() == 2) ? 2 : 1;
     for (unsigned O = 0; O < MaxO; ++O) {
       darm_stage1::Stage1Cand C;
@@ -1825,9 +1847,10 @@ Stage1MatchResult solveLagrangianFlow(
     SelectCostFn &&getSelectCost, bool *OutFeasible = nullptr) {
   auto Inst = buildStage1Instance(
       LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
-      Cfg.SpecAlpha, std::forward<CanMatchFn>(canMatch),
-      std::forward<IsCommFn>(isComm2Op), std::forward<InstBenFn>(getInstBen),
-      std::forward<CoalesceFn>(getCoalesce), std::forward<IsSpecFn>(canSpec),
+      /*MergeMult=*/1.0, Cfg.SpecAlpha, Cfg.SpecAlpha,
+      std::forward<CanMatchFn>(canMatch), std::forward<IsCommFn>(isComm2Op),
+      std::forward<InstBenFn>(getInstBen), std::forward<CoalesceFn>(getCoalesce),
+      std::forward<IsSpecFn>(canSpec),
       std::forward<SelectCostFn>(getSelectCost));
   return solveLagrangianFlowOnInstance(Inst, Cfg, OutFeasible);
 }

@@ -2,6 +2,7 @@
 #define LLVM_LIB_TRANSFORMS_DDG_B2B_MELDER_H
 
 #include "DARMCostModel.h"
+#include "DARMProfile.h"
 #include "SeqAlignmentUtils.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
@@ -49,15 +50,19 @@ struct B2BCostBreakdown {
   unsigned NumSelects = 0;
   unsigned NumCommutativeSwaps = 0;
   bool IsCanonicalDiamond = false;
+  double NMergedCount = 1.0;       // Dynamic wavefront count of merged block
+  double OuterBranchCredit = 0.0;  // Eliminated outer branch dynamic cost
+  double GuardedSpecSaving = 0.0;  // Spec cost saved by ops placed in BRANCH
 
   DARMCostTerms toCostTerms() const {
     const DARMCostModel &CM = getDARMCostModel();
     DARMCostTerms T;
     T.MergedBenefit = DivBenefit;
+    T.SpecCost = SpecCost;
     T.SelectCost = SelectCost;
-    T.GuardSegmentCost =
-        NumBranch1Way * CM.CostSplit1Way + NumBranch2Way * CM.CostSplit2Way;
-    T.EliminatedBranchCredit = IsCanonicalDiamond ? CM.CostSplit2Way : 0.0;
+    T.GuardSegmentCost = NMergedCount * (NumBranch1Way * CM.CostSplit1Way +
+                                         NumBranch2Way * CM.CostSplit2Way);
+    T.EliminatedBranchCredit = IsCanonicalDiamond ? OuterBranchCredit : 0.0;
     return T;
   }
 
@@ -207,7 +212,9 @@ public:
   /// when DivergentBB is part of a multi-way dispatch tree.
   B2BPlan planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                         BasicBlock *DivergentBB, Value *DivergentCond,
-                        BasicBlock *ExplicitMergeBB = nullptr);
+                        BasicBlock *ExplicitMergeBB = nullptr,
+                        unsigned NestedDepthL = 0,
+                        unsigned NestedDepthR = 0);
 
   /// Fast mathematically admissible upper bound on B2B `DivBenefit` for exact
   /// branch-and-bound pruning during B2R Match-block enumeration (never prunes
@@ -299,7 +306,11 @@ public:
   static bool flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
                                            PostDominatorTree &PDT, LoopInfo &LI,
                                            const TargetTransformInfo &TTI,
-                                           bool ForceMerging);
+                                           bool ForceMerging,
+                                           DARMProfileInfo *Profile = nullptr);
+
+  /// Attach dynamic wavefront profile info (owned by CFMelder pass).
+  void setProfile(const DARMProfileInfo *P) { Profile = P; }
 
   /// Suppress audit logging & JSON dumping during dry-run Tree DP scoring.
   /// Optional OrigFnName preserves FNV-1a plan lookup on cloned sandbox functions.
@@ -318,6 +329,7 @@ private:
   AAResults *AA;
   const DominatorTree *DT;
   const LoopInfo *LI;
+  const DARMProfileInfo *Profile = nullptr;
   bool SilentDryRun = false;
   std::string HashFnNameOverride;
   SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;

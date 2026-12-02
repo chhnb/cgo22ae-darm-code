@@ -57,6 +57,7 @@ AlignedSeq<Value *> RegionMelder::getAlignmentOfBlocks(BasicBlock *LeftBb,
                                                        BasicBlock *RightBb) {
   if (B2BMeldingMode == CFMelderB2BMode::DDG) {
     DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
+    Melder.setProfile(Profile);
     if (SandboxDryRun)
       Melder.setSilentDryRun(true, HashFnNameOverride);
     B2BPlan Plan = Melder.planBlockPair(LeftBb, RightBb, MA.getDivergentBlock(),
@@ -170,6 +171,12 @@ void RegionMelder::cloneInstructions() {
         // update label map
         LeftBbToMergedBb[LeftBb] = NewBb;
         RightBbToMergedBb[RightBb] = NewBb;
+        if (Profile && Profile->hasProfile()) {
+          DARMPairCounts PC = Profile->getPairCounts(
+              MA.getDivergentBlock(), LeftBb, RightBb,
+              /*IsB2B=*/(LeftBb == EntryBlockL && RightBb == EntryBlockR));
+          Profile->recordMergedBlock(NewBb, LeftBb, RightBb, PC.NMerged);
+        }
 
         for (auto &I : *dyn_cast<BasicBlock>(LEntry)) {
           if (isa<PHINode>(&I)) {
@@ -844,8 +851,43 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
   }
 
   DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
+  Melder.setProfile(Profile);
   if (SilentDryRun)
     Melder.setSilentDryRun(true, HashFnNameOverride);
+
+  // Helper: compute nesting depth of block BB inside region starting at Entry
+  // (number of dominating conditional branches strictly between DivBB and BB,
+  // used only in profile-free mode to scale nested B2R/R2R reach probability).
+  auto getNestingDepth = [&](BasicBlock *BB, BasicBlock *DivBB) -> unsigned {
+    if (!BB || !DivBB || BB == DivBB || !MA.getDT())
+      return 0;
+    unsigned Depth = 0;
+    DomTreeNode *N = MA.getDT()->getNode(BB);
+    DomTreeNode *DivN = MA.getDT()->getNode(DivBB);
+    if (!N || !DivN)
+      return 0;
+    N = N->getIDom();
+    while (N && N != DivN) {
+      if (BasicBlock *DomBB = N->getBlock())
+        if (auto *BI = dyn_cast<BranchInst>(DomBB->getTerminator()))
+          if (BI->isConditional())
+            ++Depth;
+      N = N->getIDom();
+    }
+    return Depth;
+  };
+
+  auto getOuterBranchCredit = [&]() -> std::pair<double, double> {
+    double NBr = 1.0, NBrBoth = getDARMDefaultDivProb();
+    if (Profile) {
+      auto P = Profile->getOuterBranchCounts(MA.getDivergentBlock());
+      NBr = P.first;
+      NBrBoth = P.second;
+    }
+    double Credit = NBrBoth * CM.CostSplit2Way +
+                    std::max(0.0, NBr - NBrBoth) * CM.CostSplit1Way;
+    return {NBr, Credit};
+  };
 
   // 1) Pure single-BB (B2B) without region-side candidate enumeration
   if (!MA.hasB2RCandidates() && !MA.requireRegionReplication() &&
@@ -859,17 +901,16 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
              << Plan.Cost.getNetGain() << ")\n";
       return false;
     }
-    DARMCostTerms Terms;
-    Terms.addScaled(Plan.Cost.toCostTerms(),
-                    CM.getLoopWeight(EntryBlocks.first, LI));
-    OutGain = CM.evaluate(Terms);
+    // U2b: dynamic wavefront counts already capture loop frequency; loop weight
+    // 1+depth is deleted.
+    OutGain = CM.evaluate(Plan.Cost.toCostTerms());
     if (OutB2BPlan)
       *OutB2BPlan = std::move(Plan);
     return CM.isProfitableGain(OutGain);
   }
 
   // 2) Region-to-Region (R2R) with exact flip-orientation enumeration & unified
-  //    DARMCostModel::evaluate()
+  //    DARMCostModel::evaluate() priced by per-pair dynamic wavefront counts
   if (EnableRegionNetGainGate && !MA.requireRegionReplication() &&
       ExitBlocks.first && ExitBlocks.second) {
     const auto &CandIsos = MA.getCandidateIsomorphisms(Index);
@@ -887,12 +928,17 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       auto It = PairPlanCache.find({BL, BR});
       if (It != PairPlanCache.end())
         return It->second;
+      unsigned DL_ = getNestingDepth(BL, MA.getDivergentBlock());
+      unsigned DR_ = getNestingDepth(BR, MA.getDivergentBlock());
       B2BPlan P = Melder.planBlockPair(BL, BR, MA.getDivergentBlock(),
-                                       MA.getDivergentCondition());
+                                       MA.getDivergentCondition(),
+                                       /*ExplicitMergeBB=*/nullptr, DL_, DR_);
       return PairPlanCache.try_emplace({BL, BR}, std::move(P)).first->second;
     };
 
-    double DivLoopW = CM.getLoopWeight(MA.getDivergentBlock(), LI);
+    auto OuterBr = getOuterBranchCredit();
+    double OuterNBr = OuterBr.first;
+    double OuterCredit = OuterBr.second;
     bool ExitMismatch =
         (ExitBlocks.first->getTerminator()->getNumSuccessors() > 1 ||
          ExitBlocks.second->getTerminator()->getNumSuccessors() > 1 ||
@@ -906,8 +952,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
     for (unsigned IsoIdx = 0; IsoIdx < IsoList->size(); ++IsoIdx) {
       const RegionIsomorphism &Iso = (*IsoList)[IsoIdx];
       DARMCostTerms R2RTerms;
-      R2RTerms.EliminatedBranchCredit = DivLoopW * CM.CostSplit2Way;
-      double SubPlanNetSum = 0.0;
+      R2RTerms.EliminatedBranchCredit = OuterCredit;
       unsigned TotalMerged = 0;
       unsigned TotalSplits = 0;
 
@@ -916,18 +961,28 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         BasicBlock *BR = KV.second;
         if (BL == ExitBlocks.first && BR == ExitBlocks.second)
           continue;
-        double LoopW = CM.getLoopWeight(BL, LI);
+        unsigned DL_ = getNestingDepth(BL, MA.getDivergentBlock());
+        unsigned DR_ = getNestingDepth(BR, MA.getDivergentBlock());
+        bool IsEntryPair = (BL == EntryBlocks.first && BR == EntryBlocks.second);
+        DARMPairCounts PairC =
+            Profile ? Profile->getPairCounts(MA.getDivergentBlock(), BL, BR,
+                                             IsEntryPair, DL_, DR_)
+                    : DARMPairCounts::fromDefaultProb(
+                          getDARMDefaultDivProb(),
+                          std::pow(0.5 * (1.0 + getDARMDefaultDivProb()),
+                                   static_cast<double>(DL_)),
+                          std::pow(0.5 * (1.0 + getDARMDefaultDivProb()),
+                                   static_cast<double>(DR_)));
         const B2BPlan *SubPlanPtr = nullptr;
         if (BL->size() > 1 || BR->size() > 1) {
           SubPlanPtr = &getSubPlan(BL, BR);
-          R2RTerms.addScaled(SubPlanPtr->Cost.toCostTerms(), LoopW);
-          SubPlanNetSum += LoopW * SubPlanPtr->Cost.getNetGain();
+          R2RTerms.addScaled(SubPlanPtr->Cost.toCostTerms(), 1.0);
           TotalMerged += SubPlanPtr->Cost.NumMerged;
           TotalSplits +=
               SubPlanPtr->Cost.NumBranch1Way + SubPlanPtr->Cost.NumBranch2Way;
         }
         // Account for internal conditional branch r2r.cond.sel & r2r.flip.cond
-        // emitted by setOperendsForBr (U1c item 1).
+        // emitted by setOperendsForBr, scaled by this pair's n_merged.
         auto *LBr = dyn_cast<BranchInst>(BL->getTerminator());
         auto *RBr = dyn_cast<BranchInst>(BR->getTerminator());
         if (LBr && RBr && LBr->isConditional() && RBr->isConditional()) {
@@ -947,18 +1002,16 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
           bool IsFlipped = Iso.FlippedLeftBranches.count(BL) > 0;
           CM.addR2RBranchCondCost(LCond, RCond, IsFlipped, CondsMerged, DL,
                                   IsNVPTX, BrSel, BrFlip);
-          R2RTerms.SelectCost += LoopW * BrSel;
-          R2RTerms.FlipXorCost += LoopW * BrFlip;
+          R2RTerms.SelectCost += PairC.NMerged * BrSel;
+          R2RTerms.FlipXorCost += PairC.NMerged * BrFlip;
         }
       }
       // Exit mismatch generates a real 2-way divergent branch + 2 split blocks
-      // in splitExitTerminators -> cost kappa2 (U1c item 2, replaces -3.0).
+      // in splitExitTerminators -> cost OuterNBr * kappa2.
       if (ExitMismatch)
-        R2RTerms.GuardSegmentCost += DivLoopW * CM.CostSplit2Way;
+        R2RTerms.GuardSegmentCost += OuterNBr * CM.CostSplit2Way;
 
       double Gain = CM.evaluate(R2RTerms);
-      // U1c ablation deleted legacy TotalSplits>=2 && SubPlanNetSum<=0 gate
-      // (0/33 IR diffs across all benchmarks).
       if (TotalMerged > 0 && CM.isProfitableGain(Gain) &&
           Gain > BestGain + 1e-9) {
         BestIsoIdx = static_cast<int>(IsoIdx);
@@ -995,8 +1048,9 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
     return true;
   }
 
-  // 3) BB-to-Region (B2R) with exact Match-block enumeration, admissible
-  //    upper-bound pruning, and empirical gfx906 RepCost via evaluate()
+  // 3) BB-to-Region (B2R) with exact Match-block enumeration, per-match-block
+  //    dynamic wavefront counts (using MatchBB's counts, NOT outer branch),
+  //    and unified DARMCostModel::evaluate()
   if (EnableRegionNetGainGate &&
       (MA.requireRegionReplication() || MA.hasB2RCandidates())) {
     BasicBlock *LeftPathEntry =
@@ -1034,7 +1088,8 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
     if (!ExpandedBlock || ExpandedBlock->size() <= 1)
       return false;
 
-    double DivLoopW = CM.getLoopWeight(MA.getDivergentBlock(), LI);
+    auto OuterBr = getOuterBranchCredit();
+    double OuterCredit = OuterBr.second;
     Value *ConstTrue = ConstantInt::getTrue(Type::getInt1Ty(ParentFn->getContext()));
     Instruction *DivTerm = MA.getDivergentBlock()->getTerminator();
 
@@ -1055,6 +1110,18 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         continue;
       }
 
+      unsigned DepthL = getNestingDepth(Left, MA.getDivergentBlock());
+      unsigned DepthR = getNestingDepth(Right, MA.getDivergentBlock());
+      DARMPairCounts MatchC =
+          Profile ? Profile->getPairCounts(MA.getDivergentBlock(), Left, Right,
+                                           /*IsB2B=*/false, DepthL, DepthR)
+                  : DARMPairCounts::fromDefaultProb(
+                        getDARMDefaultDivProb(),
+                        std::pow(0.5 * (1.0 + getDARMDefaultDivProb()),
+                                 static_cast<double>(DepthL)),
+                        std::pow(0.5 * (1.0 + getDARMDefaultDivProb()),
+                                 static_cast<double>(DepthR)));
+
       bool NeedsRep = !MA.getPDT()->dominates(Cand, OtherPathEntry);
       double RepSelectCost = 0.0;
       double RepGuardCost = 0.0;
@@ -1067,16 +1134,18 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         auto ActiveBlocks =
             RegionReplicator::computeExpandedReachableBlocks(RToRep, Cand);
         for (BasicBlock *BB : ActiveBlocks) {
-          double BBW = CM.getLoopWeight(BB, LI);
-          // ExtraBlocks deleted: empirically +0 ISA on gfx906 (empty replicated
-          // blocks emit zero instructions after opt -O3 + llc -O3).
-          // ExtraCondBr: inner branch already existed in RToRep; adding
-          // `select i1 %div, const, %ic` costs sigma(i1, var, const) = 1.0.
+          double BBExec = MatchC.NMerged;
+          if (Profile && Profile->hasProfile()) {
+            double OrigN = Profile->getBBCount(BB, 0.0);
+            bool OnPathToCand =
+                (BB == OtherPathEntry || MA.getDT()->dominates(BB, Cand));
+            BBExec = OnPathToCand ? std::max(OrigN, MatchC.NMerged) : OrigN;
+          }
           if (auto *BI = dyn_cast<BranchInst>(BB->getTerminator()))
             if (BI->isConditional())
               RepSelectCost +=
-                  BBW * CM.getSelectCost(BI->getCondition(), ConstTrue, DL,
-                                         IsNVPTX);
+                  BBExec * CM.getSelectCost(BI->getCondition(), ConstTrue, DL,
+                                            IsNVPTX);
           bool HasGuardedSideEffect = false;
           for (Instruction &I : *BB) {
             if (I.isTerminator() || isa<PHINode>(&I))
@@ -1084,14 +1153,12 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
             if (auto *SI = dyn_cast<StoreInst>(&I)) {
               if (RegionReplicator::isSafeForPredicatedRMW(SI, MA.getDT(),
                                                            DivTerm)) {
-                // Empirical gfx906 RMW cost: rr.redun.load (3.0/word) +
-                // rr.store.sel sigma (1.0/word) = 4.0 (i32) / 8.0 (i64).
                 RepSelectCost +=
-                    BBW * CM.getSafeRMWSelectCost(SI->getValueOperand(), DL,
-                                                  IsNVPTX);
+                    BBExec * CM.getSafeRMWSelectCost(SI->getValueOperand(), DL,
+                                                     IsNVPTX);
                 RepGuardCost +=
-                    BBW * CM.getSafeRMWLoadCost(SI->getValueOperand()->getType(),
-                                                DL, IsNVPTX);
+                    BBExec * CM.getSafeRMWLoadCost(
+                                 SI->getValueOperand()->getType(), DL, IsNVPTX);
               } else {
                 HasGuardedSideEffect = true;
               }
@@ -1100,17 +1167,14 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
             }
           }
           if (HasGuardedSideEffect)
-            RepGuardCost += BBW * CM.CostSplit1Way; // GuardedBBs = kappa1
+            RepGuardCost += BBExec * CM.CostSplit1Way; // GuardedBBs = kappa1
         }
       }
 
-      double MatchLoopW = CM.getLoopWeight(Cand, LI);
-      // Exact admissible upper-bound prune (never prunes any candidate whose
-      // true ILP evaluate() could beat current BestGain or threshold).
+      // Admissible upper-bound prune using Match block's n_both!
       double MaxDivBen = Melder.estimateBlockPairBenefitUpperBound(Left, Right);
-      double UB = MatchLoopW * MaxDivBen +
-                  (NeedsRep ? (DivLoopW * CM.CostSplit2Way - RepSelectCost -
-                               RepGuardCost)
+      double UB = MatchC.NBoth * MaxDivBen +
+                  (NeedsRep ? (OuterCredit - RepSelectCost - RepGuardCost)
                             : 0.0);
       bool PruneByThresh = (CM.MinNetGainThreshold > 0.0)
                                ? (UB < CM.MinNetGainThreshold - 1e-9)
@@ -1123,15 +1187,16 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
 
       ++NumEvaluated;
       B2BPlan Plan = Melder.planBlockPair(Left, Right, MA.getDivergentBlock(),
-                                          MA.getDivergentCondition());
+                                          MA.getDivergentCondition(),
+                                          /*ExplicitMergeBB=*/nullptr, DepthL,
+                                          DepthR);
       DARMCostTerms B2RTerms;
-      B2RTerms.addScaled(Plan.Cost.toCostTerms(), MatchLoopW);
+      B2RTerms.addScaled(Plan.Cost.toCostTerms(), 1.0);
       if (NeedsRep) {
-        B2RTerms.EliminatedBranchCredit += DivLoopW * CM.CostSplit2Way;
+        B2RTerms.EliminatedBranchCredit += OuterCredit;
         B2RTerms.SelectCost += RepSelectCost;
         B2RTerms.GuardSegmentCost += RepGuardCost;
       }
-      // Note: double-charged `- Split1W * TotalSplits` deleted (KNOWN_ISSUES #1).
       double Gain = CM.evaluate(B2RTerms);
       unsigned TotalSplits = Plan.Cost.NumBranch1Way + Plan.Cost.NumBranch2Way;
       if (Plan.Cost.NumMerged > 0 && CM.isProfitableGain(Gain) &&
@@ -1224,11 +1289,19 @@ bool RegionMelder::merge(unsigned Index) {
         EntryBlockR = EntryBlocks.second;
         if (B2BPlanOut.IsCanonicalDiamond && !DisableMelding) {
           DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
+          Melder.setProfile(Profile);
           if (SandboxDryRun)
             Melder.setSilentDryRun(true, HashFnNameOverride);
           INFO << "DDG-B2B committing canonical diamond merge (NetGain="
                << B2BPlanOut.Cost.getNetGain() << ")\n";
           if (Melder.emitCanonicalDiamond(B2BPlanOut)) {
+            if (Profile && Profile->hasProfile()) {
+              BasicBlock *NewShared =
+                  MA.getDivergentBlock()->getUniqueSuccessor();
+              if (NewShared)
+                Profile->recordMergedBlock(NewShared, EntryBlockL, EntryBlockR,
+                                           B2BPlanOut.Cost.NMergedCount);
+            }
             if (!SandboxDryRun) {
               BBToBBMeldings++;
               NumMeldings++;
