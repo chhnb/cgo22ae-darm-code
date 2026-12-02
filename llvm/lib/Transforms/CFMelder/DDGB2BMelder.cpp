@@ -15,6 +15,8 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Format.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include <algorithm>
 #include <cmath>
@@ -160,6 +162,11 @@ static cl::opt<bool> AuditExactQAPOracle(
 static cl::opt<std::string> ExternalILPSolver(
     "darm-ilp-solver", cl::init(""), cl::Hidden,
     cl::desc("Path to external exact Stage-1 MILP solver command (offline eval)"));
+
+static cl::opt<std::string> ILPPlanDir(
+    "darm-ilp-plan", cl::init(""), cl::Hidden,
+    cl::desc("Directory of precomputed full ILP plan JSONs (<hash16>.json); "
+             "emit directly by ILP (u,v,o,g,h) without Stage-2 heuristic scheduling"));
 
 static cl::opt<double> ILPSpecAlpha(
     "darm-ilp-spec-alpha", cl::init(0.0), cl::Hidden,
@@ -1257,10 +1264,26 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   // Stage 1: Global B2B Matching — External Exact MILP (offline oracle),
   //          Dual-Flow (Alignment + Directed Dinic s-t Min-Cut), or
   //          Acyclic-QAP (Frank-Wolfe / Exact B&B Oracle).
+  struct DirectILPPlan {
+    bool Valid = false;
+    std::string HashHex;
+    std::string Status;
+    double ObjFull = 0.0;
+    double ExitConst = 0.0;
+    double UnmodeledExitSel = 0.0;
+    unsigned PlanH = 0;
+    SmallVector<std::string, 8> PlanSegKinds;
+    DenseMap<PairKey, bool> PairSwap;
+    SmallVector<uint8_t, 64> GL, GR;
+    SmallVector<unsigned, 64> HL, HR;
+  };
+  DirectILPPlan DirectPlan;
+
   darm_qap::AcyclicQAPResult QAPRes;
   bool UsedExternalILP = false;
-  if ((!ExternalILPSolver.empty() || !DumpStage1JSONDir.empty()) && NL > 0 &&
-      NR > 0) {
+  if ((!ExternalILPSolver.empty() || !DumpStage1JSONDir.empty() ||
+       !ILPPlanDir.empty()) &&
+      NL > 0 && NR > 0) {
     auto isInlineConst = [](const Value *V) -> bool {
       if (auto *CI = dyn_cast<ConstantInt>(V)) {
         if (CI->getBitWidth() <= 64) {
@@ -1398,6 +1421,157 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         }
       }
 
+      // If -darm-ilp-plan=<dir> is active, compute exact 64-bit FNV-1a structural
+      // hash and load precomputed ILP plan JSON (<hash16>.json) directly.
+      if (!ILPPlanDir.empty()) {
+        uint64_t H64 = 0xCBF29CE484222325ULL;
+        auto fnvBytes = [&](const void *Ptr, size_t Len) {
+          const auto *P = static_cast<const uint8_t *>(Ptr);
+          for (size_t I = 0; I < Len; ++I) {
+            H64 ^= P[I];
+            H64 *= 0x100000001B3ULL;
+          }
+        };
+        auto fnvStr = [&](StringRef S) {
+          fnvBytes(S.data(), S.size());
+          uint8_t Z = 0;
+          fnvBytes(&Z, 1);
+        };
+        auto fnvU32 = [&](uint32_t X) {
+          uint8_t B[4] = {uint8_t(X & 0xFF), uint8_t((X >> 8) & 0xFF),
+                          uint8_t((X >> 16) & 0xFF), uint8_t((X >> 24) & 0xFF)};
+          fnvBytes(B, 4);
+        };
+        fnvStr(LeftBB->getParent()->getName());
+        fnvStr(LeftBB->getName());
+        fnvStr(RightBB->getName());
+        fnvU32(NL);
+        fnvU32(NR);
+        for (unsigned U = 0; U < NL; ++U)
+          fnvU32(canSafelySpeculate(DDGL.Insts[U]) ? 0u : 1u);
+        for (unsigned V = 0; V < NR; ++V)
+          fnvU32(canSafelySpeculate(DDGR.Insts[V]) ? 0u : 1u);
+        uint32_t NumEL = 0, NumER = 0;
+        for (unsigned U = 0; U < NL; ++U)
+          NumEL += DDGL.Succs[U].size();
+        fnvU32(NumEL);
+        for (unsigned U = 0; U < NL; ++U)
+          for (unsigned S : DDGL.Succs[U]) {
+            fnvU32(U);
+            fnvU32(S);
+          }
+        for (unsigned V = 0; V < NR; ++V)
+          NumER += DDGR.Succs[V].size();
+        fnvU32(NumER);
+        for (unsigned V = 0; V < NR; ++V)
+          for (unsigned S : DDGR.Succs[V]) {
+            fnvU32(V);
+            fnvU32(S);
+          }
+        fnvU32(static_cast<uint32_t>(Cands.size()));
+        for (const auto &C : Cands) {
+          fnvU32(C.U);
+          fnvU32(C.V);
+          fnvU32(C.O);
+        }
+        char HexBuf[20];
+        std::snprintf(HexBuf, sizeof(HexBuf), "%016llx",
+                      static_cast<unsigned long long>(H64));
+        std::string HashHex(HexBuf);
+        std::string PlanPath = ILPPlanDir.getValue() + "/" + HashHex + ".json";
+        if (auto BufOrErr = MemoryBuffer::getFile(PlanPath)) {
+          if (auto ValOrErr = json::parse(BufOrErr.get()->getBuffer())) {
+            if (auto *Obj = ValOrErr->getAsObject()) {
+              auto *PairsArr = Obj->getArray("pairs");
+              auto *GLArr = Obj->getArray("g_L");
+              auto *GRArr = Obj->getArray("g_R");
+              auto *HLArr = Obj->getArray("h_L");
+              auto *HRArr = Obj->getArray("h_R");
+              if (PairsArr && GLArr && GRArr && HLArr && HRArr &&
+                  GLArr->size() == NL && GRArr->size() == NR &&
+                  HLArr->size() == NL && HRArr->size() == NR) {
+                DirectPlan.Valid = true;
+                DirectPlan.HashHex = HashHex;
+                if (auto S = Obj->getString("status"))
+                  DirectPlan.Status = S->str();
+                if (auto V = Obj->getNumber("obj_full"))
+                  DirectPlan.ObjFull = *V;
+                if (auto HV = Obj->getInteger("H"))
+                  DirectPlan.PlanH = static_cast<unsigned>(*HV);
+                if (auto *SKArr = Obj->getArray("seg_kinds")) {
+                  for (const auto &SK : *SKArr)
+                    if (auto S = SK.getAsString())
+                      DirectPlan.PlanSegKinds.push_back(S->str());
+                }
+                for (const auto &PE : *PairsArr) {
+                  if (auto *PO = PE.getAsObject()) {
+                    auto U = PO->getInteger("u");
+                    auto V = PO->getInteger("v");
+                    auto O = PO->getInteger("o");
+                    if (U && V) {
+                      unsigned UU = static_cast<unsigned>(*U);
+                      unsigned VV = static_cast<unsigned>(*V);
+                      QAPRes.Matching.push_back({UU, VV});
+                      DirectPlan.PairSwap[{UU, VV}] = (O && *O == 1);
+                    }
+                  }
+                }
+                DirectPlan.GL.reserve(NL);
+                for (const auto &E : *GLArr)
+                  DirectPlan.GL.push_back(
+                      static_cast<uint8_t>(E.getAsInteger().getValueOr(0)));
+                DirectPlan.GR.reserve(NR);
+                for (const auto &E : *GRArr)
+                  DirectPlan.GR.push_back(
+                      static_cast<uint8_t>(E.getAsInteger().getValueOr(0)));
+                DirectPlan.HL.reserve(NL);
+                for (const auto &E : *HLArr)
+                  DirectPlan.HL.push_back(
+                      static_cast<unsigned>(E.getAsInteger().getValueOr(0)));
+                DirectPlan.HR.reserve(NR);
+                for (const auto &E : *HRArr)
+                  DirectPlan.HR.push_back(
+                      static_cast<unsigned>(E.getAsInteger().getValueOr(0)));
+
+                // Compute exact Stage-1 ExitConst & UnmodeledExitSel constants
+                // for B3 NetGain reconciliation
+                for (const auto &S : Selects)
+                  if (S.IsExit)
+                    DirectPlan.ExitConst += S.Sigma;
+                if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
+                  DenseSet<std::pair<const Value *, const Value *>> SeenUnm;
+                  for (PHINode &PN : Plan.MergeBB->phis()) {
+                    int IdxL = PN.getBasicBlockIndex(LeftBB);
+                    int IdxR = PN.getBasicBlockIndex(RightBB);
+                    if (IdxL < 0 || IdxR < 0)
+                      continue;
+                    Value *VL = PN.getIncomingValue(IdxL);
+                    Value *VR = PN.getIncomingValue(IdxR);
+                    if (VL == VR || isa<UndefValue>(VL) || isa<UndefValue>(VR))
+                      continue;
+                    auto *IL = dyn_cast<Instruction>(VL);
+                    auto *IR = dyn_cast<Instruction>(VR);
+                    bool InSeed =
+                        (IL && IR && IL->getParent() == LeftBB &&
+                         IR->getParent() == RightBB &&
+                         MergePhiSeedSet.count(
+                             {DDGL.InstToIdx[IL], DDGR.InstToIdx[IR]}));
+                    if (!InSeed && SeenUnm.insert({VL, VR}).second)
+                      DirectPlan.UnmodeledExitSel += sigmaCost(VL, VR);
+                  }
+                }
+
+                QAPRes.QAPObjective = DirectPlan.ObjFull;
+                QAPRes.AcyclicComponents = QAPRes.Matching.size();
+                UsedExternalILP = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (!DirectPlan.Valid &&
+          (!ExternalILPSolver.empty() || !DumpStage1JSONDir.empty())) {
       static unsigned ILPCallSeq = 0;
       unsigned Seq = ++ILPCallSeq;
       std::string Prefix = "/tmp/darm_ilp_" + std::to_string(getpid()) + "_" +
@@ -1499,6 +1673,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           std::remove(InPath.c_str());
         std::remove(OutPath.c_str());
       }
+      }
     }
   }
 
@@ -1546,7 +1721,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   const B2BPlan PlanTemplate = Plan;
   auto buildStage2Plan = [&](const darm_qap::AcyclicQAPResult &Stage1M,
                              std::string &OutAuditStr,
-                             bool IsBranchlessChosen) -> B2BPlan {
+                             bool IsBranchlessChosen,
+                             const DirectILPPlan *DirectPlanPtr =
+                                 nullptr) -> B2BPlan {
     B2BPlan Plan = PlanTemplate;
     DenseSet<PairKey> PreferredPairs(Stage1M.Matching.begin(),
                                      Stage1M.Matching.end());
@@ -1605,6 +1782,141 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     for (unsigned Succ : DDGR.Succs[IR])
       addCEdge(NodeOfR[IR], NodeOfR[Succ]);
 
+  SmallVector<B2BSegment, 8> OrigSegments;
+  bool TriedBranchCoalescing = false;
+
+  if (DirectPlanPtr && DirectPlanPtr->Valid) {
+    // B2: Direct ILP-plan emission by (h, g) lexicographic slot order:
+    // For k = 0..MaxLevel:
+    //   1) Layer-k SHARED (g=0, h=k) in exact contracted-DAG topological order,
+    //      using ILP orientation o for SwapRightOperands.
+    //   2) Layer-k BRANCH (g=1, h=k) with L-arm & R-arm in topological order
+    //      (omitted if layer k has no g=1 instructions).
+    // No Stage-2 heuristic scheduling, speculation sinking, or branch coalescing.
+    unsigned MaxLevel = 0;
+    for (unsigned U = 0; U < NL; ++U)
+      MaxLevel = std::max(MaxLevel, DirectPlanPtr->HL[U]);
+    for (unsigned V = 0; V < NR; ++V)
+      MaxLevel = std::max(MaxLevel, DirectPlanPtr->HR[V]);
+
+    SmallVector<uint8_t, 64> NodeG(NumCN, 0);
+    SmallVector<unsigned, 64> NodeH(NumCN, 0);
+    for (unsigned Id = 0; Id < NumCN; ++Id) {
+      const ContractNode &CN = CNodes[Id];
+      if (CN.Kind == ContractNode::CK_MERGE) {
+        NodeG[Id] = 0;
+        NodeH[Id] = DirectPlanPtr->HL[CN.IL];
+        assert(DirectPlanPtr->HL[CN.IL] == DirectPlanPtr->HR[CN.IR] &&
+               "ILP L2 violation: merged pair has mismatched layer h");
+      } else if (CN.Kind == ContractNode::CK_LEFT) {
+        NodeG[Id] = DirectPlanPtr->GL[CN.IL];
+        NodeH[Id] = DirectPlanPtr->HL[CN.IL];
+      } else {
+        NodeG[Id] = DirectPlanPtr->GR[CN.IR];
+        NodeH[Id] = DirectPlanPtr->HR[CN.IR];
+      }
+    }
+
+    // Verify lexicographic slot legality on every contracted edge (a -> b)
+    for (unsigned A = 0; A < NumCN; ++A) {
+      for (unsigned B : CAdj[A]) {
+        assert((NodeH[A] < NodeH[B] ||
+                (NodeH[A] == NodeH[B] && NodeG[A] <= NodeG[B])) &&
+               "ILP plan violates (h,g) lexicographic topological order!");
+      }
+    }
+
+    for (unsigned K = 0; K <= MaxLevel; ++K) {
+      // (1) Layer-K SHARED slot (g == 0, h == K)
+      SmallVector<unsigned, 32> SlotNodes;
+      DenseMap<unsigned, unsigned> LocalInDeg;
+      for (unsigned Id = 0; Id < NumCN; ++Id) {
+        if (NodeG[Id] == 0 && NodeH[Id] == K) {
+          SlotNodes.push_back(Id);
+          LocalInDeg[Id] = 0;
+        }
+      }
+      if (!SlotNodes.empty()) {
+        for (unsigned A : SlotNodes)
+          for (unsigned B : CAdj[A]) {
+            auto It = LocalInDeg.find(B);
+            if (It != LocalInDeg.end())
+              It->second++;
+          }
+        SmallVector<unsigned, 32> SlotReady;
+        for (unsigned Id : SlotNodes)
+          if (LocalInDeg[Id] == 0)
+            SlotReady.push_back(Id);
+
+        auto slotKey = [&](unsigned Id) -> std::tuple<unsigned, unsigned, unsigned> {
+          const ContractNode &CN = CNodes[Id];
+          if (CN.Kind == ContractNode::CK_MERGE)
+            return {std::min(CN.IL, CN.IR), 0u, CN.IL};
+          if (CN.Kind == ContractNode::CK_LEFT)
+            return {CN.IL, 1u, CN.IL};
+          return {CN.IR, 2u, CN.IR};
+        };
+
+        B2BSegment SharedSeg;
+        SharedSeg.IsBranch = false;
+        unsigned EmittedInSlot = 0;
+        while (!SlotReady.empty()) {
+          auto BestIt = std::min_element(
+              SlotReady.begin(), SlotReady.end(),
+              [&](unsigned A, unsigned B) { return slotKey(A) < slotKey(B); });
+          unsigned CId = *BestIt;
+          SlotReady.erase(BestIt);
+          EmittedInSlot++;
+
+          const ContractNode &CN = CNodes[CId];
+          if (CN.Kind == ContractNode::CK_MERGE) {
+            bool SwapOps = DirectPlanPtr->PairSwap.lookup({CN.IL, CN.IR});
+            B2BStep St{B2BStep::MERGE, DDGL.Insts[CN.IL], DDGR.Insts[CN.IR],
+                       SwapOps};
+            Plan.Steps.push_back(St);
+            SharedSeg.SharedSteps.push_back(St);
+          } else if (CN.Kind == ContractNode::CK_LEFT) {
+            B2BStep St{B2BStep::SPECULATE_L, DDGL.Insts[CN.IL], nullptr, false};
+            Plan.Steps.push_back(St);
+            SharedSeg.SharedSteps.push_back(St);
+          } else {
+            B2BStep St{B2BStep::SPECULATE_R, nullptr, DDGR.Insts[CN.IR], false};
+            Plan.Steps.push_back(St);
+            SharedSeg.SharedSteps.push_back(St);
+          }
+
+          for (unsigned Succ : CAdj[CId]) {
+            auto It = LocalInDeg.find(Succ);
+            if (It != LocalInDeg.end() && --It->second == 0)
+              SlotReady.push_back(Succ);
+          }
+        }
+        assert(EmittedInSlot == SlotNodes.size() &&
+               "Cycle detected inside ILP SHARED layer slot!");
+        Plan.Segments.push_back(std::move(SharedSeg));
+      }
+
+      // (2) Layer-K BRANCH slot (g == 1, h == K)
+      B2BSegment BrSeg;
+      BrSeg.IsBranch = true;
+      for (unsigned U = 0; U < NL; ++U) {
+        if (DirectPlanPtr->GL[U] == 1 && DirectPlanPtr->HL[U] == K) {
+          BrSeg.BranchLeftInsts.push_back(DDGL.Insts[U]);
+          Plan.Steps.push_back(
+              {B2BStep::BRANCH_L, DDGL.Insts[U], nullptr, false});
+        }
+      }
+      for (unsigned V = 0; V < NR; ++V) {
+        if (DirectPlanPtr->GR[V] == 1 && DirectPlanPtr->HR[V] == K) {
+          BrSeg.BranchRightInsts.push_back(DDGR.Insts[V]);
+          Plan.Steps.push_back(
+              {B2BStep::BRANCH_R, nullptr, DDGR.Insts[V], false});
+        }
+      }
+      if (!BrSeg.BranchLeftInsts.empty() || !BrSeg.BranchRightInsts.empty())
+        Plan.Segments.push_back(std::move(BrSeg));
+    }
+  } else {
   // Live VGPR pressure & exact value-equivalence tracking for commutative swaps
   SmallVector<unsigned, 32> LiveRemUsesL = DDGL.TotalUseCount;
   SmallVector<unsigned, 32> LiveRemUsesR = DDGR.TotalUseCount;
@@ -2042,8 +2354,6 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   sinkExclusiveSpecs(Plan.Segments, /*SinkNonTrailing=*/false);
   normalizeSegments(Plan.Segments);
 
-  SmallVector<B2BSegment, 8> OrigSegments;
-  bool TriedBranchCoalescing = false;
   if (EnableBranchCoalescing) {
     OrigSegments = Plan.Segments;
     sinkExclusiveSpecs(Plan.Segments, /*SinkNonTrailing=*/true);
@@ -2247,6 +2557,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     if (!TriedBranchCoalescing && Plan.Segments.size() != OrigSegments.size())
       TriedBranchCoalescing = true;
   }
+  } // end else (Stage-2 heuristic scheduling & branch coalescing)
 
   // 5. Exact GPU NetGain accounting over finalized segments
   // Re-simulate exact SelectCache & peak VGPR pressure across finalized plan.
@@ -2788,13 +3099,73 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
          << " br2w=" << Plan.Cost.NumBranch2Way
          << " coal_br=" << CoalescibleBranchPairs
          << " unsunk_spec=" << UnsunkSpecBeforeBranch << "\n";
+      if (DirectPlanPtr && DirectPlanPtr->Valid) {
+        std::string EmittedSegsStr, PlanSegsStr;
+        unsigned EmittedBr = 0;
+        for (const auto &Seg : Plan.Segments) {
+          if (!Seg.IsBranch)
+            continue;
+          bool HL = !Seg.BranchLeftInsts.empty();
+          bool HR = !Seg.BranchRightInsts.empty();
+          if (!HL && !HR)
+            continue;
+          if (!EmittedSegsStr.empty())
+            EmittedSegsStr += ",";
+          if (HL && HR)
+            EmittedSegsStr += "2way";
+          else if (HL)
+            EmittedSegsStr += "1way-L";
+          else
+            EmittedSegsStr += "1way-R";
+          EmittedBr++;
+        }
+        for (const auto &SK : DirectPlanPtr->PlanSegKinds) {
+          if (!PlanSegsStr.empty())
+            PlanSegsStr += ",";
+          PlanSegsStr += SK;
+        }
+        std::string RejectReason = "accepted";
+        if (!Plan.isProfitable()) {
+          if (Plan.Cost.NumMerged == 0 && BrSegs > 0)
+            RejectReason = "no_merge_with_splits";
+          else if (BrSegs > MaxBranchSplitsPerBlock)
+            RejectReason = "splits_gt_max";
+          else
+            RejectReason = "net_lt_min";
+        }
+        double NetNoSpec = Plan.Cost.getNetGain() + Plan.Cost.SpecCost;
+        OS << "AUDIT_ILP_PLAN hash=" << DirectPlanPtr->HashHex
+           << " fn=" << LeftBB->getParent()->getName()
+           << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
+           << " NL=" << NL << " NR=" << NR
+           << " status=" << DirectPlanPtr->Status
+           << " obj_full=" << format("%.4f", DirectPlanPtr->ObjFull)
+           << " plan_H=" << DirectPlanPtr->PlanH
+           << " emitted_H=" << EmittedBr
+           << " plan_segs=[" << PlanSegsStr << "]"
+           << " emitted_segs=[" << EmittedSegsStr << "]"
+           << " br1w=" << Plan.Cost.NumBranch1Way
+           << " br2w=" << Plan.Cost.NumBranch2Way
+           << " div=" << format("%.4f", Plan.Cost.DivBenefit)
+           << " sel=" << format("%.4f", Plan.Cost.SelectCost)
+           << " split_delta=" << format("%.4f", Plan.Cost.SplitCostDelta)
+           << " spec=" << format("%.4f", Plan.Cost.SpecCost)
+           << " reg=" << format("%.4f", Plan.Cost.RegPressureCost)
+           << " exit_const=" << format("%.4f", DirectPlanPtr->ExitConst)
+           << " unm_exit_sel=" << format("%.4f", DirectPlanPtr->UnmodeledExitSel)
+           << " net=" << format("%.4f", Plan.Cost.getNetGain())
+           << " net_nospec=" << format("%.4f", NetNoSpec)
+           << " profit=" << (Plan.isProfitable() ? 1 : 0)
+           << " reject=" << RejectReason << "\n";
+      }
     }
     }
     return Plan;
   };
 
   std::string FinalAudit;
-  Plan = buildStage2Plan(QAPRes, FinalAudit, /*IsBranchlessChosen=*/false);
+  Plan = buildStage2Plan(QAPRes, FinalAudit, /*IsBranchlessChosen=*/false,
+                         DirectPlan.Valid ? &DirectPlan : nullptr);
 
   // Stage-1 Branchless Variant (=1 on non-speculatable instructions):
   // If Standard produced branch splits (br_segs > 0), try the branchless
