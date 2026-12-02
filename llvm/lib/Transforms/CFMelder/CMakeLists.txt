@@ -25,6 +25,7 @@
 add_llvm_component_library(LLVMCFMelder
   CFMelder.cpp
   CFMelderUtils.cpp
+  DARMCostModel.cpp
   DDGB2BMelder.cpp
   InstructionMatch.cpp
   MultiWayMelder.cpp

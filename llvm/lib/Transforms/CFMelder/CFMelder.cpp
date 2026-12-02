@@ -256,10 +256,14 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       // Principled 3-Option Bottom-Up Tree DP over the SESE Nesting Forest
       //
       // Optimality scope:
-      //   "Optimal" is defined strictly with respect to the additive GPU
-      //   NetGain objective returned by RegionMelder::evaluateMergeGain()
-      //   (loop-depth weighted B2B NetGain, R2R RegionNetGain, and B2R
-      //   B2RNetGain under the active Stage-1 matcher — LagFlow or ILP).
+      //   "Optimal" is defined strictly over the 3-option (a)/(b)/(c)
+      //   recurrence below with respect to the additive GPU NetGain objective
+      //   returned by RegionMelder::evaluateMergeGain() (loop-depth weighted
+      //   B2B NetGain, R2R RegionNetGain, and B2R B2RNetGain under the active
+      //   Stage-1 matcher). Because option (c) fixes each child to its optimal
+      //   subplan rather than enumerating suboptimal child combinations, this
+      //   is optimal within the (a)/(b)/(c) policy space, not an exhaustive
+      //   search over all child-subplan combinations.
       //   No benchmark-specific or structural-guess heuristics are used.
       //
       // For each SESE merge-location node N in a non-trivial nesting tree

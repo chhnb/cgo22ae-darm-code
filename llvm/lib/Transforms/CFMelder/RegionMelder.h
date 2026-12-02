@@ -153,6 +153,11 @@ private:
   // finds the region whose entry block post dominates the path entry block
   Region* getRegionToReplicate(BasicBlock * MatchedBlock, BasicBlock* PathEntry);
 
+  // Single shared GPU NetGain evaluator & profitability gate for B2B/R2R/B2R.
+  // Called by both evaluateMergeGain() (silent dry-run) and merge() (commit).
+  bool evaluateMergeGainImpl(unsigned Index, double &OutGain,
+                             bool SilentDryRun, struct B2BPlan *OutB2BPlan);
+
 public:
   RegionMelder(RegionAnalyzer &MA, const TargetTransformInfo *TTI = nullptr,
                const GPUDivergenceAnalysis *GPUDA = nullptr,

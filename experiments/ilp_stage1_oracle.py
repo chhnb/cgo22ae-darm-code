@@ -477,7 +477,7 @@ def get_lagflow_warm_start_cands(data, lag_bin, max_iters=50):
             for c in cands:
                 reqs = c["reqs"]
                 req_str = " ".join(str(r) for r in reqs)
-                f.write(f"{c['u']} {c['v']} {c['o']} {c['b']:.10g} {len(reqs)}")
+                f.write(f"{c['u']} {c['v']} {c['o']} {c['b']:.17g} {len(reqs)}")
                 if req_str:
                     f.write(f" {req_str}")
                 f.write("\n")
@@ -485,7 +485,11 @@ def get_lagflow_warm_start_cands(data, lag_bin, max_iters=50):
                 prod = s["prod"]
                 pu, pv = (prod[0], prod[1]) if prod else (-1, -1)
                 ie = 1 if s.get("is_exit", False) else 0
-                f.write(f"{s['sigma']:.10g} {pu} {pv} {ie}\n")
+                f.write(f"{s['sigma']:.17g} {pu} {pv} {ie}\n")
+            ns_l = data.get("nonSpecL", [0] * nl)
+            ns_r = data.get("nonSpecR", [0] * nr)
+            f.write(" ".join(str(int(x)) for x in ns_l) + "\n")
+            f.write(" ".join(str(int(x)) for x in ns_r) + "\n")
         res = subprocess.run(
             [lag_bin, in_txt, str(max_iters), out_cands],
             capture_output=True, text=True, timeout=60,

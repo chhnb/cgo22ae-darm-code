@@ -44,6 +44,17 @@ int main(int argc, char **argv) {
         Inst.Selects[I].ProdV >> IsE;
     Inst.Selects[I].IsExit = (IsE != 0);
   }
+  // Optional trailing NonSpecL / NonSpecR masks (full symmetry with opt)
+  int Flag = 0;
+  if (In >> Flag) {
+    Inst.NonSpecL.resize(Inst.NL, 0);
+    Inst.NonSpecL[0] = static_cast<uint8_t>(Flag != 0 ? 1 : 0);
+    for (unsigned U = 1; U < Inst.NL && (In >> Flag); ++U)
+      Inst.NonSpecL[U] = static_cast<uint8_t>(Flag != 0 ? 1 : 0);
+    Inst.NonSpecR.resize(Inst.NR, 0);
+    for (unsigned V = 0; V < Inst.NR && (In >> Flag); ++V)
+      Inst.NonSpecR[V] = static_cast<uint8_t>(Flag != 0 ? 1 : 0);
+  }
 
   darm_stage1::Stage1LagConfig Cfg;
   Cfg.MaxIters = MaxIters;

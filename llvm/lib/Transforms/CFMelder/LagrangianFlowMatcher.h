@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <queue>
@@ -1319,13 +1320,97 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
   return Out;
 }
 
+/// Compute the canonical 64-bit FNV-1a structural hash of a Stage1Instance
+/// (matching the offline Python oracle `<hash16>.json` key bit-for-bit).
+inline std::string
+computeStage1StructuralHash(const Stage1Instance &Inst, bool IsCanonicalDiamond,
+                            const std::string &FnNameOverride = "") {
+  uint64_t H64 = 0xCBF29CE484222325ULL;
+  auto fnvBytes = [&](const void *Ptr, size_t Len) {
+    const auto *P = static_cast<const uint8_t *>(Ptr);
+    for (size_t I = 0; I < Len; ++I) {
+      H64 ^= P[I];
+      H64 *= 0x100000001B3ULL;
+    }
+  };
+  auto fnvStr = [&](const std::string &S) {
+    fnvBytes(S.data(), S.size());
+    uint8_t Z = 0;
+    fnvBytes(&Z, 1);
+  };
+  auto fnvU32 = [&](uint32_t X) {
+    uint8_t B[4] = {uint8_t(X & 0xFF), uint8_t((X >> 8) & 0xFF),
+                    uint8_t((X >> 16) & 0xFF), uint8_t((X >> 24) & 0xFF)};
+    fnvBytes(B, 4);
+  };
+  fnvStr(FnNameOverride.empty() ? Inst.Fn : FnNameOverride);
+  fnvStr(Inst.L);
+  fnvStr(Inst.R);
+  fnvU32(Inst.NL);
+  fnvU32(Inst.NR);
+  fnvU32(IsCanonicalDiamond ? 1u : 0u);
+  for (unsigned U = 0; U < Inst.NL; ++U)
+    fnvU32(U < Inst.NonSpecL.size() ? static_cast<uint32_t>(Inst.NonSpecL[U])
+                                    : 0u);
+  for (unsigned V = 0; V < Inst.NR; ++V)
+    fnvU32(V < Inst.NonSpecR.size() ? static_cast<uint32_t>(Inst.NonSpecR[V])
+                                    : 0u);
+  fnvU32(static_cast<uint32_t>(Inst.EdgesL.size()));
+  for (const auto &E : Inst.EdgesL) {
+    fnvU32(E.first);
+    fnvU32(E.second);
+  }
+  fnvU32(static_cast<uint32_t>(Inst.EdgesR.size()));
+  for (const auto &E : Inst.EdgesR) {
+    fnvU32(E.first);
+    fnvU32(E.second);
+  }
+  fnvU32(static_cast<uint32_t>(Inst.Cands.size()));
+  for (const auto &C : Inst.Cands) {
+    fnvU32(C.U);
+    fnvU32(C.V);
+    fnvU32(C.O);
+    fnvU32(static_cast<uint32_t>(C.Reqs.size()));
+    for (unsigned RIdx : C.Reqs)
+      fnvU32(RIdx);
+  }
+  fnvU32(static_cast<uint32_t>(Inst.Selects.size()));
+  for (const auto &S : Inst.Selects) {
+    fnvU32(static_cast<uint32_t>(std::llround(S.Sigma * 100.0)));
+    fnvU32(static_cast<uint32_t>(S.ProdU + 1));
+    fnvU32(static_cast<uint32_t>(S.ProdV + 1));
+    fnvU32(S.IsExit ? 1u : 0u);
+  }
+  char HexBuf[20];
+  std::snprintf(HexBuf, sizeof(HexBuf), "%016llx",
+                static_cast<unsigned long long>(H64));
+  return std::string(HexBuf);
+}
+
 } // namespace darm_stage1
 
 #ifndef DARM_STAGE1_STANDALONE
-#include "AcyclicQAPMatcher.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/raw_ostream.h"
 
 namespace llvm {
 namespace darm_qap {
+
+using PairKey = std::pair<unsigned, unsigned>;
+using ValPair = std::pair<const Value *, const Value *>;
+
+struct Stage1MatchResult {
+  SmallVector<PairKey, 64> Matching;
+  unsigned AcyclicComponents = 0;
+  double QAPObjective = 0.0;
+};
+using AcyclicQAPResult = Stage1MatchResult;
 
 struct LagrangianFlowConfig {
   double CostSelectUnit = 1.0;
@@ -1335,58 +1420,61 @@ struct LagrangianFlowConfig {
   bool AuditCert = false;
 };
 
+inline bool isAMDGPUInlineConst(const Value *V) {
+  if (auto *CI = dyn_cast<ConstantInt>(V)) {
+    if (CI->getBitWidth() <= 64) {
+      int64_t SVal = CI->getSExtValue();
+      return SVal >= -16 && SVal <= 64;
+    }
+    return false;
+  }
+  if (auto *CFP = dyn_cast<ConstantFP>(V)) {
+    if (CFP->isZero())
+      return true;
+    const APFloat &APF = CFP->getValueAPF();
+    if (APF.isNaN() || APF.isInfinity())
+      return false;
+    double D = 0.0;
+    if (CFP->getType()->isFloatTy())
+      D = static_cast<double>(APF.convertToFloat());
+    else if (CFP->getType()->isDoubleTy())
+      D = APF.convertToDouble();
+    else
+      return false;
+    double A = std::abs(D);
+    return A == 0.5 || A == 1.0 || A == 2.0 || A == 4.0;
+  }
+  return isa<ConstantPointerNull>(V);
+}
+
+/// Single canonical Stage-1 instance builder shared by LagFlow, built-in ILP,
+/// offline ILP plan hash lookup, and JSON export.
 template <typename BlockDDGT, typename CanMatchFn, typename IsCommFn,
           typename InstBenFn, typename CoalesceFn, typename IsSpecFn,
           typename VGPRSlotsFn>
-AcyclicQAPResult solveLagrangianFlow(
+darm_stage1::Stage1Instance buildStage1Instance(
     const BasicBlock *LeftBB, const BasicBlock *RightBB, const BlockDDGT &DDGL,
     const BlockDDGT &DDGR, const DenseSet<PairKey> &MergePhiSeedSet,
-    const DenseSet<ValPair> &FreeExtSelects, const LagrangianFlowConfig &Cfg,
-    CanMatchFn &&canMatch, IsCommFn &&isComm2Op, InstBenFn &&getInstBen,
-    CoalesceFn &&getCoalesce, IsSpecFn &&canSpec, VGPRSlotsFn &&getVGPRSlots,
-    bool *OutFeasible = nullptr) {
-  AcyclicQAPResult Out;
-  if (OutFeasible)
-    *OutFeasible = false;
+    const DenseSet<ValPair> &FreeExtSelects, double CostSelectUnit,
+    double SpecAlpha, CanMatchFn &&canMatch, IsCommFn &&isComm2Op,
+    InstBenFn &&getInstBen, CoalesceFn &&getCoalesce, IsSpecFn &&canSpec,
+    VGPRSlotsFn &&getVGPRSlots, unsigned *OutCompatPairCount = nullptr) {
+  darm_stage1::Stage1Instance Inst;
   const unsigned NL = DDGL.Insts.size();
   const unsigned NR = DDGR.Insts.size();
+  if (OutCompatPairCount)
+    *OutCompatPairCount = 0;
   if (NL == 0 || NR == 0)
-    return Out;
+    return Inst;
 
-  auto isInlineConst = [](const Value *V) -> bool {
-    if (auto *CI = dyn_cast<ConstantInt>(V)) {
-      if (CI->getBitWidth() <= 64) {
-        int64_t SVal = CI->getSExtValue();
-        return SVal >= -16 && SVal <= 64;
-      }
-      return false;
-    }
-    if (auto *CFP = dyn_cast<ConstantFP>(V)) {
-      if (CFP->isZero())
-        return true;
-      const APFloat &APF = CFP->getValueAPF();
-      if (APF.isNaN() || APF.isInfinity())
-        return false;
-      double D = 0.0;
-      if (CFP->getType()->isFloatTy())
-        D = static_cast<double>(APF.convertToFloat());
-      else if (CFP->getType()->isDoubleTy())
-        D = APF.convertToDouble();
-      else
-        return false;
-      double A = std::abs(D);
-      return A == 0.5 || A == 1.0 || A == 2.0 || A == 4.0;
-    }
-    return isa<ConstantPointerNull>(V);
-  };
   auto sigmaCost = [&](const Value *A, const Value *B) -> double {
     if (A->getType()->isIntegerTy(1))
-      return 0.5 * Cfg.CostSelectUnit;
+      return 0.5 * CostSelectUnit;
     int Slots = std::max(1, getVGPRSlots(A->getType()));
-    double Unit = Cfg.CostSelectUnit;
-    if (isa<Constant>(A) && isa<Constant>(B) && !isInlineConst(A) &&
-        !isInlineConst(B))
-      Unit += 0.75 * Cfg.CostSelectUnit;
+    double Unit = CostSelectUnit;
+    if (isa<Constant>(A) && isa<Constant>(B) && !isAMDGPUInlineConst(A) &&
+        !isAMDGPUInlineConst(B))
+      Unit += 0.75 * CostSelectUnit;
     return Unit * Slots;
   };
   auto isBadExtSel = [&](Instruction *U, Instruction *V) -> bool {
@@ -1400,8 +1488,6 @@ AcyclicQAPResult solveLagrangianFlow(
              CR->getParent() == RightBB && canMatch(CL, CR));
   };
 
-  // Build exact unpruned Stage1Instance (identical bit-for-bit to ILP JSON!)
-  darm_stage1::Stage1Instance Inst;
   Inst.Fn = LeftBB->getParent()->getName().str();
   Inst.L = LeftBB->getName().str();
   Inst.R = RightBB->getName().str();
@@ -1432,8 +1518,10 @@ AcyclicQAPResult solveLagrangianFlow(
       }
     }
   }
+  if (OutCompatPairCount)
+    *OutCompatPairCount = CompatPairs.size();
   if (CompatPairs.empty())
-    return Out;
+    return Inst;
 
   DenseMap<ValPair, unsigned> SelToIdx;
   auto getOrAddSel = [&](const Value *A, const Value *B,
@@ -1448,11 +1536,15 @@ AcyclicQAPResult solveLagrangianFlow(
     auto *IA = dyn_cast<Instruction>(A);
     auto *IB = dyn_cast<Instruction>(B);
     if (IA && IB && IA->getParent() == LeftBB && IB->getParent() == RightBB) {
-      unsigned IU = DDGL.InstToIdx.lookup(IA);
-      unsigned IV = DDGR.InstToIdx.lookup(IB);
-      if (PairSetP.count({IU, IV})) {
-        PU = static_cast<int>(IU);
-        PV = static_cast<int>(IV);
+      auto ItA = DDGL.InstToIdx.find(IA);
+      auto ItB = DDGR.InstToIdx.find(IB);
+      if (ItA != DDGL.InstToIdx.end() && ItB != DDGR.InstToIdx.end()) {
+        unsigned IU = ItA->second;
+        unsigned IV = ItB->second;
+        if (PairSetP.count({IU, IV})) {
+          PU = static_cast<int>(IU);
+          PV = static_cast<int>(IV);
+        }
       }
     }
     unsigned Id = Inst.Selects.size();
@@ -1472,7 +1564,7 @@ AcyclicQAPResult solveLagrangianFlow(
     double PosPen =
         1e-4 * std::abs(double(U) / double(NL) - double(V) / double(NR));
     double BaseB = std::min(Wu, Wv) + getCoalesce(IU, IV) +
-                   Cfg.SpecAlpha * ((SpecU ? Wu : 0.0) + (SpecV ? Wv : 0.0)) -
+                   SpecAlpha * ((SpecU ? Wu : 0.0) + (SpecV ? Wv : 0.0)) -
                    PosPen;
     unsigned MaxO = (isComm2Op(IU) && IU->getNumOperands() == 2) ? 2 : 1;
     for (unsigned O = 0; O < MaxO; ++O) {
@@ -1496,6 +1588,19 @@ AcyclicQAPResult solveLagrangianFlow(
       Inst.Cands.push_back(std::move(C));
     }
   }
+  return Inst;
+}
+
+/// Solve a pre-built Stage1Instance using the single LagrangianFlow core.
+inline Stage1MatchResult solveLagrangianFlowOnInstance(
+    const darm_stage1::Stage1Instance &Inst, const LagrangianFlowConfig &Cfg,
+    bool *OutFeasible = nullptr,
+    darm_stage1::Stage1LagResult *OutRawRes = nullptr) {
+  Stage1MatchResult Out;
+  if (OutFeasible)
+    *OutFeasible = false;
+  if (Inst.Cands.empty())
+    return Out;
 
   darm_stage1::Stage1LagConfig SCfg;
   SCfg.MaxIters = Cfg.MaxIters;
@@ -1510,9 +1615,9 @@ AcyclicQAPResult solveLagrangianFlow(
                         ? 100.0 * (Res.DualUB - Res.PrimalObj) / Res.DualUB
                         : 0.0;
     errs() << "LAG_CERT fn=" << Inst.Fn << " L=" << Inst.L << " R=" << Inst.R
-           << " NL=" << NL << " NR=" << NR << " C=" << Inst.Cands.size()
-           << " S=" << Inst.Selects.size() << " iters=" << Res.Iters
-           << " feas=" << (Res.Feasible ? 1 : 0)
+           << " NL=" << Inst.NL << " NR=" << Inst.NR
+           << " C=" << Inst.Cands.size() << " S=" << Inst.Selects.size()
+           << " iters=" << Res.Iters << " feas=" << (Res.Feasible ? 1 : 0)
            << " cert=" << (Res.Certified ? 1 : 0)
            << " bl=" << (Cfg.ForceNonSpec ? 1 : 0)
            << " primal=" << format("%.4f", Res.PrimalObj)
@@ -1522,14 +1627,34 @@ AcyclicQAPResult solveLagrangianFlow(
            << " merged=" << Res.Matching.size() << "\n";
   }
 
-  if (!Res.Feasible)
-    return Out;
-
-  for (const auto &P : Res.Matching)
-    Out.Matching.push_back({P.first, P.second});
-  Out.QAPObjective = Res.PrimalObj;
-  Out.AcyclicComponents = Out.Matching.size();
+  if (Res.Feasible) {
+    for (const auto &P : Res.Matching)
+      Out.Matching.push_back({P.first, P.second});
+    Out.QAPObjective = Res.PrimalObj;
+    Out.AcyclicComponents = Out.Matching.size();
+  }
+  if (OutRawRes)
+    *OutRawRes = std::move(Res);
   return Out;
+}
+
+template <typename BlockDDGT, typename CanMatchFn, typename IsCommFn,
+          typename InstBenFn, typename CoalesceFn, typename IsSpecFn,
+          typename VGPRSlotsFn>
+Stage1MatchResult solveLagrangianFlow(
+    const BasicBlock *LeftBB, const BasicBlock *RightBB, const BlockDDGT &DDGL,
+    const BlockDDGT &DDGR, const DenseSet<PairKey> &MergePhiSeedSet,
+    const DenseSet<ValPair> &FreeExtSelects, const LagrangianFlowConfig &Cfg,
+    CanMatchFn &&canMatch, IsCommFn &&isComm2Op, InstBenFn &&getInstBen,
+    CoalesceFn &&getCoalesce, IsSpecFn &&canSpec, VGPRSlotsFn &&getVGPRSlots,
+    bool *OutFeasible = nullptr) {
+  auto Inst = buildStage1Instance(
+      LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
+      Cfg.CostSelectUnit, Cfg.SpecAlpha, std::forward<CanMatchFn>(canMatch),
+      std::forward<IsCommFn>(isComm2Op), std::forward<InstBenFn>(getInstBen),
+      std::forward<CoalesceFn>(getCoalesce), std::forward<IsSpecFn>(canSpec),
+      std::forward<VGPRSlotsFn>(getVGPRSlots));
+  return solveLagrangianFlowOnInstance(Inst, Cfg, OutFeasible);
 }
 
 } // namespace darm_qap
