@@ -1800,14 +1800,221 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   SmallVector<B2BSegment, 8> OrigSegments;
   bool TriedBranchCoalescing = false;
 
+  // Shared live-VGPR tracker & normalized-position helpers used by BOTH
+  // direct ILP-plan intra-layer scheduling and Stage-2 scheduling.
+  SmallVector<unsigned, 32> LiveRemUsesL = DDGL.TotalUseCount;
+  SmallVector<unsigned, 32> LiveRemUsesR = DDGR.TotalUseCount;
+  SmallVector<bool, 32> CountedL(NL, false), CountedR(NR, false);
+  SmallVector<bool, 32> InBranchL(NL, false), InBranchR(NR, false);
+  int SchedCurVGPR = 0;
+  int LocalRegHeadroom = std::min(static_cast<int>(SpecVGPRCap) - 4,
+                                  std::max(Plan.Cost.PeakVGPROrig + 12, 16));
+
+  auto updateSchedLiveOnEmit = [&](unsigned Idx, bool IsLeft,
+                                   bool CountProduced) {
+    const BlockDDG &DDG = IsLeft ? DDGL : DDGR;
+    auto &Rem = IsLeft ? LiveRemUsesL : LiveRemUsesR;
+    auto &Counted = IsLeft ? CountedL : CountedR;
+    Instruction *I = DDG.Insts[Idx];
+    if (CountProduced && Rem[Idx] > 0) {
+      SchedCurVGPR += getVGPRSlots(I->getType(), DL);
+      Counted[Idx] = true;
+    }
+    for (Use &Op : I->operands()) {
+      if (auto *OpI = dyn_cast<Instruction>(Op.get())) {
+        auto It = DDG.InstToIdx.find(OpI);
+        if (It != DDG.InstToIdx.end()) {
+          unsigned PIdx = It->second;
+          if (Rem[PIdx] > 0 && --Rem[PIdx] == 0 && Counted[PIdx]) {
+            Counted[PIdx] = false;
+            SchedCurVGPR =
+                std::max(0, SchedCurVGPR - getVGPRSlots(OpI->getType(), DL));
+          }
+        }
+      }
+    }
+  };
+
+  auto estimateNodeVGPRDelta = [&](const ContractNode &CN) -> int {
+    int Produced = 0, Killed = 0;
+    auto scanSide = [&](const BlockDDG &DDG,
+                        const SmallVectorImpl<unsigned> &Rem,
+                        const SmallVectorImpl<bool> &Counted, unsigned Idx) {
+      for (Use &Op : DDG.Insts[Idx]->operands()) {
+        if (auto *OpI = dyn_cast<Instruction>(Op.get())) {
+          auto It = DDG.InstToIdx.find(OpI);
+          if (It != DDG.InstToIdx.end() && Rem[It->second] == 1 &&
+              Counted[It->second])
+            Killed += getVGPRSlots(OpI->getType(), DL);
+        }
+      }
+    };
+    if (CN.Kind == ContractNode::CK_MERGE) {
+      if (LiveRemUsesL[CN.IL] > 0 || LiveRemUsesR[CN.IR] > 0)
+        Produced += getVGPRSlots(DDGL.Insts[CN.IL]->getType(), DL);
+      scanSide(DDGL, LiveRemUsesL, CountedL, CN.IL);
+      scanSide(DDGR, LiveRemUsesR, CountedR, CN.IR);
+    } else if (CN.Kind == ContractNode::CK_LEFT) {
+      if (LiveRemUsesL[CN.IL] > 0)
+        Produced += getVGPRSlots(DDGL.Insts[CN.IL]->getType(), DL);
+      scanSide(DDGL, LiveRemUsesL, CountedL, CN.IL);
+    } else {
+      if (LiveRemUsesR[CN.IR] > 0)
+        Produced += getVGPRSlots(DDGR.Insts[CN.IR]->getType(), DL);
+      scanSide(DDGR, LiveRemUsesR, CountedR, CN.IR);
+    }
+    return Produced - Killed;
+  };
+
+  auto nodeNormPos = [&](const ContractNode &CN) -> double {
+    double InvL = 1.0 / static_cast<double>(std::max(1u, NL));
+    double InvR = 1.0 / static_cast<double>(std::max(1u, NR));
+    if (CN.Kind == ContractNode::CK_MERGE)
+      return std::min(CN.IL * InvL, CN.IR * InvR);
+    return (CN.Kind == ContractNode::CK_LEFT) ? (CN.IL * InvL) : (CN.IR * InvR);
+  };
+
+  // Optimization: sink SPECULATE_L/R ops from a SHARED segment into an
+  // immediately following BRANCH segment on the same side if ALL their users
+  // and DDG successors live inside that branch segment (avoids pointless
+  // speculation and reduces live VGPR pressure across the branch entry).
+  // Never opens an empty branch arm (preserves 1-way vs 2-way segment kinds).
+  auto sinkExclusiveSpecs = [&](SmallVectorImpl<B2BSegment> &Segs,
+                                bool SinkNonTrailing) {
+    for (unsigned S = 0; S + 1 < Segs.size(); ++S) {
+      if (Segs[S].IsBranch || !Segs[S + 1].IsBranch)
+        continue;
+      auto &Shared = Segs[S].SharedSteps;
+      auto &NextBr = Segs[S + 1];
+
+      SmallPtrSet<const Instruction *, 16> BrLSet(
+          NextBr.BranchLeftInsts.begin(), NextBr.BranchLeftInsts.end());
+      SmallPtrSet<const Instruction *, 16> BrRSet(
+          NextBr.BranchRightInsts.begin(), NextBr.BranchRightInsts.end());
+
+      SmallVector<Instruction *, 4> SunkL, SunkR;
+      if (!SinkNonTrailing) {
+        while (!Shared.empty()) {
+          const auto &Back = Shared.back();
+          if (Back.StepKind == B2BStep::SPECULATE_L &&
+              !NextBr.BranchLeftInsts.empty()) {
+            bool OnlyInBrL = true;
+            for (User *Usr : Back.LeftI->users()) {
+              auto *UI = dyn_cast<Instruction>(Usr);
+              if (!UI || !BrLSet.count(UI)) {
+                OnlyInBrL = false;
+                break;
+              }
+            }
+            if (OnlyInBrL) {
+              SunkL.push_back(Back.LeftI);
+              BrLSet.insert(Back.LeftI);
+              Shared.pop_back();
+              continue;
+            }
+          } else if (Back.StepKind == B2BStep::SPECULATE_R &&
+                     !NextBr.BranchRightInsts.empty()) {
+            bool OnlyInBrR = true;
+            for (User *Usr : Back.RightI->users()) {
+              auto *UI = dyn_cast<Instruction>(Usr);
+              if (!UI || !BrRSet.count(UI)) {
+                OnlyInBrR = false;
+                break;
+              }
+            }
+            if (OnlyInBrR) {
+              SunkR.push_back(Back.RightI);
+              BrRSet.insert(Back.RightI);
+              Shared.pop_back();
+              continue;
+            }
+          }
+          break;
+        }
+      } else {
+        SmallVector<bool, 32> Removed(Shared.size(), false);
+        for (int K = static_cast<int>(Shared.size()) - 1; K >= 0; --K) {
+          const auto &St = Shared[K];
+          if (St.StepKind == B2BStep::SPECULATE_L &&
+              !NextBr.BranchLeftInsts.empty()) {
+            bool OnlyInBrL = true;
+            for (User *Usr : St.LeftI->users()) {
+              auto *UI = dyn_cast<Instruction>(Usr);
+              if (!UI || !BrLSet.count(UI)) {
+                OnlyInBrL = false;
+                break;
+              }
+            }
+            if (OnlyInBrL) {
+              unsigned IdxL = DDGL.InstToIdx[St.LeftI];
+              for (unsigned Succ : DDGL.Succs[IdxL]) {
+                if (!BrLSet.count(DDGL.Insts[Succ])) {
+                  OnlyInBrL = false;
+                  break;
+                }
+              }
+            }
+            if (OnlyInBrL) {
+              SunkL.push_back(St.LeftI);
+              BrLSet.insert(St.LeftI);
+              Removed[K] = true;
+            }
+          } else if (St.StepKind == B2BStep::SPECULATE_R &&
+                     !NextBr.BranchRightInsts.empty()) {
+            bool OnlyInBrR = true;
+            for (User *Usr : St.RightI->users()) {
+              auto *UI = dyn_cast<Instruction>(Usr);
+              if (!UI || !BrRSet.count(UI)) {
+                OnlyInBrR = false;
+                break;
+              }
+            }
+            if (OnlyInBrR) {
+              unsigned IdxR = DDGR.InstToIdx[St.RightI];
+              for (unsigned Succ : DDGR.Succs[IdxR]) {
+                if (!BrRSet.count(DDGR.Insts[Succ])) {
+                  OnlyInBrR = false;
+                  break;
+                }
+              }
+            }
+            if (OnlyInBrR) {
+              SunkR.push_back(St.RightI);
+              BrRSet.insert(St.RightI);
+              Removed[K] = true;
+            }
+          }
+        }
+        if (!SunkL.empty() || !SunkR.empty()) {
+          SmallVector<B2BStep, 32> Kept;
+          Kept.reserve(Shared.size());
+          for (unsigned K = 0; K < Shared.size(); ++K)
+            if (!Removed[K])
+              Kept.push_back(Shared[K]);
+          Shared = std::move(Kept);
+        }
+      }
+
+      if (!SunkL.empty()) {
+        std::reverse(SunkL.begin(), SunkL.end());
+        NextBr.BranchLeftInsts.insert(NextBr.BranchLeftInsts.begin(),
+                                      SunkL.begin(), SunkL.end());
+      }
+      if (!SunkR.empty()) {
+        std::reverse(SunkR.begin(), SunkR.end());
+        NextBr.BranchRightInsts.insert(NextBr.BranchRightInsts.begin(),
+                                       SunkR.begin(), SunkR.end());
+      }
+    }
+  };
+
   if (DirectPlanPtr && DirectPlanPtr->Valid) {
-    // B2: Direct ILP-plan emission by (h, g) lexicographic slot order:
-    // For k = 0..MaxLevel:
-    //   1) Layer-k SHARED (g=0, h=k) in exact contracted-DAG topological order,
-    //      using ILP orientation o for SwapRightOperands.
-    //   2) Layer-k BRANCH (g=1, h=k) with L-arm & R-arm in topological order
-    //      (omitted if layer k has no g=1 instructions).
-    // No Stage-2 heuristic scheduling, speculation sinking, or branch coalescing.
+    // B2 + Step-1 Exact Intra-Layer Reg-Pressure Scheduling:
+    // Strictly preserves ILP's (u, v, o, g, h) and exact branch segment count
+    // & kinds (emitted_H == plan_H, emitted_segs == plan_segs). Inside each
+    // layer-k SHARED slot (g=0, h=k), orders ready nodes using Stage-2's
+    // low-register-pressure priority, then applies segment-preserving
+    // exclusive-speculation sinking into already-open same-side branch arms.
     unsigned MaxLevel = 0;
     for (unsigned U = 0; U < NL; ++U)
       MaxLevel = std::max(MaxLevel, DirectPlanPtr->HL[U]);
@@ -1876,25 +2083,73 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         SharedSeg.IsBranch = false;
         unsigned EmittedInSlot = 0;
         while (!SlotReady.empty()) {
-          auto BestIt = std::min_element(
-              SlotReady.begin(), SlotReady.end(),
-              [&](unsigned A, unsigned B) { return slotKey(A) < slotKey(B); });
-          unsigned CId = *BestIt;
-          SlotReady.erase(BestIt);
+          bool HighReg = (SchedCurVGPR >= LocalRegHeadroom);
+          int BestPos = -1;
+          double BestPosNorm = 1e9;
+          int BestReg = std::numeric_limits<int>::max();
+          bool BestMerge = false;
+          for (unsigned Pos = 0; Pos < SlotReady.size(); ++Pos) {
+            unsigned Id = SlotReady[Pos];
+            const ContractNode &CN = CNodes[Id];
+            double NP = nodeNormPos(CN);
+            int RegD = estimateNodeVGPRDelta(CN);
+            bool IsM = (CN.Kind == ContractNode::CK_MERGE);
+            bool Better = (BestPos < 0);
+            if (!Better) {
+              if (HighReg) {
+                int Tier = (RegD < 0) ? 0 : ((RegD == 0) ? 1 : 2);
+                int BestTier =
+                    (BestReg < 0) ? 0 : ((BestReg == 0) ? 1 : 2);
+                if (Tier != BestTier)
+                  Better = (Tier < BestTier);
+                else if (Tier == 0 && RegD != BestReg)
+                  Better = (RegD < BestReg);
+                else if (std::abs(NP - BestPosNorm) > 1e-9)
+                  Better = (NP < BestPosNorm);
+                else if (RegD != BestReg)
+                  Better = (RegD < BestReg);
+                else if (IsM != BestMerge)
+                  Better = IsM;
+                else
+                  Better = (slotKey(Id) < slotKey(SlotReady[BestPos]));
+              } else {
+                if (std::abs(NP - BestPosNorm) > 1e-9)
+                  Better = (NP < BestPosNorm);
+                else if (IsM != BestMerge)
+                  Better = IsM;
+                else if (RegD != BestReg)
+                  Better = (RegD < BestReg);
+                else
+                  Better = (slotKey(Id) < slotKey(SlotReady[BestPos]));
+              }
+            }
+            if (Better) {
+              BestPos = static_cast<int>(Pos);
+              BestPosNorm = NP;
+              BestReg = RegD;
+              BestMerge = IsM;
+            }
+          }
+          unsigned CId = SlotReady[BestPos];
+          SlotReady.erase(SlotReady.begin() + BestPos);
           EmittedInSlot++;
 
           const ContractNode &CN = CNodes[CId];
           if (CN.Kind == ContractNode::CK_MERGE) {
+            updateSchedLiveOnEmit(CN.IL, true, /*CountProduced=*/true);
+            updateSchedLiveOnEmit(CN.IR, false, /*CountProduced=*/false);
             bool SwapOps = DirectPlanPtr->PairSwap.lookup({CN.IL, CN.IR});
             B2BStep St{B2BStep::MERGE, DDGL.Insts[CN.IL], DDGR.Insts[CN.IR],
                        SwapOps};
             Plan.Steps.push_back(St);
             SharedSeg.SharedSteps.push_back(St);
           } else if (CN.Kind == ContractNode::CK_LEFT) {
+            updateSchedLiveOnEmit(CN.IL, true, /*CountProduced=*/true);
             B2BStep St{B2BStep::SPECULATE_L, DDGL.Insts[CN.IL], nullptr, false};
             Plan.Steps.push_back(St);
             SharedSeg.SharedSteps.push_back(St);
           } else {
+            updateSchedLiveOnEmit(CN.IR, false, /*CountProduced=*/true);
             B2BStep St{B2BStep::SPECULATE_R, nullptr, DDGR.Insts[CN.IR], false};
             Plan.Steps.push_back(St);
             SharedSeg.SharedSteps.push_back(St);
@@ -1916,6 +2171,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       BrSeg.IsBranch = true;
       for (unsigned U = 0; U < NL; ++U) {
         if (DirectPlanPtr->GL[U] == 1 && DirectPlanPtr->HL[U] == K) {
+          updateSchedLiveOnEmit(U, true, /*CountProduced=*/true);
           BrSeg.BranchLeftInsts.push_back(DDGL.Insts[U]);
           Plan.Steps.push_back(
               {B2BStep::BRANCH_L, DDGL.Insts[U], nullptr, false});
@@ -1923,6 +2179,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       }
       for (unsigned V = 0; V < NR; ++V) {
         if (DirectPlanPtr->GR[V] == 1 && DirectPlanPtr->HR[V] == K) {
+          updateSchedLiveOnEmit(V, false, /*CountProduced=*/true);
           BrSeg.BranchRightInsts.push_back(DDGR.Insts[V]);
           Plan.Steps.push_back(
               {B2BStep::BRANCH_R, nullptr, DDGR.Insts[V], false});
@@ -1931,71 +2188,28 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       if (!BrSeg.BranchLeftInsts.empty() || !BrSeg.BranchRightInsts.empty())
         Plan.Segments.push_back(std::move(BrSeg));
     }
+
+    // Segment-preserving exclusive-speculation sinking: sink pure SPECULATE_L/R
+    // ops into an immediately following already-open same-side branch arm
+    // without fusing or altering branch segments.
+    sinkExclusiveSpecs(Plan.Segments, /*SinkNonTrailing=*/false);
+    sinkExclusiveSpecs(Plan.Segments, /*SinkNonTrailing=*/true);
+    // Drop leading/trailing empty SHARED segments only (never fuse two BRANCHes)
+    SmallVector<B2BSegment, 8> CleanSegs;
+    for (unsigned S = 0; S < Plan.Segments.size(); ++S) {
+      auto &Seg = Plan.Segments[S];
+      if (!Seg.IsBranch && Seg.SharedSteps.empty()) {
+        bool BetweenBranches =
+            (!CleanSegs.empty() && CleanSegs.back().IsBranch &&
+             S + 1 < Plan.Segments.size() && Plan.Segments[S + 1].IsBranch);
+        if (!BetweenBranches)
+          continue;
+      }
+      CleanSegs.push_back(std::move(Seg));
+    }
+    Plan.Segments = std::move(CleanSegs);
   } else {
-  // Live VGPR pressure & exact value-equivalence tracking for commutative swaps
-  SmallVector<unsigned, 32> LiveRemUsesL = DDGL.TotalUseCount;
-  SmallVector<unsigned, 32> LiveRemUsesR = DDGR.TotalUseCount;
-  SmallVector<bool, 32> CountedL(NL, false), CountedR(NR, false);
-  SmallVector<bool, 32> InBranchL(NL, false), InBranchR(NR, false);
-  int SchedCurVGPR = 0;
-  int LocalRegHeadroom = std::min(static_cast<int>(SpecVGPRCap) - 4,
-                                  std::max(Plan.Cost.PeakVGPROrig + 12, 16));
-
-  auto updateSchedLiveOnEmit = [&](unsigned Idx, bool IsLeft,
-                                   bool CountProduced) {
-    const BlockDDG &DDG = IsLeft ? DDGL : DDGR;
-    auto &Rem = IsLeft ? LiveRemUsesL : LiveRemUsesR;
-    auto &Counted = IsLeft ? CountedL : CountedR;
-    Instruction *I = DDG.Insts[Idx];
-    if (CountProduced && Rem[Idx] > 0) {
-      SchedCurVGPR += getVGPRSlots(I->getType(), DL);
-      Counted[Idx] = true;
-    }
-    for (Use &Op : I->operands()) {
-      if (auto *OpI = dyn_cast<Instruction>(Op.get())) {
-        auto It = DDG.InstToIdx.find(OpI);
-        if (It != DDG.InstToIdx.end()) {
-          unsigned PIdx = It->second;
-          if (Rem[PIdx] > 0 && --Rem[PIdx] == 0 && Counted[PIdx]) {
-            Counted[PIdx] = false;
-            SchedCurVGPR =
-                std::max(0, SchedCurVGPR - getVGPRSlots(OpI->getType(), DL));
-          }
-        }
-      }
-    }
-  };
-
-  auto estimateNodeVGPRDelta = [&](const ContractNode &CN) -> int {
-    int Produced = 0, Killed = 0;
-    auto scanSide = [&](const BlockDDG &DDG,
-                        const SmallVectorImpl<unsigned> &Rem,
-                        const SmallVectorImpl<bool> &Counted, unsigned Idx) {
-      for (Use &Op : DDG.Insts[Idx]->operands()) {
-        if (auto *OpI = dyn_cast<Instruction>(Op.get())) {
-          auto It = DDG.InstToIdx.find(OpI);
-          if (It != DDG.InstToIdx.end() && Rem[It->second] == 1 &&
-              Counted[It->second])
-            Killed += getVGPRSlots(OpI->getType(), DL);
-        }
-      }
-    };
-    if (CN.Kind == ContractNode::CK_MERGE) {
-      if (LiveRemUsesL[CN.IL] > 0 || LiveRemUsesR[CN.IR] > 0)
-        Produced += getVGPRSlots(DDGL.Insts[CN.IL]->getType(), DL);
-      scanSide(DDGL, LiveRemUsesL, CountedL, CN.IL);
-      scanSide(DDGR, LiveRemUsesR, CountedR, CN.IR);
-    } else if (CN.Kind == ContractNode::CK_LEFT) {
-      if (LiveRemUsesL[CN.IL] > 0)
-        Produced += getVGPRSlots(DDGL.Insts[CN.IL]->getType(), DL);
-      scanSide(DDGL, LiveRemUsesL, CountedL, CN.IL);
-    } else {
-      if (LiveRemUsesR[CN.IR] > 0)
-        Produced += getVGPRSlots(DDGR.Insts[CN.IR]->getType(), DL);
-      scanSide(DDGR, LiveRemUsesR, CountedR, CN.IR);
-    }
-    return Produced - Killed;
-  };
+  // Stage-2 default scheduling (unchanged Release baseline path)
 
   auto dependsOnBranchVal = [&](unsigned Idx, bool IsLeft) -> bool {
     const BlockDDG &DDG = IsLeft ? DDGL : DDGR;
@@ -2014,14 +2228,6 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
              dependsOnBranchVal(CN.IL, true);
     return !canSafelySpeculate(DDGR.Insts[CN.IR]) ||
            dependsOnBranchVal(CN.IR, false);
-  };
-
-  auto nodeNormPos = [&](const ContractNode &CN) -> double {
-    double InvL = 1.0 / static_cast<double>(std::max(1u, NL));
-    double InvR = 1.0 / static_cast<double>(std::max(1u, NR));
-    if (CN.Kind == ContractNode::CK_MERGE)
-      return std::min(CN.IL * InvL, CN.IR * InvR);
-    return (CN.Kind == ContractNode::CK_LEFT) ? (CN.IL * InvL) : (CN.IR * InvR);
   };
 
   DenseMap<const Value *, int> SimValIdL, SimValIdR;
@@ -2230,140 +2436,6 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       }
     }
     Segs.assign(Out.begin(), Out.end());
-  };
-
-  // Optimization: sink SPECULATE_L/R ops from a SHARED segment into an
-  // immediately following BRANCH segment on the same side if ALL their users
-  // and DDG successors live inside that branch segment (avoids pointless
-  // speculation!). When SinkNonTrailing is true, scans past MERGE steps as
-  // well since pure non-memory ops have no memory ordering edges.
-  auto sinkExclusiveSpecs = [&](SmallVectorImpl<B2BSegment> &Segs,
-                                bool SinkNonTrailing) {
-    for (unsigned S = 0; S + 1 < Segs.size(); ++S) {
-      if (Segs[S].IsBranch || !Segs[S + 1].IsBranch)
-        continue;
-      auto &Shared = Segs[S].SharedSteps;
-      auto &NextBr = Segs[S + 1];
-
-      SmallPtrSet<const Instruction *, 16> BrLSet(
-          NextBr.BranchLeftInsts.begin(), NextBr.BranchLeftInsts.end());
-      SmallPtrSet<const Instruction *, 16> BrRSet(
-          NextBr.BranchRightInsts.begin(), NextBr.BranchRightInsts.end());
-
-      SmallVector<Instruction *, 4> SunkL, SunkR;
-      if (!SinkNonTrailing) {
-        while (!Shared.empty()) {
-          const auto &Back = Shared.back();
-          if (Back.StepKind == B2BStep::SPECULATE_L &&
-              !NextBr.BranchLeftInsts.empty()) {
-            bool OnlyInBrL = true;
-            for (User *Usr : Back.LeftI->users()) {
-              auto *UI = dyn_cast<Instruction>(Usr);
-              if (!UI || !BrLSet.count(UI)) {
-                OnlyInBrL = false;
-                break;
-              }
-            }
-            if (OnlyInBrL) {
-              SunkL.push_back(Back.LeftI);
-              BrLSet.insert(Back.LeftI);
-              Shared.pop_back();
-              continue;
-            }
-          } else if (Back.StepKind == B2BStep::SPECULATE_R &&
-                     !NextBr.BranchRightInsts.empty()) {
-            bool OnlyInBrR = true;
-            for (User *Usr : Back.RightI->users()) {
-              auto *UI = dyn_cast<Instruction>(Usr);
-              if (!UI || !BrRSet.count(UI)) {
-                OnlyInBrR = false;
-                break;
-              }
-            }
-            if (OnlyInBrR) {
-              SunkR.push_back(Back.RightI);
-              BrRSet.insert(Back.RightI);
-              Shared.pop_back();
-              continue;
-            }
-          }
-          break;
-        }
-      } else {
-        SmallVector<bool, 32> Removed(Shared.size(), false);
-        for (int K = static_cast<int>(Shared.size()) - 1; K >= 0; --K) {
-          const auto &St = Shared[K];
-          if (St.StepKind == B2BStep::SPECULATE_L &&
-              !NextBr.BranchLeftInsts.empty()) {
-            bool OnlyInBrL = true;
-            for (User *Usr : St.LeftI->users()) {
-              auto *UI = dyn_cast<Instruction>(Usr);
-              if (!UI || !BrLSet.count(UI)) {
-                OnlyInBrL = false;
-                break;
-              }
-            }
-            if (OnlyInBrL) {
-              unsigned IdxL = DDGL.InstToIdx[St.LeftI];
-              for (unsigned Succ : DDGL.Succs[IdxL]) {
-                if (!BrLSet.count(DDGL.Insts[Succ])) {
-                  OnlyInBrL = false;
-                  break;
-                }
-              }
-            }
-            if (OnlyInBrL) {
-              SunkL.push_back(St.LeftI);
-              BrLSet.insert(St.LeftI);
-              Removed[K] = true;
-            }
-          } else if (St.StepKind == B2BStep::SPECULATE_R &&
-                     !NextBr.BranchRightInsts.empty()) {
-            bool OnlyInBrR = true;
-            for (User *Usr : St.RightI->users()) {
-              auto *UI = dyn_cast<Instruction>(Usr);
-              if (!UI || !BrRSet.count(UI)) {
-                OnlyInBrR = false;
-                break;
-              }
-            }
-            if (OnlyInBrR) {
-              unsigned IdxR = DDGR.InstToIdx[St.RightI];
-              for (unsigned Succ : DDGR.Succs[IdxR]) {
-                if (!BrRSet.count(DDGR.Insts[Succ])) {
-                  OnlyInBrR = false;
-                  break;
-                }
-              }
-            }
-            if (OnlyInBrR) {
-              SunkR.push_back(St.RightI);
-              BrRSet.insert(St.RightI);
-              Removed[K] = true;
-            }
-          }
-        }
-        if (!SunkL.empty() || !SunkR.empty()) {
-          SmallVector<B2BStep, 32> Kept;
-          Kept.reserve(Shared.size());
-          for (unsigned K = 0; K < Shared.size(); ++K)
-            if (!Removed[K])
-              Kept.push_back(Shared[K]);
-          Shared = std::move(Kept);
-        }
-      }
-
-      if (!SunkL.empty()) {
-        std::reverse(SunkL.begin(), SunkL.end());
-        NextBr.BranchLeftInsts.insert(NextBr.BranchLeftInsts.begin(),
-                                      SunkL.begin(), SunkL.end());
-      }
-      if (!SunkR.empty()) {
-        std::reverse(SunkR.begin(), SunkR.end());
-        NextBr.BranchRightInsts.insert(NextBr.BranchRightInsts.begin(),
-                                       SunkR.begin(), SunkR.end());
-      }
-    }
   };
 
   sinkExclusiveSpecs(Plan.Segments, /*SinkNonTrailing=*/false);
