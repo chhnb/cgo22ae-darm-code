@@ -1,87 +1,78 @@
-# Frozen State — `v3.0-unified-pipeline`
+# Frozen State — `exp/unified-objective` (`U1a → U1b → U1c → U1d`)
 
-**Branch:** `refactor/unified-pipeline` · **Tag:** `v3.0-unified-pipeline` · **Baseline preserved untouched:** `release/lagrangian-stage1` (`v2.0-lagrangian-stage1`, `443bbf7bf`)  
-**Policy:** Pure architectural unification, solver integration, and deterministic hardening. **Zero cost-model formulas or constant values were altered** relative to `exp/full-ilp`.
-
----
-
-## 1. Unified Main Path & Default Flags
-
-```
-Region Layer (CFMelder.cpp)         : Principled 3-option (a/b/c) sandbox-evaluated TreeDP
-  -> Block-Pair Layer (DDGB2BMelder): Built-in HiGHS C++ 2-way guard-segment MILP (FullILPSolver.cpp)
-                                      with exact A1-A4 + TOPO carryover + Z1* valid inequality;
-                                      deterministic LP-iter & per-function budgets -> LagFlow fallback
-  -> Codegen Layer (DDGB2BMelder)   : Direct emission from ILP (u, v, o, g, h) plan +
-                                      intra-layer low-VGPR scheduling + pure-diamond flattening
-```
-
-| Flag / Build Option | Default | Role |
-|---|---|---|
-| CMake `-DDARM_WITH_HIGHS` | `ON` (auto-`OFF` if HiGHS absent) | Links HiGHS C++ API (`libhighs`, tested with `1.16.0`); cleanly falls back to LagFlow when `OFF` |
-| `-cfmelder -cfmelder-b2b-mode=ddg -darm-region-tree-dp` | Main path invocation | Enables unified DDG block-pair melding + 3-option TreeDP |
-| `-darm-use-builtin-ilp` | `true` | Built-in HiGHS 2-way MILP on main path (`false` = LagFlow-only baseline) |
-| `-darm-ilp-max-lp-iters` | `120000` | Primary machine-independent per-block LP simplex-iteration budget, scaled inversely with `NL+NR`: `clamp(120000 * 100 / max(100, NL+NR), 8000, 120000)` via HiGHS interrupt callbacks |
-| `-darm-ilp-fn-max-lp-iters` | `400000` | Deterministic per-function cumulative LP-iteration cap (excess blocks fall back to LagFlow) |
-| `-darm-ilp-max-nodes` | `2000` | Secondary deterministic MIP node cap per block |
-| `-darm-ilp-max-cands` | `25000` | Max pair/candidate size (`|P|` and `|C|`) for MILP (larger blocks use CSR LagFlow) |
-| `-darm-ilp-time-limit` | `60.0` (s) | Wall-clock safety net only (logged whenever hit; **0 / 448** triggers across 33 configs) |
-| `-darm-ilp-audit` / `-darm-audit-ddg` | `false` | Per-block `ILP_SOLVE` (Certified/Gap/iters/ms/`tl_ratio`) and B3 emission audit logs |
-
-Cost constants live in a single centralized struct [DARMCostModel.h](llvm/lib/Transforms/CFMelder/DARMCostModel.h); Stage-1 instance construction and LagFlow live in a single header [LagrangianFlowMatcher.h](llvm/lib/Transforms/CFMelder/LagrangianFlowMatcher.h) shared by `opt` and [experiments/lag_offline_verify.cpp](experiments/lag_offline_verify.cpp).
+**Branch:** `exp/unified-objective` (based on untouched tag `v3.0-unified-pipeline`, `123cb571b`)  
+**Untouched Baselines:** `release/lagrangian-stage1` / `v2.0-lagrangian-stage1` (`443bbf7bf`), `v3.0-unified-pipeline` (`123cb571b`)
 
 ---
 
-## 2. Real-GPU Verification Summary (`z390`, AMD Radeon VII `gfx906`, ROCm 6.3.4)
+## 1. Unified Objective & Pipeline Architecture
 
-Measured with single-process warmup + interleaved rounds (OSS & `lud_bs8`: 19 rounds; other Fig.7: 11 rounds). Verdict rule: `|Δ| > 0.5%`, 10,000-resample Bootstrap 95% CI excluding `1.0`, and exact two-sided Wilcoxon signed-rank `p < 0.05`. Correctness: **100% PASS** on all configs.
+All three optimization layers (Stage-1 HiGHS 2-way MILP, Stage-2 B2B breakdown, and Region-level B2B/R2R/B2R evaluation) call the single canonical objective **`DARMCostModel::evaluate(DARMCostTerms)`** in [DARMCostModel.h](llvm/lib/Transforms/CFMelder/DARMCostModel.h):
 
-| Config | VGPR (`LG -> Main`) | `New_Main / New_LG` (95% CI, exact `p`) | `New_Main / Off_FT` | Primary Attribution |
-|---|---:|---|---|---|
-| `rsbench_faddeeva` | `52 -> 126` | **`1.0689x`** `[1.0683, 1.0690]`, `p=4e-6` (**FASTER, +6.89%**) | `1.0045x` (NOISE; `0.0948` vs `0.0953 ms`) | **Stage-1 exact solve** (LagFlow abandoned `365×37`; ILP finds `obj=165.0`, `H=2`) |
-| `athena_hlld` | `153 -> 153` | **`1.0192x`** `[1.0188, 1.0199]`, `p=4e-6` (**FASTER, +1.92%**) | `1.0006x` (NOISE) | **TreeDP** (`LT/LG = 1.0186x`, identical under ILP and LagFlow) |
-| `pcm_bs64` | `31 -> 32` | **`1.0069x`** `[1.0069, 1.0070]`, `p=0.0010` (**FASTER, +0.69%**) | `1.0000x` (NOISE) | **Stage-1 exact solve / matching** (vs fixed `New_LG` baseline) |
-| `pcm_bs32` | `31 -> 32` | **`0.9889x`** `[0.9889, 0.9890]`, `p=0.0010` (**SLOWER, −1.11%**) | `1.0000x` (NOISE) | **Stage-1 VGPR blindness** (aggressive merge inflates VGPR `31 -> 32` with no Stage-1 VGPR term; see `KNOWN_ISSUES.md` #3) |
-| `lud_bs8` | `45 -> 70` | `1.0018x` `[1.0002, 1.0045]`, `p=0.0181` (**NOISE**, `<0.5%`) | `0.9995x` (NOISE) | **2-way modeling** reduces branch segments `10 -> 8`, but VGPR rise (`45 -> 70`) offsets wall-clock gain |
-| `lud_bs16` | `158 -> 186` | `0.9955x` `[0.9801, 1.0224]`, `p=0.765` (NOISE) | `1.0025x` (NOISE) | Alternate equal-objective optimal matching (`+28` VGPR, same wave tier) |
-| `lud_bs32` | `102 -> 99` | `1.0017x` `[0.9923, 1.0168]`, `p=0.465` (NOISE) | `1.0016x` (NOISE) | Alternate equal-objective matching (`if.then138` Certified, `for.inc95`/`if.then` LagFlow) |
-| `cholla_exact` | `125 -> 125` | `0.9996x` `[0.9995, 0.9996]` (NOISE) | `0.9992x` (NOISE) | `if.then24.i` Certified `Optimal+TOPO` (`69.0`, `H=3`); neutral runtime |
-| `cholla_hlld` | `132 -> 132` | `0.9974x` `[0.9966, 0.9985]` (NOISE) | `0.9975x` (NOISE) | Alternate equal-objective optimal matching; neutral runtime |
+$$\text{evaluate}(T) = \text{MergedBenefit} - \text{SelectCost} - \text{GuardSegmentCost} - \text{FlipXorCost} + \text{EliminatedBranchCredit}$$
 
-*(Earlier 2×2 TreeDP evaluation on the remaining 24 configs confirmed `quantlib_ivol`, `pcm_bs128`, `pcm_bs256`, `hydro_cal`, `srad`, `nqu`, `bit`, `dct`, `ms`, `opencv_hsv_lab`, `su2_ausm_up` have zero regressions under 3-option TreeDP.)*
-
----
-
-## 3. Compile Time, Certification & Verification Matrix (All 33 Configs)
-
-| Metric | Frozen `v3.0-unified-pipeline` Result |
+| Term | Empirical / Model Basis |
 |---|---|
-| Unit tests (`test_b2b/*.ll`, 3 modes) | **26 / 26 PASS** |
-| `opt -verify` + B3 ILP emission audit | **33 / 33 PASS**, **899 emits, 0 errors** (`H_mis=0, seg_mis=0, net_mis=0`) |
-| Unique ILP blocks & Certified rate | **435 / 448 Certified (97.10%)**, 11 LagFlow fallbacks, **0 wall-clock trips** (`max tl_ratio = 0.3225`) |
-| Objective parity vs offline `b1_plans_full` | **437 / 437 (100.0%)** exact integer-objective match, **0 degraded** |
-| Reproducibility (single-threaded, `random_seed=0`) | **33 / 33 × 5 sequential runs = 0 diffs** + **8-way concurrent burst (41 runs) = 0 diffs** |
-| **Total 33-config compile time (solo)** | **Built-in ILP: `86.43 s`** vs **LagFlow-only: `46.37 s`** (after CSR LagFlow setup optimization: `lud_bs32` dropped from `220.99s -> 14.88s` ILP / `432.91s -> 20.47s` LagFlow) |
+| `MergedBenefit` | $\sum_{(u,v)} (\min(W_u, W_v) + \text{CoalesceBonus})$ (`TTI::getUserCost` + AMDGPU `div`/`rem` weights, `+3.0` same-base memory coalescing) |
+| `SelectCost` | Per-target `SelectSigmaTable` measured on `gfx906` (`ROCm 6.3.4 opt -O3 + llc -O3`, 108 kernel pairs in `experiments/sigma_microbench/measure_gfx906_sigma.py`): `i1(var,var)=5.0` (feeding `br`/`select`; `3.0` for `zext`), `i1(var,const)=1.0`, `i1(const,const)=0.0`; non-`i1` = `Diff32bWords + NonInline32bConstWords`; `ptr32(var,const_gep)=2.0`. NVPTX retains unmeasured legacy fallback. Covers B2B data & exit-PHI selects (including `UnmodeledExitSel`), R2R `r2r.cond.sel`, B2R `ExtraCondBr` (`1.0`), and B2R `rr.store.sel`. |
+| `GuardSegmentCost` | $\kappa_1 = 4.0$ (1-way guard: `s_and_saveexec_b64 + s_cbranch_execz + s_or_b64` + wait/CF overhead), $\kappa_2 = 7.0$ (2-way guard & R2R exit mismatch: exact 7 EXEC-mask/branch ops measured on `gfx906`), plus B2R `SafeRMWStore` scratch load (`3.0` per 32-bit word, measured `+4` total for `i32` / `+9` for `i64` in `experiments/sigma_microbench/measure_gfx906_r2r_b2r.py`). |
+| `FlipXorCost` | `0.0` when `RightCond` is `CmpInst`/constant (`v_cmp` inverts in-place on `gfx906`), `1.0` (`s_xor_b64`) otherwise. |
+| `EliminatedBranchCredit` | $\kappa_2 = 7.0$ when an outer 2-way divergent branch is eliminated (canonical diamond B2B, R2R, B2R). |
+| Loop weighting | Single canonical `DARMCostModel::getLoopWeight(BB, LI) = 1 + depth` (`0/33` IR diffs vs `1+2·depth` and trip-count). |
+| Profitability | Strict `evaluate() > 0` (`MinNetGainThreshold = 0.0`, no `similarity >= 0.2` gate in DDG mode). |
+| Exact Alignment | B2R enumerates all `MergeableBlocks` with admissible UB pruning (`44.3%` pruned across 26 sites); R2R exhaustively enumerates all $2^k$ flip orientations for $k \le 6$ (`0/110` hit fallback) with memoized `planBlockPair`. |
+| Codegen & Safety | `SPECULATE_L/R` placed right before first user; intra-layer low-VGPR tie-breaker retained after ablation (`lud_bs16` avoids `247→256 VGPR` + `100B` scratch spill); cascade safety cap `max(256, 4·InitialBBs)` (`max = 37` iters, `0` cap hits); fixed `rr.redun.load` B2R predication soundness bug. |
 
-Key per-config solo compile times (Built-in ILP / LagFlow-only): `rsbench_faddeeva` `19.42s / 0.18s`, `lud_bs32` `14.88s / 20.47s`, `lud_bs8` `14.88s / 0.35s`, `hydro_cal` `9.43s / 3.12s`, `lud_bs16` `8.89s / 0.86s`, `pcm_bs128` `8.63s / 16.20s`, `cholla_exact` `5.27s / 0.03s`, `pcm_bs256` `1.96s / 3.39s`, all other 25 configs `<= 0.75s` each (`3.07s` combined).
+**Deleted constants & gates (U1a–U1c):**
+- All continuous register-pressure terms (`CostRegWeight`, `VGPRDelta`, `OccDropWeight`, `TailSlope`, `0.75` scaling, `HighPressureFloor`, `HotPeak + 4`, `4.0x`/`8.0x` cliffs)
+- `CostSpecFactor` (`0.25·W` → $\alpha_{\text{spec}}=0$)
+- All 8 ablated reg/spec gates (`-darm-max-block-vgpr-peak`, `-darm-spec-vgpr-cap`, `-darm-max-spec-cost`, `-darm-protect-hot-loop-cold-path`, `-darm-reg-delta-thresh`, `HighPressureSplitCliff`, `SplitFragmentationReject`, `MultiTierOccDropReject`)
+- B2R double-charged `-κ1·TotalSplits`, B2R `0.5·ExtraBlocks` (`+0` ISA on `gfx906`), R2R `-3.0` exit constant, R2R `TotalSplits>=2 && SubPlanNetSum<=0` gate, arbitrary `2.0` loop multiplier, arbitrary `MinNetGainThreshold=1.0`, DDG `similarity >= 0.2` gate, and heuristic `i1=0.5` / `+0.75` select constants.
 
 ---
 
-## 4. Next-Stage Input (`KNOWN_ISSUES.md`)
+## 2. Correctness, Determinism & Compile-Time Matrix (All 33 Configs)
 
-All six unfixed cross-layer scoring discrepancies (B2R double-charged splits, Stage-1 $\alpha_{\text{spec}}=0$ vs Stage-2 `0.25`, Stage-1 VGPR/occupancy omission driving `pcm_bs32`'s `−1.11%`, external exit-PHI selects, NVPTX surcharge asymmetry, loop-depth weighting), the full hardcoded-constant inventory, and the four underlying pointer-order container root causes of PHI nondeterminism are cataloged with exact file/line references in **[KNOWN_ISSUES.md](KNOWN_ISSUES.md)**.
+| Metric | `v3.0-unified-pipeline` | `U1` (`exp/unified-objective`) |
+|---|---|---|
+| Unit tests (`test_b2b/*.ll`, 3 DDG modes) | **26 / 26 PASS** | **26 / 26 PASS** (78 / 78 runs) |
+| `opt -verify` (all 33 configs) | **33 / 33 PASS** | **33 / 33 PASS** |
+| Direct B3 audit (`obj_full == net`, `exit_const == 0`, `unm == 0`) | 899 emits, 0 errors (with `ExitConst` + `Unm` offsets) | **949 emits, 0 errors, `max_resid = 0.0029`** (zero offset!) |
+| Unique ILP blocks & Certified rate | **435 / 448 (97.10%)**, `tl=0`, `max_tl_ratio=0.3225` | **469 / 484 (96.90%)**, `tl=0`, `max_tl_ratio=0.3254` |
+| Determinism (5× sequential + 8-way concurrent) | 0 diffs / 0 diffs | **0 diffs (165 runs) / 0 diffs (33 runs)** |
+| Cascade loop iterations (72 functions) | uninstrumented | **max = 37** (`bit_bs256`, cap `868`), **`hit_cap = 0`** |
+| Sequential 33-config compile time (exact Commit D flags) | **86.43 s** | **173.44 s** (+exact B2R/R2R enumeration & `sim=0` bypass) |
 
 ---
 
-## 5. One-Click Reproduction
+## 3. Real-GPU Verification on `z390` (AMD Radeon VII `gfx906`, ROCm 6.3.4)
 
-```bash
-# 1. Build opt (DARM_WITH_HIGHS=ON) and run all 26 unit tests across 3 modes
-./experiments/reproduce_v3.sh --unit
+All **16 / 33 configs** whose IR changed vs `v3.0` (exact Commit D flags; all 17 unchanged configs are byte-identical to `v3.0`). Single warm process + interleaved rounds (19 rounds OSS & `hydro_cal`, 11 rounds PCM/LUD, 15 rounds SRAD). Verdict rule: `|Δ| > 0.5%`, 95% Bootstrap CI (10,000 resamples) excludes `1.0`, exact two-sided Wilcoxon `p < 0.05`. Numerical correctness: **16 / 16 PASS**.
 
-# 2. Run unified main path on a single IR with ILP/B3 audit + 2x byte-exact determinism check
-./experiments/reproduce_v3.sh --ir test_b2b/test_01_simple.ll
+| Config | Attribution | ISA (`LG / v3 / U1`) | VGPR (`LG / v3 / U1`) | `U1 / New_LG` | `U1 / v3_Main` | Verdict |
+|---|---|---:|---:|---|---|---|
+| `rsbench_faddeeva` | `U1a` | `962 / 936 / 925` | `52 / 126 / 78` | **`1.0893x`** (`+8.93%`) | **`1.0195x`** (`+1.95%`) | **FASTER** (both!) |
+| `pcm_bs128` | `U1a → U1b` | `3102 / 3102 / 2599` | `175 / 175 / 175` | **`1.0719x`** (`+7.19%`) | **`1.0712x`** (`+7.12%`) | **FASTER** (both!) |
+| `cholla_exact` | `U1a → U1b → U1c` | `3449 / 3387 / 3132` | `125 / 125 / 125` | **`1.0271x`** (`+2.71%`) | **`1.0259x`** (`+2.59%`) | **FASTER** (both!) |
+| `pcm_bs32` | `U1a → U1b` | `587 / 613 / 588` | `31 / 32 / 33` | `1.0010x` (NOISE) | **`1.0122x`** (`+1.22%`) | **Fixed `v3`'s −1.1%!** |
+| `cholla_hlld` | `U1b` | `964 / 960 / 948` | `132 / 132 / 142` | `1.0010x` (NOISE) | `1.0038x` (NOISE) | NOISE |
+| `lud_bs8` | `U1a` | `1307 / 1241 / 1235` | `45 / 70 / 68` | `1.0033x` (NOISE) | `0.9968x` (NOISE) | NOISE |
+| `lud_bs16` | `U1a` | `3684 / 3709 / 3632` | `158 / 186 / 184` | `1.0010x` (NOISE) | `1.0021x` (NOISE) | NOISE |
+| `quantlib_ivol` | `U1a` | `1402 / 1402 / 1397` | `54 / 54 / 54` | `1.0003x` (NOISE) | `1.0002x` (NOISE) | NOISE |
+| `pcm_bs256` | `U1a → U1b` | `1631 / 1631 / 1381` | `100 / 100 / 100` | `1.0000x` (NOISE) | `1.0000x` (NOISE) | NOISE |
+| `opencv_hsv_lab` | `U1b → U1c` | `768 / 768 / 768` | `20 / 20 / 20` | `0.9996x` (NOISE) | `0.9904x` (NOISE) | NOISE |
+| `srad_bs32` | `U1a → U1b → U1c` | `559 / 559 / 557` | `20 / 20 / 20` | `0.9957x` (NOISE) | `1.0049x` (NOISE) | NOISE |
+| `srad_bs16` | `U1a → U1b → U1c` | `557 / 557 / 556` | `20 / 20 / 20` | `0.9931x` (NOISE) | `0.9910x` (NOISE) | NOISE |
+| `pcm_bs64` | `U1a → U1b` | `587 / 613 / 588` | `31 / 32 / 33` | `1.0007x` (NOISE) | **`0.9939x`** (`−0.61%`) | **SLOWER vs `v3`** (parity w/ `LG`) |
+| `su2_ausm_up` | `U1b` | `490 / 490 / 492` | `82 / 82 / 82` | **`0.9917x`** (`−0.83%`) | **`0.9921x`** (`−0.79%`) | **SLOWER** (`U1b`: `SpecCost=0`) |
+| `athena_hlld` | `U1b → U1c` | `889 / 858 / 972` | `153 / 153 / 154` | **`0.9829x`** (`−1.71%`) | **`0.9641x`** (`−3.59%`) | **SLOWER** (`U1b`: `SpecCost=0`) |
+| `hydro_cal` | `U1a → U1b → U1c` | `4807 / 4806 / 4180` | `61 / 61 / 62` | **`0.8296x`** (`−17.04%`) | **`0.8293x`** (`−17.07%`) | **SLOWER** (`U1c`: `sim=0` + `U1b`: `SpecCost=0`) |
 
-# 3. Run full benchmark IR directory (opt -verify, B3 audit, Certified %, 5x determinism)
-./experiments/reproduce_v3.sh --bench-dir /path/to/bench_ir
-```
+### Per-Commit Bisection of the 4 Regressions (`v3_Main → U1a → U1b → U1c`)
+
+| Config | `U1a / v3` | `U1b / v3` | `U1c / v3` | Pinpointed Root Cause |
+|---|---|---|---|---|
+| `hydro_cal` | `0.9998x` (NOISE) | **`0.9880x`** (`−1.20%`) | **`0.8291x`** (`−17.09%`) | `U1b` (`SpecCost=0`, `−1.2%`) + **`U1c` bypassing `sim>=0.2`** (`−16.1%`): merged low-similarity asymmetric boundary branch (`%489`, 2181→416 IR lines) where coherent wavefronts previously skipped the cold arm via `s_cbranch_execz`. |
+| `athena_hlld` | `0.9998x` (NOISE) | **`0.9672x`** (`−3.28%`) | **`0.9640x`** (`−3.60%`) | **`U1b` setting `SpecCost=0`**: merged asymmetric `%cmp716` (`if.then717` vs `if.else739`), speculating ~35 FP64 ops (`+105` ISA) onto coherent wavefronts that previously skipped the untaken arm. |
+| `su2_ausm_up` | `0.9998x` (NOISE) | **`0.9922x`** (`−0.78%`) | **`0.9904x`** (`−0.96%`) | **`U1b` setting `SpecCost=0`**: merged `%cmp132` (`if.then133` 12 FP64 ops vs `if.else` 1 FP64 op), forcing supersonic wavefronts to execute 11 speculated FP64 ops. |
+| `pcm_bs64` | **`0.9932x`** (`−0.68%`) | `0.9939x` | `0.9939x` | **`U1a` empirical `σ(i1)=5`**: reverted `v3`'s accidental `+0.7%` schedule artifact on `for.body25` back to `New_LG`'s clean 587-ISA plan (`U1/LG = 1.0007x` NOISE), while fixing `pcm_bs32` (`+1.22%` vs `v3`). |

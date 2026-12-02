@@ -73,3 +73,11 @@ Every item is tagged with one of:
 | **2** | `DominanceFrontier DF` (`std::set<BasicBlock *>`) | `RegionReplicator.cpp:302, 336` | **仍未解决** (mitigated) | Mitigated by `canonicalizePHIIncomingOrder`; deferred. |
 | **3** | `SmallSet<BasicBlock *, 32>` & `SmallSet<Instruction *, 32>` | `RegionReplicator.cpp:59, 306` | **仍未解决** (mitigated) | Mitigated by `canonicalizePHIIncomingOrder`; deferred. |
 | **4** | `SmallPtrSet<BasicBlock *, 32> ErasedBBs` | `MultiWayMelder.cpp:2306` | **仍未解决** (mitigated) | Benign for IR order; deferred. |
+
+---
+
+## 4. Open Modeling Limitation Discovered in U1d Real-GPU Bisection
+
+| # | Limitation | Status | Real-GPU Evidence (`z390`, `gfx906`) |
+|---|---|---|---|
+| **1** | **Dynamic wavefront coherence (`s_cbranch_execz` fast-path skip) vs static $\alpha_{\text{spec}} = 0$ & unrestricted asymmetric merging** | **仍未解决** (new finding from U1d) | The unified static objective assumes every branch not proven statically uniform by `GPUDivergenceAnalysis` executes both arms on every wavefront ($\alpha_{\text{spec}} = 0$, no similarity floor). Real-GPU bisection showed that on spatially coherent physics kernels (`hydro_cal` `−17.07%` from `U1c` `sim=0` + `−1.20%` from `U1b`; `athena_hlld` `−3.28%` from `U1b`; `su2_ausm_up` `−0.78%` from `U1b`), dynamically coherent wavefronts previously skipped the untaken arm via `s_cbranch_execz`, so speculating large asymmetric unmatched bodies increases dynamic wavefront work even while reducing static ISA. Addressing this requires a principled dynamic-coherence / expected-divergence probability model ($p_{\text{div}} < 1$, where unmatched speculation costs $(1 - p_{\text{div}})\cdot W$ rather than $0$). |
