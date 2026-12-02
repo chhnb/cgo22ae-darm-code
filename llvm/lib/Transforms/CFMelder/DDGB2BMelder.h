@@ -322,7 +322,7 @@ public:
                                            DARMProfileInfo *Profile = nullptr);
 
   /// Attach dynamic wavefront profile info (owned by CFMelder pass).
-  void setProfile(const DARMProfileInfo *P) { Profile = P; }
+  void setProfile(DARMProfileInfo *P) { Profile = P; }
 
   /// Suppress audit logging & JSON dumping during dry-run Tree DP scoring.
   /// Optional OrigFnName preserves FNV-1a plan lookup on cloned sandbox functions.
@@ -341,7 +341,7 @@ private:
   AAResults *AA;
   const DominatorTree *DT;
   const LoopInfo *LI;
-  const DARMProfileInfo *Profile = nullptr;
+  DARMProfileInfo *Profile = nullptr;
   bool SilentDryRun = false;
   std::string HashFnNameOverride;
   SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;

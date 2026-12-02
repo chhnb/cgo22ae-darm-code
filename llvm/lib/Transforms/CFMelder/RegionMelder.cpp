@@ -949,6 +949,13 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
     double BestGain = -1e30;
     unsigned BestMerged = 0, BestSplits = 0;
 
+    // Build deterministic BB index map so Iso.Mapping iteration never depends
+    // on DenseMap pointer-hash order.
+    DenseMap<const BasicBlock *, unsigned> BBOrder;
+    unsigned BBOrdIdx = 0;
+    for (const BasicBlock &BB : *ParentFn)
+      BBOrder[&BB] = BBOrdIdx++;
+
     for (unsigned IsoIdx = 0; IsoIdx < IsoList->size(); ++IsoIdx) {
       const RegionIsomorphism &Iso = (*IsoList)[IsoIdx];
 
@@ -961,16 +968,31 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         double PairUB;
         double MinBrCost;
       };
+      SmallVector<std::pair<BasicBlock *, BasicBlock *>, 16> SortedIsoPairs;
+      SortedIsoPairs.reserve(Iso.Mapping.size());
+      for (const auto &KV : Iso.Mapping) {
+        if (KV.first == ExitBlocks.first && KV.second == ExitBlocks.second)
+          continue;
+        SortedIsoPairs.push_back({KV.first, KV.second});
+      }
+      std::sort(SortedIsoPairs.begin(), SortedIsoPairs.end(),
+                [&](const std::pair<BasicBlock *, BasicBlock *> &A,
+                    const std::pair<BasicBlock *, BasicBlock *> &B) {
+                  unsigned OA = BBOrder.lookup(A.first);
+                  unsigned OB = BBOrder.lookup(B.first);
+                  if (OA != OB)
+                    return OA < OB;
+                  return BBOrder.lookup(A.second) < BBOrder.lookup(B.second);
+                });
+
       SmallVector<IsoPairInfo, 16> PairInfos;
-      PairInfos.reserve(Iso.Mapping.size());
+      PairInfos.reserve(SortedIsoPairs.size());
       double RunningUB =
           OuterCredit - (ExitMismatch ? OuterNBr * CM.CostSplit2Way : 0.0);
 
-      for (const auto &KV : Iso.Mapping) {
+      for (const auto &KV : SortedIsoPairs) {
         BasicBlock *BL = KV.first;
         BasicBlock *BR = KV.second;
-        if (BL == ExitBlocks.first && BR == ExitBlocks.second)
-          continue;
         unsigned DL_ = getNestingDepth(BL, MA.getDivergentBlock());
         unsigned DR_ = getNestingDepth(BR, MA.getDivergentBlock());
         bool IsEntryPair = (BL == EntryBlocks.first && BR == EntryBlocks.second);
@@ -1371,13 +1393,6 @@ bool RegionMelder::merge(unsigned Index) {
           INFO << "DDG-B2B committing canonical diamond merge (NetGain="
                << B2BPlanOut.Cost.getNetGain() << ")\n";
           if (Melder.emitCanonicalDiamond(B2BPlanOut)) {
-            if (Profile && Profile->hasProfile()) {
-              BasicBlock *NewShared =
-                  MA.getDivergentBlock()->getUniqueSuccessor();
-              if (NewShared)
-                Profile->recordMergedBlock(NewShared, EntryBlockL, EntryBlockR,
-                                           B2BPlanOut.Cost.NMergedCount);
-            }
             if (!SandboxDryRun) {
               BBToBBMeldings++;
               NumMeldings++;

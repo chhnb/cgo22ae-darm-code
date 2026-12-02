@@ -24,9 +24,11 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -88,12 +90,29 @@ struct DARMPairCounts {
 /// Per-function live wavefront profile table keyed by BasicBlock pointers.
 /// Loaded once at pass entry before CFMelder mutates CFG, projected through
 /// VMap on TreeDP clones, and updated monotonically when blocks merge/split.
+/// Uses LLVM CallbackVH watchers so deleted BasicBlocks (including inside
+/// SimplifyCFG) are automatically purged — preventing heap address reuse
+/// aliasing and guaranteeing 100% deterministic profile lookups.
 class DARMProfileInfo {
+  struct BBWatcher final : public CallbackVH {
+    DARMProfileInfo *Owner = nullptr;
+    const BasicBlock *Key = nullptr;
+    BBWatcher(DARMProfileInfo *O, const BasicBlock *BB)
+        : CallbackVH(const_cast<BasicBlock *>(BB)), Owner(O), Key(BB) {}
+    void deleted() override;
+    void allUsesReplacedWith(Value *NewV) override;
+  };
+
   bool Loaded = false;
   DenseMap<const BasicBlock *, double> BBCounts;
   DenseMap<const BasicBlock *, DARMBranchProf> BranchCounts;
   DenseMap<std::pair<const BasicBlock *, const BasicBlock *>, double>
       JointCounts;
+  DenseMap<const BasicBlock *, std::unique_ptr<BBWatcher>> Watchers;
+
+  void watchBB(const BasicBlock *BB);
+  void onBlockDeleted(const BasicBlock *BB);
+  void onBlockRAUW(const BasicBlock *OldBB, const BasicBlock *NewBB);
 
   static std::pair<const BasicBlock *, const BasicBlock *>
   canonPair(const BasicBlock *A, const BasicBlock *B) {
@@ -102,6 +121,11 @@ class DARMProfileInfo {
 
 public:
   DARMProfileInfo() = default;
+  ~DARMProfileInfo();
+  DARMProfileInfo(const DARMProfileInfo &) = delete;
+  DARMProfileInfo &operator=(const DARMProfileInfo &) = delete;
+  DARMProfileInfo(DARMProfileInfo &&Other) noexcept;
+  DARMProfileInfo &operator=(DARMProfileInfo &&Other) noexcept;
 
   bool hasProfile() const { return Loaded; }
 

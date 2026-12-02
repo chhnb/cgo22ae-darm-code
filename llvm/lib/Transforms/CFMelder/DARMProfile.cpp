@@ -143,6 +143,121 @@ double llvm::getDARMDefaultDivProb() {
 
 bool llvm::isDARMProfileAuditEnabled() { return OptDARMAuditProfile; }
 
+void DARMProfileInfo::BBWatcher::deleted() {
+  DARMProfileInfo *O = Owner;
+  const BasicBlock *K = Key;
+  setValPtr(nullptr);
+  if (O && K)
+    O->onBlockDeleted(K);
+}
+
+void DARMProfileInfo::BBWatcher::allUsesReplacedWith(Value *NewV) {
+  DARMProfileInfo *O = Owner;
+  const BasicBlock *K = Key;
+  if (O && K) {
+    if (const auto *NewBB = dyn_cast_or_null<BasicBlock>(NewV))
+      O->onBlockRAUW(K, NewBB);
+  }
+}
+
+DARMProfileInfo::~DARMProfileInfo() {
+  for (auto &KV : Watchers)
+    if (KV.second)
+      KV.second->Owner = nullptr;
+  Watchers.clear();
+}
+
+DARMProfileInfo::DARMProfileInfo(DARMProfileInfo &&Other) noexcept
+    : Loaded(Other.Loaded), BBCounts(std::move(Other.BBCounts)),
+      BranchCounts(std::move(Other.BranchCounts)),
+      JointCounts(std::move(Other.JointCounts)),
+      Watchers(std::move(Other.Watchers)) {
+  Other.Loaded = false;
+  for (auto &KV : Watchers)
+    if (KV.second)
+      KV.second->Owner = this;
+}
+
+DARMProfileInfo &DARMProfileInfo::operator=(DARMProfileInfo &&Other) noexcept {
+  if (this == &Other)
+    return *this;
+  for (auto &KV : Watchers)
+    if (KV.second)
+      KV.second->Owner = nullptr;
+  Watchers.clear();
+  Loaded = Other.Loaded;
+  BBCounts = std::move(Other.BBCounts);
+  BranchCounts = std::move(Other.BranchCounts);
+  JointCounts = std::move(Other.JointCounts);
+  Watchers = std::move(Other.Watchers);
+  Other.Loaded = false;
+  for (auto &KV : Watchers)
+    if (KV.second)
+      KV.second->Owner = this;
+  return *this;
+}
+
+void DARMProfileInfo::watchBB(const BasicBlock *BB) {
+  if (!BB)
+    return;
+  if (!Watchers.count(BB))
+    Watchers[BB] = std::make_unique<BBWatcher>(this, BB);
+}
+
+void DARMProfileInfo::onBlockDeleted(const BasicBlock *BB) {
+  BBCounts.erase(BB);
+  BranchCounts.erase(BB);
+  SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 16> DeadJoints;
+  for (const auto &JE : JointCounts) {
+    if (JE.first.first == BB || JE.first.second == BB)
+      DeadJoints.push_back(JE.first);
+  }
+  for (const auto &K : DeadJoints)
+    JointCounts.erase(K);
+  auto It = Watchers.find(BB);
+  if (It != Watchers.end()) {
+    It->second->Owner = nullptr;
+    Watchers.erase(It);
+  }
+}
+
+void DARMProfileInfo::onBlockRAUW(const BasicBlock *OldBB,
+                                  const BasicBlock *NewBB) {
+  if (!OldBB || !NewBB || OldBB == NewBB)
+    return;
+  // Transfer profile only if NewBB does not already have an entry.
+  auto BIt = BBCounts.find(OldBB);
+  if (BIt != BBCounts.end() && !BBCounts.count(NewBB)) {
+    double Val = BIt->second;
+    BBCounts[NewBB] = Val;
+    watchBB(NewBB);
+  }
+  auto BrIt = BranchCounts.find(OldBB);
+  if (BrIt != BranchCounts.end() && !BranchCounts.count(NewBB)) {
+    DARMBranchProf Val = BrIt->second;
+    BranchCounts[NewBB] = Val;
+    watchBB(NewBB);
+  }
+  SmallVector<std::pair<std::pair<const BasicBlock *, const BasicBlock *>,
+                        double>,
+              16>
+      NewJoints;
+  for (const auto &JE : JointCounts) {
+    if (JE.first.first == OldBB || JE.first.second == OldBB) {
+      const BasicBlock *Other =
+          (JE.first.first == OldBB) ? JE.first.second : JE.first.first;
+      if (Other != NewBB)
+        NewJoints.push_back({canonPair(NewBB, Other), JE.second});
+    }
+  }
+  for (const auto &NJ : NewJoints) {
+    if (!JointCounts.count(NJ.first)) {
+      JointCounts[NJ.first] = NJ.second;
+      watchBB(NewBB);
+    }
+  }
+}
+
 std::string DARMProfileInfo::getStableBBKey(const BasicBlock &BB,
                                             unsigned BBIndex) {
   if (!BB.getName().empty())
@@ -178,11 +293,15 @@ bool DARMProfileInfo::loadForFunctionFromFile(const Function &F,
     std::string Key = getStableBBKey(BB, Idx++);
     KeyToBB[Key] = &BB;
     auto BIt = FP.BBCounts.find(Key);
-    if (BIt != FP.BBCounts.end())
+    if (BIt != FP.BBCounts.end()) {
       BBCounts[&BB] = BIt->second;
+      watchBB(&BB);
+    }
     auto BrIt = FP.Branches.find(Key);
-    if (BrIt != FP.Branches.end())
+    if (BrIt != FP.Branches.end()) {
       BranchCounts[&BB] = BrIt->second;
+      watchBB(&BB);
+    }
   }
 
   for (const auto &JE : FP.Joints) {
@@ -190,6 +309,8 @@ bool DARMProfileInfo::loadForFunctionFromFile(const Function &F,
     auto It2 = KeyToBB.find(JE.first.second);
     if (It1 != KeyToBB.end() && It2 != KeyToBB.end()) {
       JointCounts[canonPair(It1->second, It2->second)] = JE.second;
+      watchBB(It1->second);
+      watchBB(It2->second);
     }
   }
 
@@ -282,10 +403,17 @@ DARMPairCounts DARMProfileInfo::getPairCounts(const BasicBlock *DivBB,
   } else if (IsB2B && HasBr) {
     C.NBoth = BP.Both;
   } else if (C.NBr > 0.0 && HasBr) {
-    // Fallback for cascaded/synthetic pairs whose exact joint wasn't directly
-    // profiled: scale by outer branch divergence fraction, bounded by min(NL, NR).
+    // Fallback for cascaded/synthetic/multi-way sibling pairs whose exact joint
+    // wasn't directly profiled: scale by outer branch divergence fraction,
+    // respecting the Fréchet lower bound max(0, n_L + n_R - n_br) whenever
+    // neither block loops internally (n_L, n_R <= n_br).
     double OuterPBoth = BP.Both / C.NBr;
-    C.NBoth = std::min({C.NL, C.NR, OuterPBoth * std::min(C.NL, C.NR)});
+    double Est = std::min({C.NL, C.NR, OuterPBoth * std::min(C.NL, C.NR)});
+    if (C.NL <= C.NBr + 1e-6 && C.NR <= C.NBr + 1e-6) {
+      double FrechetLB = std::max(0.0, C.NL + C.NR - C.NBr);
+      Est = std::max(Est, FrechetLB);
+    }
+    C.NBoth = Est;
   } else {
     C.NBoth = std::min(C.NL, C.NR);
   }
@@ -310,18 +438,25 @@ DARMProfileInfo::cloneViaVMap(const ValueToValueMapTy &VMap) const {
   };
 
   for (const auto &E : BBCounts) {
-    if (const BasicBlock *NewBB = mapBB(E.first))
+    if (const BasicBlock *NewBB = mapBB(E.first)) {
       Out.BBCounts[NewBB] = E.second;
+      Out.watchBB(NewBB);
+    }
   }
   for (const auto &E : BranchCounts) {
-    if (const BasicBlock *NewBB = mapBB(E.first))
+    if (const BasicBlock *NewBB = mapBB(E.first)) {
       Out.BranchCounts[NewBB] = E.second;
+      Out.watchBB(NewBB);
+    }
   }
   for (const auto &E : JointCounts) {
     const BasicBlock *N1 = mapBB(E.first.first);
     const BasicBlock *N2 = mapBB(E.first.second);
-    if (N1 && N2)
+    if (N1 && N2) {
       Out.JointCounts[canonPair(N1, N2)] = E.second;
+      Out.watchBB(N1);
+      Out.watchBB(N2);
+    }
   }
   return Out;
 }
@@ -332,6 +467,7 @@ void DARMProfileInfo::recordMergedBlock(const BasicBlock *MergedBB,
   if (!Loaded || !MergedBB)
     return;
   BBCounts[MergedBB] = std::max(0.0, NMerged);
+  watchBB(MergedBB);
 
   // Propagate joint counts with all other surviving blocks using inclusion bound
   // min(NMerged, n(X), n_both(L, X) + n_both(R, X)).
@@ -356,6 +492,7 @@ void DARMProfileInfo::setBBCount(const BasicBlock *BB, double Count) {
   if (!Loaded || !BB)
     return;
   BBCounts[BB] = std::max(0.0, Count);
+  watchBB(BB);
 }
 
 void DARMProfileInfo::copyBBProfile(const BasicBlock *Dst,
@@ -363,9 +500,13 @@ void DARMProfileInfo::copyBBProfile(const BasicBlock *Dst,
   if (!Loaded || !Dst || !Src || Dst == Src)
     return;
   auto BIt = BBCounts.find(Src);
-  if (BIt != BBCounts.end())
+  if (BIt != BBCounts.end()) {
     BBCounts[Dst] = BIt->second;
+    watchBB(Dst);
+  }
   auto BrIt = BranchCounts.find(Src);
-  if (BrIt != BranchCounts.end())
+  if (BrIt != BranchCounts.end()) {
     BranchCounts[Dst] = BrIt->second;
+    watchBB(Dst);
+  }
 }

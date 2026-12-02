@@ -426,16 +426,28 @@ def instrument_u2_module(in_ll_path, out_ll_path, manifest_path):
                     "b1_key": pk[0], "b2_key": pk[1],
                 })
 
-            # 2) Nested R2R isomorphic pairs: (B1 in rt\{T}, B2 in rf\{F})
+            # 2) Nested R2R isomorphic pairs: (B1 in rt, B2 in rf)
+            #    Note: when b1==T and b2==F, branch[d].both is ONLY exact if
+            #    neither T nor F is a loop header inside its own region (has an
+            #    internal backedge predecessor in rt / rf). Loop-header (T, F)
+            #    pairs (e.g. pcm_bs32/64 for.body25/for.body61) MUST use the
+            #    HW_ID per-wavefront min(c1, c2) counter so every iteration of
+            #    both loops is counted accurately.
+            t_is_loop_hdr = any(T in succs.get(u, []) for u in rt)
+            f_is_loop_hdr = any(F in succs.get(u, []) for u in rf)
+            iso_pairs = set()
             if len(rt) > 1 and len(rf) > 1 and len(rt) <= 64 and len(rf) <= 64:
-                iso_pairs = find_isomorphic_r2r_pairs(T, F, rt, rf, succs, stop)
+                iso_pairs |= find_isomorphic_r2r_pairs(T, F, rt, rf, succs, stop)
+            if t_is_loop_hdr or f_is_loop_hdr:
+                iso_pairs.add((T, F))
+            if iso_pairs:
                 for b1, b2 in sorted(iso_pairs):
-                    if b1 == T and b2 == F:
-                        continue  # exact from branch[d].both
+                    if b1 == T and b2 == F and not (t_is_loop_hdr or f_is_loop_hdr):
+                        continue  # exact from branch[d].both (acyclic entry pair)
                     pk = tuple(sorted((bb_stable_key[b1], bb_stable_key[b2])))
                     if pk in seen_joint_pairs or next_joint_id >= JOINT_MAX:
                         continue
-                    if b1 == T:
+                    if b1 == T and b2 != F and not t_is_loop_hdr:
                         seen_joint_pairs.add(pk)
                         jid = next_joint_id
                         next_joint_id += 1
@@ -446,7 +458,7 @@ def instrument_u2_module(in_ll_path, out_ll_path, manifest_path):
                             "b1_key": pk[0], "b2_key": pk[1],
                         })
                         continue
-                    if b2 == F:
+                    if b2 == F and b1 != T and not f_is_loop_hdr:
                         seen_joint_pairs.add(pk)
                         jid = next_joint_id
                         next_joint_id += 1
@@ -457,7 +469,7 @@ def instrument_u2_module(in_ll_path, out_ll_path, manifest_path):
                             "b1_key": pk[0], "b2_key": pk[1],
                         })
                         continue
-                    # Truly nested on BOTH sides -> HW_ID counter tracking
+                    # Truly nested on BOTH sides (or loop-header entry pair) -> HW_ID counter tracking
                     if (b1 not in r2r_bb_slot and next_r2r_bb_slot >= MAX_R2R_BBS) or \
                        (b2 not in r2r_bb_slot and next_r2r_bb_slot + (0 if b1 in r2r_bb_slot else 1) >= MAX_R2R_BBS):
                         continue

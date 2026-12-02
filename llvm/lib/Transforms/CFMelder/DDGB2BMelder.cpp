@@ -3479,6 +3479,8 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
 
   // Create initial shared block right before MergeBB
   BasicBlock *CurBB = BasicBlock::Create(Ctx, "b2b.shared", F, MergeBB);
+  if (Profile && Profile->hasProfile())
+    Profile->recordMergedBlock(CurBB, LeftBB, RightBB, Plan.Cost.NMergedCount);
 
   // Redirect DivergentBB unconditionally into CurBB (Cond remains valid in
   // DivergentBB and dominates all generated blocks!)
@@ -3597,6 +3599,14 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
           HasL ? BasicBlock::Create(Ctx, "b2b.then", F, JoinBB) : JoinBB;
       BasicBlock *ElseBB =
           HasR ? BasicBlock::Create(Ctx, "b2b.else", F, JoinBB) : JoinBB;
+      if (Profile && Profile->hasProfile()) {
+        Profile->recordMergedBlock(JoinBB, LeftBB, RightBB,
+                                   Plan.Cost.NMergedCount);
+        if (HasL)
+          Profile->copyBBProfile(ThenBB, LeftBB);
+        if (HasR)
+          Profile->copyBBProfile(ElseBB, RightBB);
+      }
 
       createCleanCondBranch(Cond, ThenBB, ElseBB, CurBB);
 
