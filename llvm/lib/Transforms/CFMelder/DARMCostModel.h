@@ -32,6 +32,22 @@ namespace llvm {
 /// divergent-branch kernel pairs; raw results in
 /// `experiments/sigma_microbench/gfx906_sigma_results.json`).
 ///
+/// Why we retain this empirical table instead of calling AMDGPU TTI
+/// `getCmpSelInstrCost` directly (verified across all 54 select cases in
+/// `experiments/sigma_microbench/compare_tti_vs_sigma.py` &
+/// `tti_vs_direct_sigma.json` on BOTH in-tree LLVM 11 and ROCm 6.3.4 LLVM 18):
+///   - `TCK_CodeSize` disagrees on 35/54 cases: falls back to `TCC_Basic = 1`
+///     for EVERY select regardless of type, vector width, or constant operands.
+///   - `TCK_RecipThroughput` disagrees on 33/54 cases:
+///       * `i1 (var, var)`: TTI returns 1 vs real gfx906 lowering 5 (3 for zext)
+///       * `i1 (const, const)`: TTI returns 1 vs real 0 (folds away)
+///       * 64-bit scalars (`i64`, `double`, 64-bit ptr): TTI returns 1 vs real
+///         2-3 (gfx906 only has 32-bit `v_cndmask_b32`)
+///       * Non-inline literal constants (`var/lit`, `lit/lit`): TTI is operand-
+///         blind (returns 1) vs real 2-5 (`v_mov_b32` materializations)
+///       * Float vectors: `<2xf32>` TTI=1 vs real 2; `<4xf32>` TTI=1 vs real 4;
+///         `<2xf64>` TTI=2 vs real 4 (only `<2xi32>`/`<4xi32>` match).
+///
 /// NVPTX values preserve the pre-U1a legacy heuristic and are explicitly
 /// marked UNMEASURED on NVPTX hardware.
 struct SelectSigmaTable {
