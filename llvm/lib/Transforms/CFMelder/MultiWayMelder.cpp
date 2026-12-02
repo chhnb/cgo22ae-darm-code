@@ -1040,7 +1040,6 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
         return false;
     }
 
-    double SpecCost = 0.0;
     if (NonEmpty) {
       unsigned PureCount = 0;
       for (Instruction &Inst : *NonEmpty) {
@@ -1048,16 +1047,14 @@ static bool meldMultiWayPattern(MultiWayPattern &Pat,
           continue;
         if (!Melder.shouldSpeculateUnmatched(&Inst))
           return false;
-        SpecCost += DDGB2BMelder::getCostSpecFactor() *
-                    Melder.getInstructionBenefit(&Inst);
         ++PureCount;
       }
       if (PureCount > 6)
         return false;
     }
     // Eliminating 1 divergent 2-way split saves CostSplit2Way; require NetGain
-    // to clear MinNetGainThreshold.
-    return (DDGB2BMelder::getCostSplit2Way() - PhiSelCost - SpecCost) >=
+    // to clear MinNetGainThreshold (alpha_spec = 0).
+    return (DDGB2BMelder::getCostSplit2Way() - PhiSelCost) >=
            DDGB2BMelder::getMinNetGainThreshold();
   };
 

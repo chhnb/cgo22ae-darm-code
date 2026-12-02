@@ -49,8 +49,7 @@ struct B2BCostBreakdown {
   unsigned NumCommutativeSwaps = 0;
 
   double getNetGain() const {
-    return DivBenefit - SelectCost - SplitCostDelta - SpecCost -
-           RegPressureCost;
+    return DivBenefit - SelectCost - SplitCostDelta;
   }
 
   void print(raw_ostream &OS) const;

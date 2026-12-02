@@ -966,33 +966,20 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
     unsigned TotalSplits = Plan.Cost.NumBranch1Way + Plan.Cost.NumBranch2Way;
     double B2RNetGain = MatchLoopW * Plan.Cost.getNetGain() +
                         DivLoopW * (Split2W - RepCost) - Split1W * TotalSplits;
-    GPUOccupancyProfile OccProf =
-        DDGB2BMelder::getOccupancyProfile(MA.getParentFunction());
-    bool HighPressureSplitCliff =
-        ((Plan.Cost.WavesNew <= 1 ||
-          Plan.Cost.LiveAcrossVGPR >=
-              static_cast<int>(OccProf.HighPressureFloor)) &&
-         TotalSplits > 2);
-    bool SplitFragmentationReject =
-        (TotalSplits >= 2 && Plan.Cost.DivBenefit < 25.0 * TotalSplits);
-    bool MultiTierOccDropReject =
-        (Plan.Cost.WavesOrig > 0 &&
-         Plan.Cost.WavesNew + 2 <= Plan.Cost.WavesOrig);
-    if (Plan.Cost.NumMerged == 0 || HighPressureSplitCliff ||
-        SplitFragmentationReject || MultiTierOccDropReject ||
+    // U1b ablation deleted HighPressureSplitCliff, SplitFragmentationReject,
+    // and MultiTierOccDropReject (0 spills / 0 occupancy drops across 33 configs).
+    if (Plan.Cost.NumMerged == 0 ||
         B2RNetGain < DDGB2BMelder::getMinNetGainThreshold()) {
       if (!SilentDryRun)
         INFO << "DDG-B2R rejected unprofitable replication merge (B2RNetGain="
              << B2RNetGain << ", merged=" << Plan.Cost.NumMerged
              << ", splits=" << TotalSplits
-             << ", waves=" << Plan.Cost.WavesOrig << "->" << Plan.Cost.WavesNew
              << ", repCost=" << RepCost << ")\n";
       return false;
     }
     if (!SilentDryRun)
       INFO << "DDG-B2R accepted replication merge (B2RNetGain=" << B2RNetGain
            << ", merged=" << Plan.Cost.NumMerged << ", splits=" << TotalSplits
-           << ", waves=" << Plan.Cost.WavesOrig << "->" << Plan.Cost.WavesNew
            << ", repCost=" << RepCost << ")\n";
     OutGain = B2RNetGain;
     return true;

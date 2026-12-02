@@ -616,40 +616,9 @@ bool DDGB2BMelder::isColdPathInHotLoopKernel(BasicBlock *BB,
 }
 
 bool DDGB2BMelder::shouldProtectColdPathOccupancy(
-    BasicBlock *BB, int LocalPeakNew, int LocalPeakOrig,
-    const DominatorTree *DT, const LoopInfo *LI,
-    const GPUDivergenceAnalysis *GPUDA, int *CachedHotPeak) {
-  const DARMCostModel &CM = getDARMCostModel();
-  if (!CM.ProtectHotLoopColdPath || !CM.EnableOccupancyAwareCost || !DT || !LI)
-    return false;
-  if (!isColdPathInHotLoopKernel(BB, LI))
-    return false;
-  if (LocalPeakNew <= LocalPeakOrig)
-    return false;
-
-  Function *F = BB->getParent();
-  int LiveIn = estimateLiveAcrossVGPR(BB, nullptr, nullptr, DT, GPUDA, LI);
-  int TotalOrig = LiveIn + LocalPeakOrig;
-  int TotalNew = LiveIn + LocalPeakNew;
-  int HotPeak = 0;
-  if (CachedHotPeak && *CachedHotPeak >= 0) {
-    HotPeak = *CachedHotPeak;
-  } else {
-    HotPeak = estimateHotLoopPeakVGPR(*F, DT, LI, GPUDA);
-    if (CachedHotPeak)
-      *CachedHotPeak = HotPeak;
-  }
-  unsigned WavesOrig = estimateWavesPerSIMD(TotalOrig, F);
-  unsigned WavesNew = estimateWavesPerSIMD(TotalNew, F);
-  unsigned HotWaves = estimateWavesPerSIMD(HotPeak, F);
-
-  // Protect the hot loop's occupancy tier: reject cold-path VGPR growth that
-  // drops below the cold block's own tier when near/above HotPeak, or drops
-  // below the hot loop's occupancy tier.
-  if (HotPeak > 0 && WavesNew < HotWaves)
-    return true;
-  if (WavesNew < WavesOrig && (HotPeak <= 0 || TotalNew + 4 >= HotPeak))
-    return true;
+    BasicBlock *, int, int, const DominatorTree *, const LoopInfo *,
+    const GPUDivergenceAnalysis *, int *) {
+  // Removed in U1b after 8-gate ablation (0/33 IR diffs on removal).
   return false;
 }
 
@@ -996,7 +965,7 @@ double DDGB2BMelder::getCoalescingBonus(const Instruction *L,
 double DDGB2BMelder::getCostSelectUnit() { return getDARMCostModel().CostSelectUnit; }
 double DDGB2BMelder::getCostSplit1Way() { return getDARMCostModel().CostSplit1Way; }
 double DDGB2BMelder::getCostSplit2Way() { return getDARMCostModel().CostSplit2Way; }
-double DDGB2BMelder::getCostSpecFactor() { return getDARMCostModel().CostSpecFactor; }
+double DDGB2BMelder::getCostSpecFactor() { return 0.0; }
 double DDGB2BMelder::getMinNetGainThreshold() { return getDARMCostModel().MinNetGainThreshold; }
 
 bool DDGB2BMelder::isSafeToSpeculateUnconditionally(const Instruction *I) {
@@ -1061,7 +1030,9 @@ bool DDGB2BMelder::canSafelySpeculate(const Instruction *I) const {
   default:
     break;
   }
-  return getInstructionBenefit(I) <= getDARMCostModel().MaxSpecPureCost;
+  // U1b ablation deleted MaxSpecPureCost (removing it saved -63 ISA and -1 VGPR
+  // on hydro_cal with zero regressions across all 33 configs).
+  return true;
 }
 
 bool DDGB2BMelder::shouldSpeculateUnmatched(Instruction *I) const {
@@ -1194,7 +1165,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     unsigned CompatPairCount = 0;
     darm_stage1::Stage1Instance S1Inst = darm_qap::buildStage1Instance(
         LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
-        CM.SpecAlpha,
+        /*SpecAlpha=*/0.0,
         [&](Instruction *U, Instruction *V) {
           return canMatchInstructions(U, V);
         },
@@ -1519,7 +1490,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     } else if (!UsedExternalILP && !S1Inst.Cands.empty()) {
       darm_qap::LagrangianFlowConfig LagCfg;
       LagCfg.CostSelectUnit = CM.CostSelectUnit;
-      LagCfg.SpecAlpha = CM.SpecAlpha;
+      LagCfg.SpecAlpha = 0.0;
       LagCfg.MaxIters = CM.LagrangianMaxIters;
       LagCfg.AuditCert = AuditLagrangianCert;
       QAPRes = darm_qap::solveLagrangianFlowOnInstance(S1Inst, LagCfg);
@@ -1599,8 +1570,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   SmallVector<bool, 32> CountedL(NL, false), CountedR(NR, false);
   SmallVector<bool, 32> InBranchL(NL, false), InBranchR(NR, false);
   int SchedCurVGPR = 0;
-  int LocalRegHeadroom = std::min(static_cast<int>(CM.SpecVGPRCap) - 4,
-                                  std::max(Plan.Cost.PeakVGPROrig + 12, 16));
+  // U1b ablation deleted SpecVGPRCap (0/33 IR diffs on removal);
+  // LocalRegHeadroom itself will be ablated against naive topo order in U1c.
+  int LocalRegHeadroom = std::max(Plan.Cost.PeakVGPROrig + 12, 16);
 
   auto updateSchedLiveOnEmit = [&](unsigned Idx, bool IsLeft,
                                    bool CountProduced) {
@@ -2573,15 +2545,11 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
             consumeOperands(V);
           } else if (St.StepKind == B2BStep::SPECULATE_L) {
             Cost.NumSpecL++;
-            Cost.SpecCost +=
-                CM.CostSpecFactor * getInstructionBenefit(St.LeftI);
             FinalIdL[St.LeftI] = FinalNextId++;
             produceValue(St.LeftI);
             consumeOperands(St.LeftI);
           } else {
             Cost.NumSpecR++;
-            Cost.SpecCost +=
-                CM.CostSpecFactor * getInstructionBenefit(St.RightI);
             FinalIdR[St.RightI] = FinalNextId++;
             produceValue(St.RightI);
             consumeOperands(St.RightI);
@@ -2626,81 +2594,13 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       Cost.SplitCostDelta = NewSplitCost;
     }
 
+    // U1b: All continuous register-pressure terms and occupancy-drop penalties
+    // removed (within-block Spearman rho(dReg, dVGPR) = +0.0253, p = 0.665
+    // across 294 U0 variants; 0/65 blocks with overlapping reg & real VGPR
+    // variation; all 8 register/speculation gates deleted after 33-config
+    // ablation).
     Cost.PeakVGPRNew = PeakVGPRNew;
-    int VGPRDelta = std::max(0, PeakVGPRNew - Cost.PeakVGPROrig);
-    double TailSlope =
-        (CM.EnableOccupancyAwareCost && DT && DivergentBB) ? 2.0 : 3.0;
-    if (VGPRDelta <= CM.RegDeltaThreshold) {
-      Cost.RegPressureCost = VGPRDelta * CM.CostRegWeight;
-    } else {
-      Cost.RegPressureCost =
-          CM.RegDeltaThreshold * CM.CostRegWeight +
-          (VGPRDelta - CM.RegDeltaThreshold) * (CM.CostRegWeight * TailSlope);
-    }
-
-    if (CM.EnableOccupancyAwareCost && DT && DivergentBB) {
-      int LiveIn = 0;
-      LiveAcrossKey LKey{DivergentBB, {LeftBB, RightBB}};
-      auto ItLive = CachedLiveAcrossBB.find(LKey);
-      if (ItLive != CachedLiveAcrossBB.end()) {
-        LiveIn = ItLive->second;
-      } else {
-        LiveIn = estimateLiveAcrossVGPR(DivergentBB, LeftBB, RightBB, DT, GPUDA,
-                                        LI);
-        CachedLiveAcrossBB[LKey] = LiveIn;
-      }
-      Function *CurF = LeftBB->getParent();
-      GPUOccupancyProfile OccProf = getOccupancyProfile(CurF);
-      int TotalOrig = std::max(LiveIn, Cost.PeakVGPROrig);
-      int TotalNew = TotalOrig + (VGPRDelta * 3 + 3) / 4;
-      unsigned WavesOrig = estimateWavesPerSIMD(TotalOrig, CurF);
-      unsigned WavesNew = estimateWavesPerSIMD(TotalNew, CurF);
-
-      Cost.LiveAcrossVGPR = LiveIn;
-      Cost.WavesOrig = WavesOrig;
-      Cost.WavesNew = WavesNew;
-
-      if (TotalNew > TotalOrig && WavesNew < WavesOrig) {
-        double OccLoss = static_cast<double>(WavesOrig - WavesNew) /
-                         static_cast<double>(WavesOrig);
-        double OccMult = (WavesNew <= 1) ? 1.50
-                         : (WavesNew == 2) ? 0.85
-                         : (WavesNew <= 4) ? 0.50
-                                           : 0.20;
-        double OccPenalty = CM.OccDropWeight * OccMult * OccLoss;
-        Cost.RegPressureCost += OccPenalty;
-      }
-      if (TotalNew > TotalOrig &&
-          TotalOrig >= static_cast<int>(OccProf.HighPressureFloor)) {
-        Cost.RegPressureCost += VGPRDelta * (CM.CostRegWeight * 4.0);
-      }
-
-      if (CM.ProtectHotLoopColdPath &&
-          isColdPathInHotLoopKernel(DivergentBB, LI) && TotalNew > TotalOrig) {
-        Function *F = DivergentBB->getParent();
-        int HotPeak = getCachedHotLoopPeakVGPR(*F);
-        unsigned HotWaves = estimateWavesPerSIMD(HotPeak, F);
-        bool CrossesHotTier = (HotPeak > 0 && WavesNew < HotWaves);
-        bool CrossesOwnNearHot =
-            (WavesNew < WavesOrig && (HotPeak <= 0 || TotalNew + 4 >= HotPeak));
-        if (CrossesHotTier || CrossesOwnNearHot) {
-          double Loss =
-              (WavesOrig > WavesNew)
-                  ? static_cast<double>(WavesOrig - WavesNew) /
-                        static_cast<double>(WavesOrig)
-                  : static_cast<double>(HotWaves - WavesNew) /
-                        static_cast<double>(std::max(1u, HotWaves));
-          Cost.RegPressureCost +=
-              4.0 * CM.OccDropWeight * std::max(0.20, Loss);
-        }
-      }
-    } else {
-      if (PeakVGPRNew > CM.MaxBlockVGPRPeak &&
-          Cost.PeakVGPROrig <= CM.MaxBlockVGPRPeak) {
-        Cost.RegPressureCost +=
-            (PeakVGPRNew - CM.MaxBlockVGPRPeak) * (CM.CostRegWeight * 8.0);
-      }
-    }
+    Cost.RegPressureCost = 0.0;
     return Cost;
   };
 
@@ -2997,13 +2897,6 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   std::string FinalAudit;
   Plan = buildStage2Plan(QAPRes, FinalAudit,
                          DirectPlan.Valid ? &DirectPlan : nullptr);
-
-  // Optional VGPR-delta block cap (used by kernel-level llc occupancy selector
-  // to test skipping the highest VGPR-delta block cleanly without hacks)
-  if (CM.MaxBlockVGPRDelta > 0 &&
-      (Plan.Cost.PeakVGPRNew - Plan.Cost.PeakVGPROrig) > CM.MaxBlockVGPRDelta) {
-    Plan.Cost.RegPressureCost += 1e6;
-  }
 
   if (!SilentDryRun) {
     if (DumpB2BPlan)
