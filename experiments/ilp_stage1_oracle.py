@@ -125,7 +125,7 @@ def find_minimal_cycle_pairs(nl, nr, edges_l, edges_r, matched_pairs):
 
 
 def derive_full_solution(
-    data, chosen_cands, kappa=None, kappa2=None, kappa0=None, hmax=None, eps_g=1e-6
+    data, chosen_cands, kappa=None, kappa2=None, kappa0=None, hmax=None, eps_g=0.0
 ):
     """
     Given an acyclic list of chosen candidate indices, deterministically compute
@@ -866,7 +866,7 @@ def solve_instance_with_guard(
     kappa=None,
     kappa0=None,
     hmax=None,
-    eps_g=1e-6,
+    eps_g=0.0,
     old_ref=None,
     use_accel=True,
 ):
@@ -1329,12 +1329,15 @@ def solve_instance_with_guard(
         H_val = derived["H"]
         best_obj = derived["obj_full"]
     elif sol_vec is not None and len(sol_vec) >= total_vars:
-        y_vec = [1 if sol_vec[num_c + s] > 0.5 else 0 for s in range(num_s)]
-        g_l = [1 if sol_vec[g_l_base + u] > 0.5 else 0 for u in range(nl)]
-        g_r = [1 if sol_vec[g_r_base + v] > 0.5 else 0 for v in range(nr)]
-        h_l = [int(round(sol_vec[h_l_base + u])) for u in range(nl)]
-        h_r = [int(round(sol_vec[h_r_base + v])) for v in range(nr)]
-        H_val = int(round(sol_vec[h_var]))
+        # Post-derive minimal g (G1/G2 fixed point) from x, then recompute exact h and H
+        derived = derive_full_solution(
+            data, chosen_cands, kappa=kappa, kappa2=kappa2_val, kappa0=kappa0, hmax=hmax, eps_g=0.0
+        )
+        y_vec = derived["y"]
+        g_l, g_r = derived["gL"], derived["gR"]
+        h_l, h_r = derived["hL"], derived["hR"]
+        H_val = derived["H"]
+        best_obj = derived["obj_full"]
     else:
         derived = derive_full_solution(
             data, [], kappa=kappa, kappa2=kappa2_val, kappa0=kappa0, hmax=hmax, eps_g=eps_g
@@ -1462,7 +1465,7 @@ def solve_instance_with_guard_2way(
     kappa2=None,
     kappa0=None,
     hmax=None,
-    eps_g=1e-6,
+    eps_g=0.0,
     old_ref=None,
     use_accel=True,
 ):
@@ -2081,17 +2084,45 @@ def solve_instance_with_guard_2way(
         n_1way, n_2way = derived["n_1way"], derived["n_2way"]
         best_obj = derived["obj_full_2way"]
     elif sol_vec is not None and len(sol_vec) >= total_vars:
-        y_vec = [1 if sol_vec[num_c + s] > 0.5 else 0 for s in range(num_s)]
-        g_l = [1 if sol_vec[g_l_base + u] > 0.5 else 0 for u in range(nl)]
-        g_r = [1 if sol_vec[g_r_base + v] > 0.5 else 0 for v in range(nr)]
-        h_l = [int(round(sol_vec[h_l_base + u])) for u in range(nl)]
-        h_r = [int(round(sol_vec[h_r_base + v])) for v in range(nr)]
-        H_val = int(round(sol_vec[h_var]))
-        a_l = [1 if sol_vec[al_base + k] > 0.5 else 0 for k in range(k_eff)]
-        a_r = [1 if sol_vec[ar_base + k] > 0.5 else 0 for k in range(k_eff)]
-        b_k = [1 if sol_vec[b_base + k] > 0.5 else 0 for k in range(k_eff)]
-        n_2way = sum(b_k)
-        n_1way = sum(a_l) + sum(a_r) - 2 * n_2way
+        # Post-derive minimal g (G1/G2 fixed point) from x, then recompute h and H.
+        # Preserve strictly cheaper valid 2-way layer packing if HiGHS shifted a floating branch.
+        derived = derive_full_solution(
+            data, chosen_cands, kappa=kappa1, kappa2=kappa2, kappa0=kappa0, hmax=hmax, eps_g=0.0
+        )
+        y_vec = derived["y"]
+        g_l, g_r = derived["gL"], derived["gR"]
+        h_l, h_r = derived["hL"], derived["hR"]
+        H_val = derived["H"]
+        n_1way, n_2way = derived["n_1way"], derived["n_2way"]
+        best_obj = derived["obj_full_2way"]
+
+        raw_hl = [int(round(sol_vec[h_l_base + u])) for u in range(nl)]
+        raw_hr = [int(round(sol_vec[h_r_base + v])) for v in range(nr)]
+        active_layers = sorted(
+            {raw_hl[u] for u in range(nl) if g_l[u]} | {raw_hr[v] for v in range(nr) if g_r[v]}
+        )
+        if active_layers:
+            remap = {old_k: new_k for new_k, old_k in enumerate(active_layers)}
+            def _map_h(val):
+                return sum(1 for ak in active_layers if ak < val)
+            cand_hl = [remap[raw_hl[u]] if g_l[u] else _map_h(raw_hl[u]) for u in range(nl)]
+            cand_hr = [remap[raw_hr[v]] if g_r[v] else _map_h(raw_hr[v]) for v in range(nr)]
+            cand_H = len(active_layers)
+            cand_kinds = compute_seg_kinds(nl, nr, g_l, g_r, cand_hl, cand_hr, cand_H)
+            c_n2 = sum(1 for k in cand_kinds if k == "2way")
+            c_n1 = sum(1 for k in cand_kinds if k in ("1way-L", "1way-R"))
+            dp_cost = kappa1 * n_1way + kappa2 * n_2way
+            raw_cost = kappa1 * c_n1 + kappa2 * c_n2
+            if raw_cost < dp_cost - 1e-7 and "empty" not in cand_kinds:
+                chk = {
+                    "x": derived["x"], "y": y_vec, "gL": g_l, "gR": g_r,
+                    "hL": cand_hl, "hR": cand_hr, "H": cand_H,
+                }
+                ok_c, _ = verify_full_solution(data, chk, hmax=hmax)
+                if ok_c:
+                    h_l, h_r, H_val = cand_hl, cand_hr, cand_H
+                    n_1way, n_2way = c_n1, c_n2
+                    best_obj = derived["obj_stage1"] - raw_cost + kappa0
     elif ws is not None and "+WS_FALLBACK" in status_str:
         chosen_cands = list(ws["chosen_cands"])
         y_vec = list(ws["y"])
