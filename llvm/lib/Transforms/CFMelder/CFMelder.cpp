@@ -221,6 +221,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     return runAnalysisOnly(F, DT, PDT, LI, TTI);
   }
 
+  DDGB2BMelder::resetFunctionILPBudget(F.getName());
   INFO << "Function name : " << F.getName() << "\n";
 
   if (RunCFMeldingOnlyOnFunction.size() > 0) {

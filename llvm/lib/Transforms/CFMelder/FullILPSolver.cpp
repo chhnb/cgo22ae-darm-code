@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <queue>
@@ -486,6 +488,7 @@ static FullILPResult makeResultFromDerived(const Stage1Instance &Inst,
                                            bool Certified, bool FallbackLag,
                                            const std::string &LimitHit,
                                            double DualBound, int64_t MipNodes,
+                                           int64_t LpIters,
                                            Clock::time_point T0) {
   FullILPResult R;
   R.Valid = D.Valid;
@@ -501,6 +504,7 @@ static FullILPResult makeResultFromDerived(const Stage1Instance &Inst,
   if (Certified)
     R.GapPct = 0.0;
   R.MipNodes = MipNodes;
+  R.LpIters = LpIters;
   R.SolveMs = elapsedMs(T0);
   R.ChosenCands = D.ChosenCands;
   R.Pairs.reserve(D.ChosenCands.size());
@@ -533,6 +537,65 @@ static void configureDeterministicHiGHS(Highs &H, int64_t MaxNodes,
     H.setOptionValue("mip_max_nodes", static_cast<HighsInt>(MaxNodes));
   H.setOptionValue("time_limit", std::max(0.1, TimeLimitSec));
   H.changeObjectiveSense(ObjSense::kMaximize);
+}
+
+/// Run HiGHS under a deterministic cumulative LP simplex-iteration budget via
+/// interrupt callbacks so root-node LP/cut loops also terminate deterministically
+/// before the wall-clock safety net.
+static HighsModelStatus runHiGHSWithIterBudget(Highs &H, int64_t MaxLpIters,
+                                               bool IsMIP,
+                                               int64_t &ConsumedIters,
+                                               bool &HitIterLimit) {
+  HitIterLimit = false;
+  ConsumedIters = 0;
+  if (MaxLpIters > 0) {
+    bool Triggered = false;
+    int64_t CumSimplex = 0;
+    int64_t PrevSimplex = 0;
+    HighsCallbackFunctionType CB =
+        [MaxLpIters, &Triggered, &CumSimplex, &PrevSimplex](
+            int CbType, const std::string &, const HighsCallbackOutput *DataOut,
+            HighsCallbackInput *DataIn, void *) {
+          if (!DataOut || !DataIn)
+            return;
+          if (CbType == kCallbackMipInterrupt) {
+            if (DataOut->mip_total_lp_iterations >= MaxLpIters ||
+                CumSimplex >= MaxLpIters) {
+              Triggered = true;
+              DataIn->user_interrupt = true;
+            }
+          } else if (CbType == kCallbackSimplexInterrupt) {
+            int64_t Cur =
+                std::max<int64_t>(0, DataOut->simplex_iteration_count);
+            if (Cur >= PrevSimplex)
+              CumSimplex += (Cur - PrevSimplex);
+            else
+              CumSimplex += Cur;
+            PrevSimplex = Cur;
+            if (CumSimplex >= MaxLpIters) {
+              Triggered = true;
+              DataIn->user_interrupt = true;
+            }
+          }
+        };
+    H.setOptionValue("simplex_iteration_limit",
+                     static_cast<HighsInt>(std::min<int64_t>(MaxLpIters, 2000000000LL)));
+    H.setCallback(CB, nullptr);
+    H.startCallback(kCallbackSimplexInterrupt);
+    if (IsMIP)
+      H.startCallback(kCallbackMipInterrupt);
+    H.run();
+    H.stopCallback(kCallbackSimplexInterrupt);
+    if (IsMIP)
+      H.stopCallback(kCallbackMipInterrupt);
+    HitIterLimit =
+        Triggered || (H.getModelStatus() == HighsModelStatus::kInterrupt);
+  } else {
+    H.run();
+  }
+  const HighsInfo &Info = H.getInfo();
+  ConsumedIters = std::max<int64_t>(0, Info.simplex_iteration_count);
+  return H.getModelStatus();
 }
 
 static void addCliqueAggregatedSelectRows(
@@ -645,8 +708,10 @@ static void addTopoVarsAndRows(
 struct Stage1OldRes {
   bool Optimal = false;
   bool Infeasible = false;
+  bool UsedTopo = false;
   std::string LimitHit = "none";
   int64_t MipNodes = 0;
+  int64_t LpIters = 0;
   double DualBound = 0.0;
   DerivedSolution Sol;
 };
@@ -660,7 +725,7 @@ static Stage1OldRes solveStage1OldILP(
     const std::map<std::pair<unsigned, unsigned>, std::vector<unsigned>>
         &PairToCands,
     const DerivedSolution *WarmStart, const FullILPConfig &Cfg,
-    bool ForceBranchless, Clock::time_point T0) {
+    bool ForceBranchless, int64_t MaxLpIters, Clock::time_point T0) {
   Stage1OldRes Out;
   const unsigned NL = Inst.NL, NR = Inst.NR;
   const unsigned NumC = Inst.Cands.size(), NumS = Inst.Selects.size();
@@ -683,12 +748,17 @@ static Stage1OldRes solveStage1OldILP(
         H.changeColCost(static_cast<HighsInt>(M), Inst.Cands[M].B);
       H.changeColIntegrality(static_cast<HighsInt>(M), HighsVarType::kInteger);
     }
+    // y_s is exact in [0,1] when continuous on compact models (NumC+NumS<=2000);
+    // on huge sparse models keep y_s integer so HiGHS presolve/clique probing
+    // stays fast.
+    const bool RelaxY = (NumC + NumS <= 2000);
     for (unsigned S = 0; S < NumS; ++S) {
       if (Inst.Selects[S].Sigma != 0.0)
         H.changeColCost(static_cast<HighsInt>(NumC + S),
                         -Inst.Selects[S].Sigma);
-      H.changeColIntegrality(static_cast<HighsInt>(NumC + S),
-                             HighsVarType::kInteger);
+      if (!RelaxY)
+        H.changeColIntegrality(static_cast<HighsInt>(NumC + S),
+                               HighsVarType::kInteger);
     }
 
     // (C1) One-to-one (and equality == 1 on NonSpec if ForceBranchless)
@@ -746,6 +816,7 @@ static Stage1OldRes solveStage1OldILP(
 
   double RemSec = Cfg.TimeLimitSec - elapsedMs(T0) / 1000.0;
   int64_t RemNodes = Cfg.MaxMipNodes;
+  int64_t RemIters = MaxLpIters;
   auto HP = buildModel(/*WithTopo=*/false, std::max(0.1, RemSec), RemNodes);
   bool UsedTopo = false;
   unsigned Cuts = 0;
@@ -758,7 +829,11 @@ static Stage1OldRes solveStage1OldILP(
       Out.LimitHit = "time_limit";
       break;
     }
-    if (RemNodes <= 0 && Iter > 0) {
+    if (MaxLpIters > 0 && RemIters <= 0 && Iter > 0) {
+      Out.LimitHit = "lp_iters";
+      break;
+    }
+    if (Cfg.MaxMipNodes > 0 && RemNodes <= 0 && Iter > 0) {
       Out.LimitHit = "node_limit";
       break;
     }
@@ -766,15 +841,23 @@ static Stage1OldRes solveStage1OldILP(
     if (Cfg.MaxMipNodes > 0)
       H.setOptionValue("mip_max_nodes",
                        static_cast<HighsInt>(std::max<int64_t>(1, RemNodes)));
-    H.run();
+    int64_t CallIters = 0;
+    bool HitIter = false;
+    HighsModelStatus St = runHiGHSWithIterBudget(
+        H, MaxLpIters > 0 ? std::max<int64_t>(1, RemIters) : 0, /*IsMIP=*/true,
+        CallIters, HitIter);
     const HighsInfo &Info = H.getInfo();
     int64_t Nodes = std::max<int64_t>(0, Info.mip_node_count);
     Out.MipNodes += Nodes;
-    RemNodes = std::max<int64_t>(0, RemNodes - Nodes);
+    Out.LpIters += CallIters;
+    if (Cfg.MaxMipNodes > 0)
+      RemNodes = std::max<int64_t>(0, RemNodes - Nodes);
+    if (MaxLpIters > 0)
+      RemIters = std::max<int64_t>(0, RemIters - CallIters);
 
-    HighsModelStatus St = H.getModelStatus();
     if (St == HighsModelStatus::kInfeasible) {
       Out.Infeasible = true;
+      Out.UsedTopo = UsedTopo;
       return Out;
     }
     if (Info.mip_dual_bound < 1e20)
@@ -784,7 +867,9 @@ static Stage1OldRes solveStage1OldILP(
 
     const auto &ColVal = H.getSolution().col_value;
     if (ColVal.size() < TotalVars) {
-      if (St == HighsModelStatus::kTimeLimit)
+      if (HitIter)
+        Out.LimitHit = "lp_iters";
+      else if (St == HighsModelStatus::kTimeLimit)
         Out.LimitHit = "time_limit";
       else if (St != HighsModelStatus::kOptimal)
         Out.LimitHit = "node_limit";
@@ -804,10 +889,16 @@ static Stage1OldRes solveStage1OldILP(
     if (Cyc.empty()) {
       if (St == HighsModelStatus::kOptimal)
         Out.Optimal = true;
+      else if (HitIter)
+        Out.LimitHit = "lp_iters";
       else if (St == HighsModelStatus::kTimeLimit)
         Out.LimitHit = "time_limit";
       else
         Out.LimitHit = "node_limit";
+      break;
+    }
+    if (HitIter) {
+      Out.LimitHit = "lp_iters";
       break;
     }
     if (St == HighsModelStatus::kTimeLimit) {
@@ -872,6 +963,7 @@ static Stage1OldRes solveStage1OldILP(
     }
     Out.Sol = deriveFullSolution(Inst, Chosen, Cfg);
   }
+  Out.UsedTopo = UsedTopo;
   return Out;
 }
 
@@ -883,9 +975,7 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
                                unsigned CompatPairCount,
                                const FullILPConfig &Cfg) {
   const auto T0 = Clock::now();
-  const unsigned NL = Inst.NL, NR = Inst.NR;
-  const unsigned NumC = Inst.Cands.size(), NumS = Inst.Selects.size();
-  const double Kappa1 = Cfg.CostSplit1Way;
+  const unsigned NumC = Inst.Cands.size();
   const double Kappa2 = Cfg.CostSplit2Way;
   const double Kappa0 = Cfg.IsCanonicalDiamond ? Kappa2 : 0.0;
 
@@ -900,18 +990,23 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
     DerivedSolution EmptyDer = deriveFullSolution(Inst, {}, Cfg);
     return makeResultFromDerived(Inst, EmptyDer, "EMPTY", /*Certified=*/true,
                                  /*FallbackLag=*/false, "none",
-                                 EmptyDer.ObjFull2Way, 0, T0);
+                                 EmptyDer.ObjFull2Way, 0, 0, T0);
   }
 
 #ifndef DARM_HAVE_HIGHS
+  (void)CompatPairCount;
   return makeResultFromDerived(Inst, LagDer, "FallbackLag(no_highs)",
                                /*Certified=*/false, /*FallbackLag=*/true,
-                               "no_highs", LagRes.DualUB + Kappa0, 0, T0);
+                               "no_highs", LagRes.DualUB + Kappa0, 0, 0, T0);
 #else
-  if (CompatPairCount > Cfg.MaxCompatPairs) {
+  const unsigned NL = Inst.NL, NR = Inst.NR;
+  const unsigned NumS = Inst.Selects.size();
+  const double Kappa1 = Cfg.CostSplit1Way;
+
+  if (CompatPairCount > Cfg.MaxCompatPairs || NumC > Cfg.MaxCompatPairs) {
     return makeResultFromDerived(Inst, LagDer, "FallbackLag(max_cands)",
                                  /*Certified=*/false, /*FallbackLag=*/true,
-                                 "max_cands", LagRes.DualUB + Kappa0, 0, T0);
+                                 "max_cands", LagRes.DualUB + Kappa0, 0, 0, T0);
   }
 
   std::vector<std::vector<unsigned>> UToCands(NL), VToCands(NR);
@@ -933,7 +1028,7 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
       LagDer.SplitCost2Way <= Accel.CMin2Way + 1e-9) {
     return makeResultFromDerived(Inst, LagDer, "Optimal(lag+bound)",
                                  /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", LagDer.ObjFull2Way, 0, T0);
+                                 "none", LagDer.ObjFull2Way, 0, 0, T0);
   }
 
   unsigned TotalNonSpec = 0;
@@ -947,11 +1042,29 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
 
   // Step 1: Solve Stage-1 Old ILP (exact for K_eff_full == 0, and gives A1/A2
   // cutoff + strong warm start when K_eff_full > 0).
+  // Scale per-block LP simplex-iteration budget inversely with block size
+  // (NL+NR) so simplex pivot work stays bounded and deterministic before the
+  // wall-clock safety net on both small cyclic blocks and huge sparse blocks.
+  const int64_t EffMaxLpIters = [&]() -> int64_t {
+    if (Cfg.MaxLpIters <= 0)
+      return 0;
+    const int64_t Size = std::max<int64_t>(100, static_cast<int64_t>(NL + NR));
+    int64_t Scaled = (Cfg.MaxLpIters * 100) / Size;
+    return std::max<int64_t>(8000, std::min(Cfg.MaxLpIters, Scaled));
+  }();
   int64_t TotalNodes = 0;
+  int64_t TotalLpIters = 0;
+  auto remLpIters = [&]() -> int64_t {
+    if (EffMaxLpIters <= 0)
+      return 0;
+    return std::max<int64_t>(0, EffMaxLpIters - TotalLpIters);
+  };
+
   Stage1OldRes OldR = solveStage1OldILP(
       Inst, UToCands, VToCands, PairToCands, &LagDer, Cfg,
-      /*ForceBranchless=*/false, T0);
+      /*ForceBranchless=*/false, remLpIters(), T0);
   TotalNodes += OldR.MipNodes;
+  TotalLpIters += OldR.LpIters;
 
   if (KEffFull == 0) {
     if (OldR.Sol.Valid &&
@@ -960,54 +1073,68 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
           Inst, OldR.Sol,
           OldR.Optimal ? "Optimal(bound)" : ("Limit(" + OldR.LimitHit + ")"),
           OldR.Optimal, /*FallbackLag=*/false, OldR.LimitHit,
-          OldR.DualBound + Kappa0, TotalNodes, T0);
+          OldR.DualBound + Kappa0, TotalNodes, TotalLpIters, T0);
     }
-    return makeResultFromDerived(Inst, LagDer, "FallbackLag(" + OldR.LimitHit + ")",
-                                 /*Certified=*/false, /*FallbackLag=*/true,
-                                 OldR.LimitHit, OldR.DualBound + Kappa0,
-                                 TotalNodes, T0);
+    return makeResultFromDerived(
+        Inst, LagDer, "FallbackLag(" + OldR.LimitHit + ")",
+        /*Certified=*/false, /*FallbackLag=*/true, OldR.LimitHit,
+        OldR.DualBound + Kappa0, TotalNodes, TotalLpIters, T0);
   }
 
   const DerivedSolution *OldEval =
       (OldR.Optimal && OldR.Sol.Valid && OldR.Sol.FeasibleHmax) ? &OldR.Sol
                                                                 : nullptr;
-
-  // A2 (2-way): if Old ILP split cost already hits strict CMin2Way, done!
-  if (OldEval && OldEval->SplitCost2Way <= Accel.CMin2Way + 1e-9) {
-    return makeResultFromDerived(Inst, *OldEval, "Optimal(bound)",
-                                 /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", OldEval->ObjFull2Way, TotalNodes, T0);
+  const DerivedSolution *A1Inc = OldEval;
+  if (OldEval && LagDer.Valid && LagDer.FeasibleHmax &&
+      LagDer.ObjFull2Way > OldEval->ObjFull2Way + 1e-9) {
+    A1Inc = &LagDer;
   }
 
-  // A1 (2-way): split cost <= C_old - 1e-6, H <= floor((C_old - 1e-6) / k1)
+  // Exact A2 (2-way): if best incumbent already hits the theoretical ceiling
+  // Z1* - CMin2Way + Kappa0, it is globally optimal!
   const double Delta = 1e-6;
-  const bool A1Active =
-      (OldEval != nullptr && OldEval->SplitCost2Way > Accel.CMin2Way + 1e-9);
-  const double CCap = A1Active ? (OldEval->SplitCost2Way - Delta) : 0.0;
+  const double CCapRaw =
+      OldEval ? ((OldEval->ObjStage1 + Kappa0) - A1Inc->ObjFull2Way - Delta)
+              : 0.0;
+  if (OldEval && CCapRaw < Accel.CMin2Way - 1e-9) {
+    return makeResultFromDerived(Inst, *A1Inc, "Optimal(bound)",
+                                 /*Certified=*/true, /*FallbackLag=*/false,
+                                 "none", A1Inc->ObjFull2Way, TotalNodes,
+                                 TotalLpIters, T0);
+  }
+
+  // A1 (2-way): any strictly better solution must have
+  //   SplitCost <= (Z1* + Kappa0) - Z(A1Inc) - delta, H <= floor(CCap / k1)
+  const bool A1Active = (OldEval != nullptr);
+  const double CCap = A1Active ? std::max(0.0, CCapRaw) : 0.0;
   const unsigned KEff =
       A1Active
           ? std::min(KEffFull,
                      static_cast<unsigned>(std::floor(CCap / Kappa1)))
           : KEffFull;
 
-  // Exact special case: A1 tightened K_eff == 0 (only H == 0 can beat OldEval)
+  // Exact special case: A1 tightened K_eff == 0 (only H == 0 can beat A1Inc)
   if (A1Active && KEff == 0) {
     Stage1OldRes BLR = solveStage1OldILP(
         Inst, UToCands, VToCands, PairToCands,
-        (LagDer.H == 0 ? &LagDer : nullptr), Cfg, /*ForceBranchless=*/true, T0);
+        (LagDer.H == 0 ? &LagDer : nullptr), Cfg, /*ForceBranchless=*/true,
+        Cfg.MaxLpIters > 0 ? std::max<int64_t>(1, remLpIters()) : 0, T0);
     TotalNodes += BLR.MipNodes;
+    TotalLpIters += BLR.LpIters;
     if (!BLR.Infeasible && BLR.Optimal && BLR.Sol.Valid &&
-        BLR.Sol.ObjFull2Way > OldEval->ObjFull2Way + 1e-7) {
+        BLR.Sol.ObjFull2Way > A1Inc->ObjFull2Way + 1e-7) {
       return makeResultFromDerived(Inst, BLR.Sol, "Optimal", /*Certified=*/true,
                                    /*FallbackLag=*/false, "none",
-                                   BLR.Sol.ObjFull2Way, TotalNodes, T0);
+                                   BLR.Sol.ObjFull2Way, TotalNodes,
+                                   TotalLpIters, T0);
     }
     bool Cert = (BLR.Infeasible || BLR.Optimal);
     return makeResultFromDerived(
-        Inst, *OldEval,
+        Inst, *A1Inc,
         Cert ? "Optimal(cutoff)" : ("Limit(" + BLR.LimitHit + ")"), Cert,
         /*FallbackLag=*/false, Cert ? "none" : BLR.LimitHit,
-        Cert ? OldEval->ObjFull2Way : (BLR.DualBound + Kappa0), TotalNodes, T0);
+        Cert ? A1Inc->ObjFull2Way : (BLR.DualBound + Kappa0), TotalNodes,
+        TotalLpIters, T0);
   }
 
   // Step 2: Full 2-way guard-segment MILP with tightened K_eff >= 1
@@ -1088,9 +1215,17 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
       H.changeColCost(static_cast<HighsInt>(BBase + K), 2.0 * Kappa1 - Kappa2);
     }
     if (IsMIP) {
-      for (unsigned I = 0; I < TotalVars; ++I)
+      // On compact models (NumC+NumS <= 2000), keep y_s continuous in [0,1]
+      // (exact at every optimal vertex for binary x) to avoid branching on y_s
+      // while keeping h/H integer for MIR/Gomory cuts. On huge sparse models,
+      // keep y_s integer so HiGHS binary clique probing stays fast.
+      const bool RelaxY = (NumC + NumS <= 2000);
+      for (unsigned I = 0; I < TotalVars; ++I) {
+        if (RelaxY && I >= NumC && I < NumC + NumS)
+          continue;
         H.changeColIntegrality(static_cast<HighsInt>(I),
                                HighsVarType::kInteger);
+      }
     }
 
     // (C1)
@@ -1302,7 +1437,9 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
     H.addRow(0.0, 0.0, static_cast<HighsInt>(HCols.size()), HCols.data(),
              HVals.data());
 
-    // A1 (2-way): exact split cost <= C_old - delta
+    // A1 (2-way): exact split cost <= (Z1* + Kappa0) - Z(A1Inc) - delta
+    // Plus exact Stage-1 valid inequality: sum b*x - sum sigma*y <= Z1* - ExitConst
+    // (valid for every feasible 2-way integer solution since Step-1 proved Z1*).
     if (A1Active) {
       std::vector<HighsInt> SCCols;
       std::vector<double> SCVals;
@@ -1316,6 +1453,33 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
       }
       H.addRow(-kHighsInf, CCap, static_cast<HighsInt>(SCCols.size()),
                SCCols.data(), SCVals.data());
+
+      // Only add the dense Z1* objective-ceiling row on compact models
+      // (NumC + NumS <= 2000) to avoid destroying LU factorization sparsity on
+      // large sparse models (e.g. lud_bs16 b2b.then with 26k x+y vars).
+      if (NumC + NumS <= 2000) {
+        std::vector<HighsInt> Z1Cols;
+        std::vector<double> Z1Vals;
+        Z1Cols.reserve(NumC + NumS);
+        Z1Vals.reserve(NumC + NumS);
+        for (unsigned M = 0; M < NumC; ++M) {
+          if (std::abs(Inst.Cands[M].B) > 1e-12) {
+            Z1Cols.push_back(static_cast<HighsInt>(M));
+            Z1Vals.push_back(Inst.Cands[M].B);
+          }
+        }
+        for (unsigned S = 0; S < NumS; ++S) {
+          if (std::abs(Inst.Selects[S].Sigma) > 1e-12) {
+            Z1Cols.push_back(static_cast<HighsInt>(NumC + S));
+            Z1Vals.push_back(-Inst.Selects[S].Sigma);
+          }
+        }
+        if (!Z1Cols.empty()) {
+          H.addRow(-kHighsInf, (OldEval->ObjStage1 - ExitConst) + 1e-6,
+                   static_cast<HighsInt>(Z1Cols.size()), Z1Cols.data(),
+                   Z1Vals.data());
+        }
+      }
     }
 
     if (WithTopo)
@@ -1364,33 +1528,55 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
     return HP;
   };
 
-  // A4: LP relaxation fast cutoff
+  // Early deterministic exit if Step-1 already exhausted the per-block LP budget
+  if (Cfg.MaxLpIters > 0 && remLpIters() <= 0) {
+    bool UseLag = (!OldEval || LagDer.ObjFull2Way >= OldEval->ObjFull2Way - 1e-7);
+    const DerivedSolution &Pick = BestWS ? *BestWS : LagDer;
+    std::string StStr =
+        UseLag ? "FallbackLag(lp_iters)" : "Limit(lp_iters)+OldWS";
+    return makeResultFromDerived(Inst, Pick, StStr, /*Certified=*/false,
+                                 /*FallbackLag=*/UseLag, "lp_iters",
+                                 OldR.DualBound + Kappa0, TotalNodes,
+                                 TotalLpIters, T0);
+  }
+
+  // A4: LP relaxation fast cutoff (under deterministic LP-iter budget)
   double RemSec = Cfg.TimeLimitSec - elapsedMs(T0) / 1000.0;
   auto HLP = build2WayModel(/*IsMIP=*/false, /*WithTopo=*/false,
                             std::max(0.1, RemSec), 0);
-  HLP->run();
-  HighsModelStatus LPSt = HLP->getModelStatus();
+  int64_t LPIters = 0;
+  bool HitLPIter = false;
+  HighsModelStatus LPSt = runHiGHSWithIterBudget(
+      *HLP, Cfg.MaxLpIters > 0 ? std::max<int64_t>(1, remLpIters()) : 0,
+      /*IsMIP=*/false, LPIters, HitLPIter);
+  TotalLpIters += LPIters;
   if (A1Active && LPSt == HighsModelStatus::kInfeasible) {
-    return makeResultFromDerived(Inst, *OldEval, "Optimal(cutoff)",
+    return makeResultFromDerived(Inst, *A1Inc, "Optimal(cutoff)",
                                  /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", OldEval->ObjFull2Way, TotalNodes, T0);
+                                 "none", A1Inc->ObjFull2Way, TotalNodes,
+                                 TotalLpIters, T0);
   }
   double LPUB = (LPSt == HighsModelStatus::kOptimal)
                     ? (HLP->getObjectiveValue() + ObjOffset)
                     : 1e30;
   if (A1Active && LPSt == HighsModelStatus::kOptimal &&
-      LPUB <= OldEval->ObjFull2Way + 1e-7) {
-    return makeResultFromDerived(Inst, *OldEval, "Optimal(cutoff)",
+      LPUB <= A1Inc->ObjFull2Way + 1e-7) {
+    return makeResultFromDerived(Inst, *A1Inc, "Optimal(cutoff)",
                                  /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", LPUB, TotalNodes, T0);
+                                 "none", LPUB, TotalNodes, TotalLpIters, T0);
   }
 
-  // Main 2-way MIP loop with lazy cycle cuts + TOPO fallback
-  int64_t RemNodes = std::max<int64_t>(1, Cfg.MaxMipNodes - TotalNodes);
+  // Main 2-way MIP loop with lazy cycle cuts + TOPO carryover/fallback.
+  // If Step-1 already required TOPO (and NL+NR <= 120), start Step-2 directly
+  // with TOPO instead of wasting 3 cyclic 2-way MIP solves.
+  const bool StartWithTopo = (OldR.UsedTopo && (NL + NR) <= 120);
+  int64_t RemNodes =
+      Cfg.MaxMipNodes > 0 ? std::max<int64_t>(1, Cfg.MaxMipNodes - TotalNodes)
+                          : 0;
   RemSec = std::max(0.1, Cfg.TimeLimitSec - elapsedMs(T0) / 1000.0);
-  auto HMIPP = build2WayModel(/*IsMIP=*/true, /*WithTopo=*/false, RemSec,
-                              RemNodes);
-  bool UsedTopo = false;
+  auto HMIPP = build2WayModel(/*IsMIP=*/true, /*WithTopo=*/StartWithTopo,
+                              RemSec, RemNodes);
+  bool UsedTopo = StartWithTopo;
   unsigned Cuts = 0;
   bool SubInfeasible = false;
   bool MipOptimal = false;
@@ -1406,7 +1592,11 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
       LimitHit = "time_limit";
       break;
     }
-    if (RemNodes <= 0 && Iter > 0) {
+    if (Cfg.MaxLpIters > 0 && remLpIters() <= 0) {
+      LimitHit = "lp_iters";
+      break;
+    }
+    if (Cfg.MaxMipNodes > 0 && RemNodes <= 0 && Iter > 0) {
       LimitHit = "node_limit";
       break;
     }
@@ -1415,13 +1605,18 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
       HMIP.setOptionValue(
           "mip_max_nodes",
           static_cast<HighsInt>(std::max<int64_t>(1, RemNodes)));
-    HMIP.run();
+    int64_t CallIters = 0;
+    bool HitIter = false;
+    HighsModelStatus St = runHiGHSWithIterBudget(
+        HMIP, Cfg.MaxLpIters > 0 ? std::max<int64_t>(1, remLpIters()) : 0,
+        /*IsMIP=*/true, CallIters, HitIter);
     const HighsInfo &Info = HMIP.getInfo();
     int64_t Nodes = std::max<int64_t>(0, Info.mip_node_count);
     TotalNodes += Nodes;
-    RemNodes = std::max<int64_t>(0, RemNodes - Nodes);
+    TotalLpIters += CallIters;
+    if (Cfg.MaxMipNodes > 0)
+      RemNodes = std::max<int64_t>(0, RemNodes - Nodes);
 
-    HighsModelStatus St = HMIP.getModelStatus();
     if (St == HighsModelStatus::kInfeasible) {
       SubInfeasible = true;
       break;
@@ -1430,8 +1625,12 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
       MipDual = Info.mip_dual_bound + ObjOffset;
     const auto &ColVal = HMIP.getSolution().col_value;
     if (ColVal.size() < TotalVars) {
-      LimitHit =
-          (St == HighsModelStatus::kTimeLimit) ? "time_limit" : "node_limit";
+      if (HitIter)
+        LimitHit = "lp_iters";
+      else if (St == HighsModelStatus::kTimeLimit)
+        LimitHit = "time_limit";
+      else
+        LimitHit = "node_limit";
       break;
     }
     BestColVal = ColVal;
@@ -1447,9 +1646,16 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
     if (Cyc.empty()) {
       if (St == HighsModelStatus::kOptimal)
         MipOptimal = true;
+      else if (HitIter)
+        LimitHit = "lp_iters";
+      else if (St == HighsModelStatus::kTimeLimit)
+        LimitHit = "time_limit";
       else
-        LimitHit =
-            (St == HighsModelStatus::kTimeLimit) ? "time_limit" : "node_limit";
+        LimitHit = "node_limit";
+      break;
+    }
+    if (HitIter) {
+      LimitHit = "lp_iters";
       break;
     }
     if (St == HighsModelStatus::kTimeLimit) {
@@ -1465,7 +1671,8 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
     if (Cuts >= 3 && !UsedTopo && (NL + NR) <= 120) {
       RemSec = std::max(0.1, Cfg.TimeLimitSec - elapsedMs(T0) / 1000.0);
       HMIPP = build2WayModel(/*IsMIP=*/true, /*WithTopo=*/true, RemSec,
-                             std::max<int64_t>(1, RemNodes));
+                             Cfg.MaxMipNodes > 0 ? std::max<int64_t>(1, RemNodes)
+                                                 : 0);
       UsedTopo = true;
       continue;
     }
@@ -1483,9 +1690,10 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
   }
 
   if (A1Active && SubInfeasible) {
-    return makeResultFromDerived(Inst, *OldEval, "Optimal(cutoff)",
+    return makeResultFromDerived(Inst, *A1Inc, "Optimal(cutoff)",
                                  /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", OldEval->ObjFull2Way, TotalNodes, T0);
+                                 "none", A1Inc->ObjFull2Way, TotalNodes,
+                                 TotalLpIters, T0);
   }
 
   // Deterministic cycle repair if limit hit mid-cycle
@@ -1589,12 +1797,12 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
     }
   }
 
-  // A1 optimality closure: if subproblem proved optimal and <= OldEval, return OldEval
+  // A1 optimality closure: if subproblem proved optimal and <= A1Inc, return A1Inc
   if (A1Active && MipOptimal &&
-      (!FinalDer.Valid || FinalDer.ObjFull2Way <= OldEval->ObjFull2Way + 1e-7)) {
-    return makeResultFromDerived(Inst, *OldEval, "Optimal(cutoff)",
+      (!FinalDer.Valid || FinalDer.ObjFull2Way <= A1Inc->ObjFull2Way + 1e-7)) {
+    return makeResultFromDerived(Inst, *A1Inc, "Optimal(cutoff)",
                                  /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", MipDual, TotalNodes, T0);
+                                 "none", MipDual, TotalNodes, TotalLpIters, T0);
   }
 
   // Hard lower-bound invariant: never worse than best feasible warm start
@@ -1607,7 +1815,7 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
                : ("Limit(" + LimitHit + ")+OldWS");
     return makeResultFromDerived(Inst, Pick, StStr, /*Certified=*/false,
                                  /*FallbackLag=*/UseLag, LimitHit, MipDual,
-                                 TotalNodes, T0);
+                                 TotalNodes, TotalLpIters, T0);
   }
 
   std::string StStr = MipOptimal
@@ -1619,11 +1827,12 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
   if (FallbackLag)
     return makeResultFromDerived(Inst, LagDer, "FallbackLag(" + LimitHit + ")",
                                  /*Certified=*/false, /*FallbackLag=*/true,
-                                 LimitHit, MipDual, TotalNodes, T0);
+                                 LimitHit, MipDual, TotalNodes, TotalLpIters,
+                                 T0);
 
   return makeResultFromDerived(Inst, FinalDer, StStr, MipOptimal,
                                /*FallbackLag=*/false, LimitHit, MipDual,
-                               TotalNodes, T0);
+                               TotalNodes, TotalLpIters, T0);
 #endif
 }
 

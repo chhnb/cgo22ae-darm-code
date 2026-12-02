@@ -63,3 +63,18 @@ All line numbers reflect `refactor/unified-pipeline` (Commit B).
 | `PosPen = 1e-4 * |u/NL - v/NR|` | `LagrangianFlowMatcher.h:1564` | Small positional tie-breaker favoring monotone instruction indices |
 | `CertTol = max(1e-3, 1e-4 * |DualUB|)` | `LagrangianFlowMatcher.h:1318` | LagFlow primal-dual optimality certification tolerance |
 | `Freq = 0.75 * AvgX[M] + 0.25 * InS` | `LagrangianFlowMatcher.h:1183` | Primal recovery blending weight in LagFlow |
+
+---
+
+## 3. PHI Incoming-Block Nondeterminism Root Causes (Deferred Fix)
+
+`CFMelder.cpp:157` (`canonicalizePHIIncomingOrder`, invoked at the top of `simplifyFunction()` and the end of `runImpl()`) currently restores byte-identical determinism as a **symptom-level** fix. The underlying pointer-order container iterations that introduce nondeterministic CFG/PHI ordering are left unfixed in this refactor stage:
+
+| # | Pointer-Ordered Container | Exact Location | Mechanism |
+|---|---|---|---|
+| **1** | `DenseMap<BasicBlock *, BasicBlock *> Mapping` | `RegionReplicator.cpp:35, 125` (`for (auto It : Mapping)`) | Rewires replicated branch targets (`setSuccessor`) in pointer-hash order, which randomizes LLVM's `BasicBlock` predecessor `use_list` (`pred_begin..pred_end`). Downstream PHI backfill loops (`RegionReplicator.cpp:345`, `RegionMelder.cpp:738`, `RegionMelder.cpp:1631–1657`) iterate `pred_begin..pred_end` and emit incoming edges in nondeterministic order. When LLVM `SimplifyCFG` calls `EliminateDuplicatePHINodes` (`llvm/lib/Transforms/Utils/Local.cpp:1138`), which hashes/compares incoming `(Value*, BasicBlock*)` pairs position-by-position, duplicate PHIs are folded in some runs and left unfolded in others (observed on `quantlib_ivol`, `srad_bs*`, `nqu_bs*`). |
+| **2** | `DominanceFrontier DF` (`std::set<BasicBlock *>`) | `RegionReplicator.cpp:302, 332–336` (`for (auto *BB : It->second)`) | Iterates dominance frontier blocks sorted by heap pointer address when placing `rr.phi` nodes. |
+| **3** | `SmallSet<BasicBlock *, 32> WorkList` & `SmallSet<Instruction *, 32> InstrsWithOutsideUses` | `RegionReplicator.cpp:59`, `RegionReplicator.cpp:306, 321` | `SmallSet` falls back to pointer-sorted `std::set` once size exceeds 32, making block replication order and `rr.phi` creation order pointer-dependent on large regions. |
+| **4** | `SmallPtrSet<BasicBlock *, 32> ErasedBBs` | `MultiWayMelder.cpp:2306, 2311` | Pointer-order block erasure (benign for final IR order unless erasing triggers order-sensitive use-list updates). |
+
+**Recommended permanent fix (deferred):** Replace `Mapping` iteration in `RegionReplicator.cpp:125` with deterministic BFS/insertion order (`SmallVector<std::pair<BasicBlock*, BasicBlock*>>`), replace `SmallSet` with `SetVector`, and sort `DF` blocks by function BB order before creating `rr.phi` nodes.

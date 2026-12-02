@@ -290,6 +290,10 @@ public:
     HashFnNameOverride = OrigFnName.str();
   }
 
+  /// Reset the deterministic per-function ILP LP-iteration budget counter at
+  /// the start of processing a function in CFMelder.
+  static void resetFunctionILPBudget(StringRef FnName);
+
 private:
   const TargetTransformInfo *TTI;
   const GPUDivergenceAnalysis *GPUDA;

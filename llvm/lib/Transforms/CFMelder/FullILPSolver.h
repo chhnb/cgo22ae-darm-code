@@ -41,12 +41,16 @@ struct FullILPConfig {
   double CostSplit2Way = 7.0;
   unsigned MaxBranchSplits = 16;
   unsigned LagMaxIters = 50;
-  /// Primary deterministic MIP node limit (empirical default: 2000 covers 100%
-  /// of tractable blocks including cholla_exact if.then24.i while capping
-  /// intractable blocks deterministically).
+  /// Primary deterministic budget: base cumulative LP simplex iterations per
+  /// block, scaled inversely with block size NL+NR:
+  ///   EffMaxLpIters = clamp(MaxLpIters * 100 / max(100, NL + NR), 8000, MaxLpIters)
+  /// Enforced via HiGHS interrupt callbacks so root-node LP/cut loops also
+  /// stop deterministically before any wall-clock limit. 0 = unlimited.
+  int64_t MaxLpIters = 120000;
+  /// Secondary deterministic MIP node limit per block (0 = unlimited).
   int64_t MaxMipNodes = 2000;
   /// Wall-clock safety net in seconds (logged explicitly whenever triggered).
-  double TimeLimitSec = 35.0;
+  double TimeLimitSec = 60.0;
   unsigned MaxCompatPairs = 25000;
   bool AuditLagCert = false;
 };
@@ -55,12 +59,13 @@ struct FullILPResult {
   bool Valid = false;        // True iff a direct (u,v,o,g,h) plan is populated
   bool Certified = false;    // True iff proven globally optimal (within 1e-6)
   bool FallbackLag = false;  // True iff LagFlow solution was used as fallback
-  std::string Status;        // e.g. Optimal(lag+bound), Optimal(bound), Optimal(cutoff), Optimal, Optimal+TOPO, NodeLimit, TimeLimit, FallbackLag
-  std::string LimitHit = "none"; // none | node_limit | time_limit | max_cands | no_highs
+  std::string Status;        // e.g. Optimal(lag+bound), Optimal(bound), Optimal(cutoff), Optimal, Optimal+TOPO, Limit(lp_iters), FallbackLag
+  std::string LimitHit = "none"; // none | lp_iters | node_limit | time_limit | max_cands | fn_budget | no_highs
   double ObjFull = 0.0;      // Exact 2-way full objective
   double DualBound = 0.0;    // Global upper bound
   double GapPct = 0.0;       // Optimality gap (%)
   int64_t MipNodes = 0;      // Total HiGHS MIP nodes explored
+  int64_t LpIters = 0;       // Cumulative HiGHS LP simplex iterations
   double SolveMs = 0.0;      // Wall-clock solve time (ms)
 
   std::vector<unsigned> ChosenCands;

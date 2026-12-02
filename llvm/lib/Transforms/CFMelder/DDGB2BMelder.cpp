@@ -75,13 +75,25 @@ static cl::opt<bool> AuditILPSolve(
     "darm-ilp-audit", cl::init(false), cl::Hidden,
     cl::desc("Emit per-block ILP_SOLVE certificate/gap/time/fallback logs"));
 
+static cl::opt<int64_t> ILPMaxLpIters(
+    "darm-ilp-max-lp-iters", cl::init(120000), cl::Hidden,
+    cl::desc("Primary deterministic per-block base LP simplex-iteration budget "
+             "(scaled inversely with NL+NR above 100; 0 = unlimited)"));
+
+static cl::opt<int64_t> ILPFnMaxLpIters(
+    "darm-ilp-fn-max-lp-iters", cl::init(400000), cl::Hidden,
+    cl::desc("Deterministic per-function cumulative LP simplex-iteration "
+             "budget across all ILP blocks (0 = unlimited; excess falls back "
+             "to LagFlow)"));
+
 static cl::opt<int64_t> ILPMaxNodes(
     "darm-ilp-max-nodes", cl::init(2000), cl::Hidden,
-    cl::desc("Primary deterministic MIP node limit for built-in HiGHS solver"));
+    cl::desc("Secondary deterministic MIP node limit for built-in HiGHS solver"));
 
 static cl::opt<double> ILPTimeLimit(
-    "darm-ilp-time-limit", cl::init(35.0), cl::Hidden,
-    cl::desc("Per-block wall-clock safety time limit (seconds) for built-in HiGHS solver"));
+    "darm-ilp-time-limit", cl::init(60.0), cl::Hidden,
+    cl::desc("Per-block wall-clock safety-net time limit (seconds) for built-in "
+             "HiGHS solver (logged whenever triggered)"));
 
 static cl::opt<unsigned> ILPMaxCands(
     "darm-ilp-max-cands", cl::init(25000), cl::Hidden,
@@ -92,6 +104,15 @@ static cl::opt<std::string> DumpStage1JSONDir(
     cl::desc("Dump frozen Stage-1 JSON instances into this directory for offline cross-validation"));
 
 } // namespace llvm
+
+static std::map<std::string, int64_t> &getFnILPBudgetMap() {
+  static std::map<std::string, int64_t> Map;
+  return Map;
+}
+
+void DDGB2BMelder::resetFunctionILPBudget(StringRef FnName) {
+  getFnILPBudgetMap()[FnName.str()] = 0;
+}
 
 //===----------------------------------------------------------------------===//
 // Debug printing helpers
@@ -1368,10 +1389,14 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         darm_stage1::isBuiltinHiGHSAvailable()) {
       std::string HashHex = darm_stage1::computeStage1StructuralHash(
           S1Inst, Plan.IsCanonicalDiamond, HashFnNameOverride);
+      std::string FnKey =
+          HashFnNameOverride.empty() ? S1Inst.Fn : HashFnNameOverride;
       std::string CacheKey =
           HashHex + "|" + (Plan.IsCanonicalDiamond ? "1" : "0") + "|" +
+          std::to_string(ILPMaxLpIters.getValue()) + "|" +
           std::to_string(ILPMaxNodes.getValue()) + "|" +
-          std::to_string(static_cast<int>(std::llround(ILPTimeLimit.getValue() * 10.0)));
+          std::to_string(
+              static_cast<int>(std::llround(ILPTimeLimit.getValue() * 10.0)));
       static std::map<std::string, darm_stage1::FullILPResult> ILPCache;
       bool WasCached = false;
       auto ItC = ILPCache.find(CacheKey);
@@ -1380,23 +1405,54 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         ILPRes = ItC->second;
         WasCached = true;
       } else {
-        darm_stage1::FullILPConfig ICfg;
-        ICfg.IsCanonicalDiamond = Plan.IsCanonicalDiamond;
-        ICfg.CostSplit1Way = CM.CostSplit1Way;
-        ICfg.CostSplit2Way = CM.CostSplit2Way;
-        ICfg.MaxBranchSplits = CM.MaxBranchSplitsPerBlock;
-        ICfg.LagMaxIters = CM.LagrangianMaxIters;
-        ICfg.MaxMipNodes = ILPMaxNodes.getValue();
-        ICfg.TimeLimitSec = ILPTimeLimit.getValue();
-        ICfg.MaxCompatPairs = ILPMaxCands.getValue();
-        ICfg.AuditLagCert = AuditLagrangianCert;
-        ILPRes = darm_stage1::solveFullILP2Way(S1Inst, CompatPairCount, ICfg);
-        ILPCache.emplace(CacheKey, ILPRes);
+        int64_t &FnUsed = getFnILPBudgetMap()[FnKey];
+        const int64_t FnCap = ILPFnMaxLpIters.getValue();
+        if (FnCap > 0 && FnUsed >= FnCap) {
+          ILPRes.Valid = false;
+          ILPRes.Certified = false;
+          ILPRes.FallbackLag = true;
+          ILPRes.Status = "FallbackLag(fn_budget)";
+          ILPRes.LimitHit = "fn_budget";
+        } else {
+          darm_stage1::FullILPConfig ICfg;
+          ICfg.IsCanonicalDiamond = Plan.IsCanonicalDiamond;
+          ICfg.CostSplit1Way = CM.CostSplit1Way;
+          ICfg.CostSplit2Way = CM.CostSplit2Way;
+          ICfg.MaxBranchSplits = CM.MaxBranchSplitsPerBlock;
+          ICfg.LagMaxIters = CM.LagrangianMaxIters;
+          int64_t BlkCap = ILPMaxLpIters.getValue();
+          if (FnCap > 0) {
+            int64_t FnRem = std::max<int64_t>(1, FnCap - FnUsed);
+            ICfg.MaxLpIters = (BlkCap > 0) ? std::min(BlkCap, FnRem) : FnRem;
+          } else {
+            ICfg.MaxLpIters = BlkCap;
+          }
+          ICfg.MaxMipNodes = ILPMaxNodes.getValue();
+          ICfg.TimeLimitSec = ILPTimeLimit.getValue();
+          ICfg.MaxCompatPairs = ILPMaxCands.getValue();
+          ICfg.AuditLagCert = AuditLagrangianCert;
+          ILPRes = darm_stage1::solveFullILP2Way(S1Inst, CompatPairCount, ICfg);
+          FnUsed += ILPRes.LpIters;
+          if (FnCap > 0 && ILPRes.LimitHit == "lp_iters" && FnUsed >= FnCap &&
+              (BlkCap <= 0 || ILPRes.LpIters < BlkCap)) {
+            ILPRes.LimitHit = "fn_budget";
+            if (ILPRes.FallbackLag)
+              ILPRes.Status = "FallbackLag(fn_budget)";
+          }
+          ILPCache.emplace(CacheKey, ILPRes);
+        }
       }
 
       if (!SilentDryRun &&
           (AuditILPSolve || AuditDDGScheduler ||
            ILPRes.LimitHit == "time_limit")) {
+        bool SkippedHiGHS = (ILPRes.LimitHit == "max_cands" ||
+                             ILPRes.LimitHit == "fn_budget" ||
+                             ILPRes.LimitHit == "no_highs");
+        double TLRatio =
+            (!SkippedHiGHS && ILPTimeLimit.getValue() > 0.0)
+                ? (ILPRes.SolveMs / (ILPTimeLimit.getValue() * 1000.0))
+                : 0.0;
         errs() << "ILP_SOLVE hash=" << HashHex << " fn=" << S1Inst.Fn
                << " L=" << S1Inst.L << " R=" << S1Inst.R << " NL=" << NL
                << " NR=" << NR << " status=" << ILPRes.Status
@@ -1405,7 +1461,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                << " dual=" << format("%.6f", ILPRes.DualBound)
                << " gap_pct=" << format("%.4f", ILPRes.GapPct)
                << " nodes=" << ILPRes.MipNodes
+               << " lp_iters=" << ILPRes.LpIters
                << " ms=" << format("%.2f", ILPRes.SolveMs)
+               << " tl_ratio=" << format("%.4f", TLRatio)
                << " limit=" << ILPRes.LimitHit
                << " fallback_lag=" << (ILPRes.FallbackLag ? 1 : 0)
                << " cached=" << (WasCached ? 1 : 0) << "\n";
