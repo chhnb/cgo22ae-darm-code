@@ -331,5 +331,7 @@ bool SpillChecker::isFeasible(Function &F, StringRef LogicalFnName,
     return true;
   if (OutSpill)
     *OutSpill = *Spill;
+  if (*Spill < Stats.BaselineSpill)
+    recordMonotonicityViolation(1);
   return *Spill <= Stats.BaselineSpill;
 }

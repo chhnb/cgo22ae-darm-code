@@ -241,65 +241,6 @@ static bool canonicalizeBeforeCFMelder(Function &F) {
   return Changed;
 }
 
-static bool checkStepsFeasibleInSandbox(
-    Function &F, ArrayRef<TreePlanStep> Steps, unsigned PrefixLen,
-    const TargetTransformInfo &TTI, DARMProfileInfo *Profile,
-    bool ForceMerging, bool SkipUniformBranch, bool NoSimplifyCFG,
-    SpillChecker &SpillCheck, uint64_t *OutSpill = nullptr) {
-  if (!SpillCheck.isActive() || PrefixLen == 0)
-    return true;
-
-  ValueToValueMapTy VMap;
-  Function *TmpF = CloneFunction(&F, VMap);
-  DARMProfileInfo TmpProfile;
-  if (Profile && Profile->hasProfile())
-    TmpProfile = Profile->cloneViaVMap(VMap);
-
-  DominatorTree TmpDT(*TmpF);
-  PostDominatorTree TmpPDT(*TmpF);
-  LoopInfo TmpLI(TmpDT);
-  TargetLibraryInfoImpl TLII(Triple(TmpF->getParent()->getTargetTriple()));
-  TargetLibraryInfo TmpTLI(TLII);
-  AssumptionCache TmpAC(*TmpF);
-  BasicAAResult TmpBAA(TmpF->getParent()->getDataLayout(), *TmpF, TmpTLI,
-                       TmpAC, &TmpDT);
-  AAResults TmpAA(TmpTLI);
-  TmpAA.addAAResult(TmpBAA);
-
-  SmallVector<std::pair<WeakTrackingVH, const TreePlanStep *>, 16> ExecSteps;
-  ExecSteps.reserve(PrefixLen);
-  for (unsigned I = 0; I < PrefixLen; ++I) {
-    auto *MappedBB = dyn_cast_or_null<BasicBlock>(VMap.lookup(Steps[I].BB));
-    if (MappedBB)
-      ExecSteps.push_back({MappedBB, &Steps[I]});
-  }
-
-  bool AnyApplied = false;
-  for (auto &ES : ExecSteps) {
-    auto *BB = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(ES.first));
-    if (!BB || BB->getParent() != TmpF)
-      continue;
-    std::unique_ptr<GPUDivergenceAnalysis> TmpGPUDA;
-    if (TTI.hasBranchDivergence())
-      TmpGPUDA = std::make_unique<GPUDivergenceAnalysis>(*TmpF, TmpDT, TmpPDT,
-                                                         TmpLI, TTI);
-    if (RegionGroupingDP::applyStep(
-            *TmpF, *ES.second, BB, TmpDT, TmpPDT, TmpLI, TTI, TmpGPUDA.get(),
-            &TmpAA, &TmpProfile, ForceMerging, SkipUniformBranch, NoSimplifyCFG,
-            /*IsSandbox=*/true, F.getName())) {
-      AnyApplied = true;
-    }
-  }
-
-  bool Feasible = true;
-  if (AnyApplied) {
-    canonicalizePHIIncomingOrder(*TmpF);
-    Feasible = SpillCheck.isFeasible(*TmpF, F.getName(), OutSpill);
-  }
-  TmpF->eraseFromParent();
-  return Feasible;
-}
-
 static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                     LoopInfo &LI, TargetTransformInfo &TTI,
                     AAResults *AA = nullptr) {
@@ -509,11 +450,16 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
           Vec.push_back(CandBBs[C]);
       }
 
-      // 2. Exact pruning: isolated singletons have no nesting conflict and are
-      //    solved directly by RegionGroupingDP without tree overhead. Solve
-      //    every non-trivial nested tree (|T| >= 2) bottom-up via RegionGroupingDP.
-      SmallVector<std::pair<double, SmallVector<TreePlanStep, 16>>, 8>
-          ChosenTreePlans;
+      // 2. Solve every nested tree (|T| >= 2) bottom-up via RegionGroupingDP
+      //    with in-DP per-node spill feasibility checking (v4.2c).
+      struct RootPlanEntry {
+        BasicBlock *RootBB = nullptr;
+        double TopGain = 0.0;
+        SmallVector<RegionGroupingCandidate, 8> Ranked;
+        SmallVector<BasicBlock *, 16> SubtreeBBs;
+        bool IsNestedTree = false;
+      };
+      SmallVector<RootPlanEntry, 16> ChosenRoots;
       SmallVector<BasicBlock *, 64> IsolatedSingletons;
       for (unsigned R = 0; R < NC; ++R) {
         if (Parent[R] >= 0)
@@ -532,6 +478,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
 
         DenseMap<BasicBlock *, double> NodeDP;
         DenseMap<BasicBlock *, SmallVector<TreePlanStep, 16>> NodeBestPlan;
+        RegionGroupingNodeResult RootRes;
 
         for (unsigned U : PostNodes) {
           BasicBlock *UBB = CandBBs[U];
@@ -540,78 +487,162 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
               F, UBB, DT, PDT, LI, TTI, GPUDA.get(), AA, &FuncProfile,
               ForceMerging, SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
               AuditRegionTreeDP, NodeDP, NodeBestPlan, DirCh, AllChildrenMap,
-              GroupDPStats);
+              GroupDPStats, SpillCheck.isActive() ? &SpillCheck : nullptr);
           NodeDP[UBB] = NRes.BestGain;
-          NodeBestPlan[UBB] = std::move(NRes.BestPlan);
+          NodeBestPlan[UBB] = NRes.BestPlan;
+          if (U == R)
+            RootRes = std::move(NRes);
         }
 
         BasicBlock *RBB = CandBBs[R];
-        if (NodeDP[RBB] <= 0.0 || NodeBestPlan[RBB].empty()) {
+        if (RootRes.BestGain <= 0.0 || RootRes.BestPlan.empty()) {
           for (unsigned U : PostNodes)
             RejectedBBs.insert(CandBBs[U]);
         } else {
-          ChosenTreePlans.push_back(
-              {NodeDP[RBB], std::move(NodeBestPlan[RBB])});
+          RootPlanEntry Entry;
+          Entry.RootBB = RBB;
+          Entry.TopGain = RootRes.BestGain;
+          Entry.Ranked = std::move(RootRes.RankedCandidates);
+          if (Entry.Ranked.empty()) {
+            RegionGroupingCandidate C;
+            C.Gain = RootRes.BestGain;
+            C.Plan = std::move(RootRes.BestPlan);
+            C.MergedAtNode = RootRes.MergedAtNode;
+            C.ChoiceChar = RootRes.ChoiceChar;
+            Entry.Ranked.push_back(std::move(C));
+          }
+          for (unsigned U : PostNodes)
+            Entry.SubtreeBBs.push_back(CandBBs[U]);
+          Entry.IsNestedTree = true;
+          ChosenRoots.push_back(std::move(Entry));
         }
       }
 
-      // 3. Execute the highest-value nested tree's optimal ordered plan on F
-      //    (applying its steps in bottom-up order via RegionGroupingDP::applyStep).
-      if (!ChosenTreePlans.empty()) {
-        std::stable_sort(
-            ChosenTreePlans.begin(), ChosenTreePlans.end(),
-            [](const std::pair<double, SmallVector<TreePlanStep, 16>> &A,
-               const std::pair<double, SmallVector<TreePlanStep, 16>> &B) {
-              return A.first > B.first;
-            });
-        for (auto &Entry : ChosenTreePlans) {
-          unsigned CommitCount = static_cast<unsigned>(Entry.second.size());
-          if (SpillCheck.isActive() && CommitCount > 0) {
-            if (!checkStepsFeasibleInSandbox(
-                    F, Entry.second, CommitCount, TTI, &FuncProfile,
-                    ForceMerging, SkipUniformBranchInDDG,
-                    NoSimplifyCFGAfterMelding, SpillCheck)) {
-              // Binary-search largest non-spilling prefix (falls back to
-              // inner child steps / Option (a) if outer step spills).
-              unsigned Lo = 0, Hi = CommitCount - 1, BestP = 0;
-              while (Lo <= Hi) {
-                unsigned Mid = Lo + (Hi - Lo) / 2;
-                if (Mid == 0 ||
-                    checkStepsFeasibleInSandbox(
-                        F, Entry.second, Mid, TTI, &FuncProfile, ForceMerging,
+      // 3. When SpillCheck is active (v4.2c), also solve all non-rejected
+      //    isolated singletons via RegionGroupingDP (in-DP spill checked),
+      //    then perform ONE whole-function spill check across all selected
+      //    roots; if whole-function check overrides node-level checks, fall
+      //    back at roots in descending gain order to next feasible candidates.
+      DenseMap<BasicBlock *, double> EmptyDP;
+      DenseMap<BasicBlock *, SmallVector<TreePlanStep, 16>> EmptyPlans;
+      SmallVector<BasicBlock *, 0> NoChildren;
+      if (SpillCheck.isActive() && !RunMeldingOnce) {
+        for (BasicBlock *BBPtr : IsolatedSingletons) {
+          if (RejectedBBs.count(BBPtr))
+            continue;
+          RegionGroupingNodeResult SRes = RegionGroupingDP::solveNode(
+              F, BBPtr, DT, PDT, LI, TTI, GPUDA.get(), AA, &FuncProfile,
+              ForceMerging, SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
+              AuditRegionTreeDP, EmptyDP, EmptyPlans, NoChildren,
+              AllChildrenMap, GroupDPStats, &SpillCheck);
+          if (SRes.MergedAtNode && SRes.BestGain > 0.0 &&
+              !SRes.BestPlan.empty()) {
+            RootPlanEntry Entry;
+            Entry.RootBB = BBPtr;
+            Entry.TopGain = SRes.BestGain;
+            Entry.Ranked = std::move(SRes.RankedCandidates);
+            if (Entry.Ranked.empty()) {
+              RegionGroupingCandidate C;
+              C.Gain = SRes.BestGain;
+              C.Plan = std::move(SRes.BestPlan);
+              C.MergedAtNode = true;
+              C.ChoiceChar = SRes.ChoiceChar;
+              Entry.Ranked.push_back(std::move(C));
+            }
+            Entry.SubtreeBBs.push_back(BBPtr);
+            Entry.IsNestedTree = false;
+            ChosenRoots.push_back(std::move(Entry));
+          } else {
+            RejectedBBs.insert(BBPtr);
+          }
+        }
+
+        if (!ChosenRoots.empty()) {
+          std::stable_sort(
+              ChosenRoots.begin(), ChosenRoots.end(),
+              [](const RootPlanEntry &A, const RootPlanEntry &B) {
+                return A.TopGain > B.TopGain;
+              });
+
+          // Combine top feasible candidate from every root and verify the
+          // whole-function plan once via sandbox llc.
+          SmallVector<TreePlanStep, 64> CombinedSteps;
+          for (const auto &RE : ChosenRoots)
+            CombinedSteps.append(RE.Ranked[0].Plan.begin(),
+                                 RE.Ranked[0].Plan.end());
+
+          uint64_t WholeSpill = SpillCheck.getBaselineSpill();
+          bool WholeFeasible = true;
+          if (ChosenRoots.size() >= 2 ||
+              (!ChosenRoots[0].Ranked[0].MergedAtNode)) {
+            WholeFeasible = RegionGroupingDP::checkPlanFeasibleInSandbox(
+                F, CombinedSteps, TTI, &FuncProfile, ForceMerging,
+                SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding, SpillCheck,
+                &WholeSpill);
+          }
+
+          SmallVector<TreePlanStep, 64> FinalSteps;
+          if (WholeFeasible) {
+            FinalSteps = std::move(CombinedSteps);
+          } else {
+            // Whole-function check overrode node-level checks: record and
+            // select next-best feasible candidates at roots in descending
+            // gain order.
+            SpillCheck.recordRootOverride(1);
+            if (SpillChecker::isAuditEnabledByFlag()) {
+              errs() << "AUDIT_SPILL_ROOT_OVERRIDE fn=" << F.getName()
+                     << " whole_spill=" << WholeSpill
+                     << " baseline=" << SpillCheck.getBaselineSpill()
+                     << " n_roots=" << ChosenRoots.size() << "\n";
+            }
+            for (const auto &RE : ChosenRoots) {
+              bool RootPicked = false;
+              for (unsigned CI = 0; CI < RE.Ranked.size(); ++CI) {
+                const auto &Cand = RE.Ranked[CI];
+                if (Cand.Plan.empty()) {
+                  RootPicked = true;
+                  if (CI > 0) {
+                    SpillCheck.recordRejection(1);
+                    for (BasicBlock *SB : RE.SubtreeBBs)
+                      RejectedBBs.insert(SB);
+                  }
+                  break;
+                }
+                SmallVector<TreePlanStep, 64> Trial = FinalSteps;
+                Trial.append(Cand.Plan.begin(), Cand.Plan.end());
+                if (RegionGroupingDP::checkPlanFeasibleInSandbox(
+                        F, Trial, TTI, &FuncProfile, ForceMerging,
                         SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
                         SpillCheck)) {
-                  BestP = Mid;
-                  Lo = Mid + 1;
-                } else {
-                  if (Mid == 0)
-                    break;
-                  Hi = Mid - 1;
+                  FinalSteps = std::move(Trial);
+                  RootPicked = true;
+                  if (CI > 0) {
+                    SpillCheck.recordRejection(1);
+                    RejectedBBs.insert(RE.RootBB);
+                  }
+                  break;
                 }
               }
-              SpillCheck.recordRejection(CommitCount - BestP);
-              for (unsigned I = BestP; I < CommitCount; ++I) {
-                if (Entry.second[I].BB)
-                  RejectedBBs.insert(Entry.second[I].BB);
+              if (!RootPicked) {
+                SpillCheck.recordRejection(1);
+                for (BasicBlock *SB : RE.SubtreeBBs)
+                  RejectedBBs.insert(SB);
               }
-              CommitCount = BestP;
             }
           }
-          if (CommitCount == 0)
-            continue;
 
-          SmallVector<std::pair<WeakTrackingVH, const TreePlanStep *>, 16>
+          SmallVector<std::pair<WeakTrackingVH, const TreePlanStep *>, 64>
               ExecSteps;
-          ExecSteps.reserve(CommitCount);
-          for (unsigned I = 0; I < CommitCount; ++I)
-            ExecSteps.push_back({Entry.second[I].BB, &Entry.second[I]});
-          bool TreeMergedAny = false;
+          ExecSteps.reserve(FinalSteps.size());
+          for (const TreePlanStep &St : FinalSteps)
+            ExecSteps.push_back({St.BB, &St});
+          bool AnyCommitted = false;
           for (auto &ES : ExecSteps) {
             auto *BB =
                 dyn_cast_or_null<BasicBlock>(static_cast<Value *>(ES.first));
             if (!BB || BB->getParent() != &F)
               continue;
-            if (TreeMergedAny && TTI.hasBranchDivergence())
+            if (AnyCommitted && TTI.hasBranchDivergence())
               GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI,
                                                               TTI);
             if (RegionGroupingDP::applyStep(
@@ -619,114 +650,41 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                     &FuncProfile, ForceMerging, SkipUniformBranchInDDG,
                     NoSimplifyCFGAfterMelding, /*IsSandbox=*/false,
                     F.getName())) {
-              TreeMergedAny = true;
+              AnyCommitted = true;
               LocalChange = true;
-              if (RunMeldingOnce)
-                break;
             } else {
               RejectedBBs.insert(BB);
             }
           }
-          if (TreeMergedAny) {
-            if (!SpillCheck.isActive())
-              RejectedBBs.clear();
-            break;
-          }
-        }
-        if (LocalChange) {
-          if (RunMeldingOnce) {
+          if (LocalChange) {
             Changed |= LocalChange;
             MainLoopChanged |= LocalChange;
-            break;
-          }
-          Changed |= LocalChange;
-          MainLoopChanged |= LocalChange;
-          continue;
-        }
-      }
-
-      // No nested tree merged; execute isolated singletons through the exact
-      // same RegionGroupingDP (handles n=2, 3<=n<=16 interval DP, and n>16
-      // greedy fallback uniformly).
-      DenseMap<BasicBlock *, double> EmptyDP;
-      DenseMap<BasicBlock *, SmallVector<TreePlanStep, 16>> EmptyPlans;
-      SmallVector<BasicBlock *, 0> NoChildren;
-      if (SpillCheck.isActive() && !RunMeldingOnce) {
-        // Solve all non-rejected disjoint singletons and batch-check scratch
-        // spill via sandbox llc (1 call when feasible; O(log M) binary search
-        // on descending-gain prefix if register ceiling is hit).
-        SmallVector<std::pair<double, TreePlanStep>, 32> ProfSingletons;
-        for (BasicBlock *BBPtr : IsolatedSingletons) {
-          if (RejectedBBs.count(BBPtr))
             continue;
-          RegionGroupingNodeResult SRes = RegionGroupingDP::solveNode(
-              F, BBPtr, DT, PDT, LI, TTI, GPUDA.get(), AA, &FuncProfile,
-              ForceMerging, SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
-              AuditRegionTreeDP, EmptyDP, EmptyPlans, NoChildren,
-              AllChildrenMap, GroupDPStats);
-          if (SRes.MergedAtNode && SRes.BestGain > 0.0 &&
-              !SRes.BestPlan.empty()) {
-            ProfSingletons.push_back({SRes.BestGain, SRes.BestPlan.back()});
-          } else {
-            RejectedBBs.insert(BBPtr);
           }
         }
-        if (!ProfSingletons.empty()) {
+      } else {
+        // Non-spill-checked path (or -run-cfmelding-once): preserve exact
+        // v4.1b / v4.2a TreeDP execution semantics.
+        if (!ChosenRoots.empty()) {
           std::stable_sort(
-              ProfSingletons.begin(), ProfSingletons.end(),
-              [](const std::pair<double, TreePlanStep> &A,
-                 const std::pair<double, TreePlanStep> &B) {
-                return A.first > B.first;
+              ChosenRoots.begin(), ChosenRoots.end(),
+              [](const RootPlanEntry &A, const RootPlanEntry &B) {
+                return A.TopGain > B.TopGain;
               });
-          SmallVector<TreePlanStep, 32> Steps;
-          Steps.reserve(ProfSingletons.size());
-          for (auto &P : ProfSingletons)
-            Steps.push_back(P.second);
-
-          unsigned M = static_cast<unsigned>(Steps.size());
-          unsigned BestP = M;
-          if (!checkStepsFeasibleInSandbox(
-                  F, Steps, M, TTI, &FuncProfile, ForceMerging,
-                  SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
-                  SpillCheck)) {
-            unsigned Lo = 0, Hi = M - 1;
-            BestP = 0;
-            while (Lo <= Hi) {
-              unsigned Mid = Lo + (Hi - Lo) / 2;
-              if (Mid == 0 ||
-                  checkStepsFeasibleInSandbox(
-                      F, Steps, Mid, TTI, &FuncProfile, ForceMerging,
-                      SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
-                      SpillCheck)) {
-                BestP = Mid;
-                Lo = Mid + 1;
-              } else {
-                if (Mid == 0)
-                  break;
-                Hi = Mid - 1;
-              }
-            }
-          }
-
-          if (BestP == 0) {
-            // Even the highest-gain singleton alone spills: reject it and
-            // allow the next cascade iteration to consider remaining ones.
-            SpillCheck.recordRejection(1);
-            RejectedBBs.insert(Steps[0].BB);
-            TreeDPRetry = true;
-          } else {
-            SmallVector<std::pair<WeakTrackingVH, const TreePlanStep *>, 32>
+          for (auto &RE : ChosenRoots) {
+            const auto &Plan = RE.Ranked[0].Plan;
+            SmallVector<std::pair<WeakTrackingVH, const TreePlanStep *>, 16>
                 ExecSteps;
-            ExecSteps.reserve(BestP);
-            for (unsigned I = 0; I < BestP; ++I)
-              ExecSteps.push_back({Steps[I].BB, &Steps[I]});
-            bool AnyCommitted = false;
+            ExecSteps.reserve(Plan.size());
+            for (const TreePlanStep &St : Plan)
+              ExecSteps.push_back({St.BB, &St});
+            bool TreeMergedAny = false;
             for (auto &ES : ExecSteps) {
               auto *BB =
                   dyn_cast_or_null<BasicBlock>(static_cast<Value *>(ES.first));
               if (!BB || BB->getParent() != &F)
                 continue;
-              if (AnyCommitted && TTI.hasBranchDivergence())
+              if (TreeMergedAny && TTI.hasBranchDivergence())
                 GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI,
                                                                 TTI);
               if (RegionGroupingDP::applyStep(
@@ -734,33 +692,30 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                       &FuncProfile, ForceMerging, SkipUniformBranchInDDG,
                       NoSimplifyCFGAfterMelding, /*IsSandbox=*/false,
                       F.getName())) {
-                AnyCommitted = true;
+                TreeMergedAny = true;
                 LocalChange = true;
+                if (RunMeldingOnce)
+                  break;
               } else {
                 RejectedBBs.insert(BB);
               }
             }
-            if (BestP < M) {
-              SpillCheck.recordRejection(1);
-              RejectedBBs.insert(Steps[BestP].BB);
-              // Check if even the smallest remaining singleton fits on top of
-              // the newly committed state; if not, we have reached the register
-              // ceiling and reject the remaining suffix cleanly.
-              if (BestP + 1 < M) {
-                TreePlanStep TailStep = Steps[M - 1];
-                if (!checkStepsFeasibleInSandbox(
-                        F, ArrayRef<TreePlanStep>(&TailStep, 1), 1, TTI,
-                        &FuncProfile, ForceMerging, SkipUniformBranchInDDG,
-                        NoSimplifyCFGAfterMelding, SpillCheck)) {
-                  SpillCheck.recordRejection(M - BestP - 1);
-                  for (unsigned I = BestP + 1; I < M; ++I)
-                    RejectedBBs.insert(Steps[I].BB);
-                }
-              }
+            if (TreeMergedAny) {
+              RejectedBBs.clear();
+              break;
             }
           }
+          if (LocalChange) {
+            if (RunMeldingOnce) {
+              Changed |= LocalChange;
+              MainLoopChanged |= LocalChange;
+              break;
+            }
+            Changed |= LocalChange;
+            MainLoopChanged |= LocalChange;
+            continue;
+          }
         }
-      } else {
         for (BasicBlock *BBPtr : IsolatedSingletons) {
           if (RejectedBBs.count(BBPtr))
             continue;
@@ -768,7 +723,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
               F, BBPtr, DT, PDT, LI, TTI, GPUDA.get(), AA, &FuncProfile,
               ForceMerging, SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
               AuditRegionTreeDP, EmptyDP, EmptyPlans, NoChildren,
-              AllChildrenMap, GroupDPStats);
+              AllChildrenMap, GroupDPStats, nullptr);
           if (SRes.MergedAtNode && SRes.BestGain > 0.0 &&
               !SRes.BestPlan.empty() &&
               RegionGroupingDP::applyStep(
@@ -958,6 +913,9 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
            << " baseline=" << SS.BaselineSpill
            << " calls=" << SS.Calls
            << " cache_hits=" << SS.CacheHits
+           << " infeasible=" << SS.InfeasibleCands
+           << " root_overrides=" << SS.RootOverrides
+           << " mono_viol=" << SS.MonotonicityViolations
            << " rejected=" << SS.RejectedPlans
            << " ms=" << format("%.2f", SS.TotalMs) << "\n";
   }

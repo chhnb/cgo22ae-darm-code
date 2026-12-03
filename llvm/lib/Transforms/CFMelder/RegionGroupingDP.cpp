@@ -345,6 +345,135 @@ bool RegionGroupingDP::applyStep(
   return DidMerge;
 }
 
+bool RegionGroupingDP::checkPlanFeasibleInSandbox(
+    Function &F, ArrayRef<TreePlanStep> Plan, const TargetTransformInfo &TTI,
+    DARMProfileInfo *Profile, bool ForceMerging, bool SkipUniformBranch,
+    bool NoSimplifyCFG, SpillChecker &SpillCheck, uint64_t *OutSpill) {
+  if (!SpillCheck.isActive() || Plan.empty())
+    return true;
+
+  ValueToValueMapTy VMap;
+  Function *TmpF = CloneFunction(&F, VMap);
+  DARMProfileInfo TmpProfile;
+  if (Profile && Profile->hasProfile())
+    TmpProfile = Profile->cloneViaVMap(VMap);
+
+  DominatorTree TmpDT(*TmpF);
+  PostDominatorTree TmpPDT(*TmpF);
+  LoopInfo TmpLI(TmpDT);
+  TargetLibraryInfoImpl TLII(Triple(TmpF->getParent()->getTargetTriple()));
+  TargetLibraryInfo TmpTLI(TLII);
+
+  SmallVector<std::pair<WeakTrackingVH, const TreePlanStep *>, 32> ExecSteps;
+  ExecSteps.reserve(Plan.size());
+  for (const TreePlanStep &St : Plan) {
+    if (auto *MappedBB = dyn_cast_or_null<BasicBlock>(VMap.lookup(St.BB)))
+      ExecSteps.push_back({MappedBB, &St});
+  }
+
+  bool AnyApplied = false;
+  for (auto &ES : ExecSteps) {
+    auto *BB = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(ES.first));
+    if (!BB || BB->getParent() != TmpF)
+      continue;
+    AssumptionCache TmpAC(*TmpF);
+    BasicAAResult TmpBAA(TmpF->getParent()->getDataLayout(), *TmpF, TmpTLI,
+                         TmpAC, &TmpDT);
+    AAResults TmpAA(TmpTLI);
+    TmpAA.addAAResult(TmpBAA);
+    std::unique_ptr<GPUDivergenceAnalysis> TmpGPUDA;
+    if (TTI.hasBranchDivergence())
+      TmpGPUDA = std::make_unique<GPUDivergenceAnalysis>(*TmpF, TmpDT, TmpPDT,
+                                                         TmpLI, TTI);
+    if (applyStep(*TmpF, *ES.second, BB, TmpDT, TmpPDT, TmpLI, TTI,
+                  TmpGPUDA.get(), &TmpAA,
+                  TmpProfile.hasProfile() ? &TmpProfile : nullptr, ForceMerging,
+                  SkipUniformBranch, NoSimplifyCFG, /*IsSandbox=*/true,
+                  F.getName())) {
+      AnyApplied = true;
+    }
+  }
+
+  bool Feasible = true;
+  if (AnyApplied)
+    Feasible = SpillCheck.isFeasible(*TmpF, F.getName(), OutSpill);
+  TmpF->eraseFromParent();
+  return Feasible;
+}
+
+static RegionGroupingNodeResult selectFirstFeasibleCandidate(
+    Function &F, SmallVectorImpl<RegionGroupingCandidate> &Cands,
+    unsigned NumDirectChildren, const TargetTransformInfo &TTI,
+    DARMProfileInfo *Profile, bool ForceMerging, bool SkipUniformBranch,
+    bool NoSimplifyCFG, SpillChecker *SpillCheck) {
+  auto candPriority = [](char Ch) -> int {
+    switch (Ch) {
+    case 'c':
+      return 4;
+    case 'b':
+      return 3;
+    case 'm':
+      return 2;
+    case 'a':
+      return 1;
+    default:
+      return 0;
+    }
+  };
+  std::stable_sort(
+      Cands.begin(), Cands.end(),
+      [&](const RegionGroupingCandidate &A, const RegionGroupingCandidate &B) {
+        if (std::abs(A.Gain - B.Gain) > 1e-9)
+          return A.Gain > B.Gain;
+        return candPriority(A.ChoiceChar) > candPriority(B.ChoiceChar);
+      });
+
+  RegionGroupingNodeResult Res;
+  if (!SpillCheck || !SpillCheck->isActive()) {
+    if (!Cands.empty()) {
+      Res.BestGain = Cands[0].Gain;
+      Res.BestPlan = Cands[0].Plan;
+      Res.MergedAtNode = Cands[0].MergedAtNode;
+      Res.ChoiceChar = Cands[0].ChoiceChar;
+      for (const auto &C : Cands)
+        Res.RankedCandidates.push_back(C);
+    }
+    return Res;
+  }
+
+  unsigned ChosenIdx = Cands.size();
+  for (unsigned I = 0; I < Cands.size(); ++I) {
+    const auto &Cand = Cands[I];
+    bool Feasible = true;
+    if (Cand.Plan.empty()) {
+      Feasible = true;
+    } else if (!Cand.MergedAtNode && NumDirectChildren <= 1) {
+      // Single-child (a) plan was already verified feasible when that child
+      // was solved bottom-up.
+      Feasible = true;
+    } else {
+      Feasible = RegionGroupingDP::checkPlanFeasibleInSandbox(
+          F, Cand.Plan, TTI, Profile, ForceMerging, SkipUniformBranch,
+          NoSimplifyCFG, *SpillCheck);
+    }
+    if (Feasible) {
+      ChosenIdx = I;
+      break;
+    }
+    SpillCheck->recordInfeasibleCand(1);
+  }
+
+  if (ChosenIdx < Cands.size()) {
+    Res.BestGain = Cands[ChosenIdx].Gain;
+    Res.BestPlan = Cands[ChosenIdx].Plan;
+    Res.MergedAtNode = Cands[ChosenIdx].MergedAtNode;
+    Res.ChoiceChar = Cands[ChosenIdx].ChoiceChar;
+    for (unsigned I = ChosenIdx; I < Cands.size(); ++I)
+      Res.RankedCandidates.push_back(Cands[I]);
+  }
+  return Res;
+}
+
 RegionGroupingNodeResult RegionGroupingDP::solveNode(
     Function &F, BasicBlock *NodeBB, DominatorTree &DT, PostDominatorTree &PDT,
     LoopInfo &LI, const TargetTransformInfo &TTI, GPUDivergenceAnalysis *GPUDA,
@@ -354,7 +483,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
     const DenseMap<BasicBlock *, SmallVector<TreePlanStep, 16>> &NodeBestPlan,
     const SmallVectorImpl<BasicBlock *> &DirectChildren,
     const DenseMap<BasicBlock *, SmallVector<BasicBlock *, 4>> &AllChildren,
-    RegionGroupingDPStats &Stats) {
+    RegionGroupingDPStats &Stats, SpillChecker *SpillCheck) {
   Stats.TotalNodes++;
   const DataLayout &DL = F.getParent()->getDataLayout();
   const bool IsNVPTX = Triple(F.getParent()->getTargetTriple()).isNVPTX();
@@ -372,6 +501,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
   double FlatGain = 0.0;
   SmallVector<TreePlanStep, 16> FlatPlan;
   SmallVector<IntervalGroupSpec, 8> FlatGroups;
+  SmallVector<RegionGroupingCandidate, 8> FlatAltCandidates;
 
   if (HasMW) {
     unsigned N = MWPat.Arms.size();
@@ -605,6 +735,78 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
         St.Kind = TreeStepKind::IntervalGroup;
         St.Groups = FlatGroups;
         FlatPlan.push_back(std::move(St));
+
+        // If SpillCheck is active, also generate up to 4 lower-gain alternative
+        // interval partitions by iteratively banning the largest merged
+        // interval so in-DP spill checking can fall back cleanly to smaller
+        // clusterings if the top partition spills.
+        if (SpillCheck && SpillCheck->isActive()) {
+          auto WorkGVal = GVal;
+          SmallVector<IntervalGroupSpec, 8> CurGroups = FlatGroups;
+          for (unsigned Alt = 0; Alt < 4; ++Alt) {
+            unsigned BanL = 0, BanR = 0, BestSpan = 0;
+            for (const auto &G : CurGroups) {
+              if (G.End > G.Start && (G.End - G.Start) > BestSpan) {
+                BestSpan = G.End - G.Start;
+                BanL = G.Start;
+                BanR = G.End;
+              }
+            }
+            if (BestSpan == 0)
+              break;
+            WorkGVal[BanL][BanR] = -1e30;
+            SmallVector<double, 17> ABest(N + 1, -1e30);
+            SmallVector<unsigned, 17> APrev(N + 1, 0);
+            ABest[0] = 0.0;
+            for (unsigned I = 1; I <= N; ++I) {
+              for (unsigned J = 0; J < I; ++J) {
+                if (WorkGVal[J][I - 1] <= -1e20)
+                  continue;
+                double CandV = ABest[J] + WorkGVal[J][I - 1] - Disp[J][I - 1];
+                if (CandV > ABest[I] + 1e-9) {
+                  ABest[I] = CandV;
+                  APrev[I] = J;
+                }
+              }
+            }
+            double AltNet = ABest[N] + OrigDisp;
+            SmallVector<IntervalGroupSpec, 8> AltGroups;
+            unsigned ACur = N;
+            bool AltMerged = false;
+            while (ACur > 0) {
+              unsigned J = APrev[ACur];
+              IntervalGroupSpec GS;
+              GS.Start = J;
+              GS.End = ACur - 1;
+              GS.UseBestVersion = GUseBest[J][ACur - 1];
+              GS.OpKinds = GStepKinds[J][ACur - 1];
+              if (GS.End > GS.Start)
+                AltMerged = true;
+              AltGroups.push_back(std::move(GS));
+              ACur = J;
+            }
+            std::reverse(AltGroups.begin(), AltGroups.end());
+            if (!AltMerged || !CM.isProfitableGain(AltNet - UnmergedGain))
+              break;
+            RegionGroupingCandidate AC;
+            AC.Gain = AltNet;
+            AC.MergedAtNode = true;
+            AC.ChoiceChar = 'm';
+            for (const auto &G : AltGroups) {
+              if (G.Start == G.End || G.UseBestVersion) {
+                for (unsigned K = G.Start; K <= G.End; ++K)
+                  AC.Plan.append(ArmBestPlan[K].begin(), ArmBestPlan[K].end());
+              }
+            }
+            TreePlanStep ASt;
+            ASt.BB = NodeBB;
+            ASt.Kind = TreeStepKind::IntervalGroup;
+            ASt.Groups = AltGroups;
+            AC.Plan.push_back(std::move(ASt));
+            FlatAltCandidates.push_back(std::move(AC));
+            CurGroups = std::move(AltGroups);
+          }
+        }
       } else {
         FlatGain = UnmergedGain;
       }
@@ -639,30 +841,48 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
     }
   }
 
-  // If NodeBB is a SwitchInst (not a 2-way branch), return the multi-way result.
+  // If NodeBB is a SwitchInst (not a 2-way branch), rank and select first
+  // spill-feasible candidate.
   if (HasMW && MWPat.IsSwitch) {
+    SmallVector<RegionGroupingCandidate, 8> SwCands;
+    if (HasFlatSol) {
+      RegionGroupingCandidate C;
+      C.Gain = FlatGain;
+      C.Plan = std::move(FlatPlan);
+      C.MergedAtNode = true;
+      C.ChoiceChar = 'm';
+      SwCands.push_back(std::move(C));
+      for (auto &AC : FlatAltCandidates)
+        SwCands.push_back(std::move(AC));
+    }
+    double SumC = 0.0;
+    SmallVector<TreePlanStep, 16> ChildPlan;
+    for (BasicBlock *Ch : DirectChildren) {
+      SumC += NodeDP.lookup(Ch);
+      auto It = NodeBestPlan.find(Ch);
+      if (It != NodeBestPlan.end())
+        ChildPlan.append(It->second.begin(), It->second.end());
+    }
+    if (SumC > 0.0 && !ChildPlan.empty()) {
+      RegionGroupingCandidate CA;
+      CA.Gain = SumC;
+      CA.Plan = std::move(ChildPlan);
+      CA.MergedAtNode = false;
+      CA.ChoiceChar = 'a';
+      SwCands.push_back(std::move(CA));
+    }
+    RegionGroupingCandidate SkipC;
+    SkipC.Gain = 0.0;
+    SkipC.MergedAtNode = false;
+    SkipC.ChoiceChar = 'a';
+    SwCands.push_back(std::move(SkipC));
+
+    RegionGroupingNodeResult Res = selectFirstFeasibleCandidate(
+        F, SwCands, DirectChildren.size(), TTI, Profile, ForceMerging,
+        SkipUniformBranch, NoSimplifyCFG, SpillCheck);
     auto NodeT1 = std::chrono::steady_clock::now();
     Stats.TotalEvalMs +=
         std::chrono::duration<double, std::milli>(NodeT1 - NodeT0).count();
-    RegionGroupingNodeResult Res;
-    if (HasFlatSol) {
-      Res.BestGain = FlatGain;
-      Res.BestPlan = std::move(FlatPlan);
-      Res.MergedAtNode = true;
-      Res.ChoiceChar = 'm';
-    } else {
-      // Unmerged switch: preserve optimal child plans inside switch arms.
-      double SumC = 0.0;
-      for (BasicBlock *Ch : DirectChildren) {
-        SumC += NodeDP.lookup(Ch);
-        auto It = NodeBestPlan.find(Ch);
-        if (It != NodeBestPlan.end())
-          Res.BestPlan.append(It->second.begin(), It->second.end());
-      }
-      Res.BestGain = SumC;
-      Res.MergedAtNode = false;
-      Res.ChoiceChar = 'a';
-    }
     return Res;
   }
 
@@ -777,55 +997,78 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
       ValC = ValA + PostGainC;
   }
 
-  // Pick optimal n=2 interval grouping: argmax{(a), (b), (c)}.
-  RegionGroupingNodeResult NestedRes;
-  if (ValC > 0.0 && ValC >= ValB && ValC > ValA) {
-    NestedRes.ChoiceChar = 'c';
-    NestedRes.BestGain = ValC;
-    NestedRes.BestPlan = PlanA;
+  // Assemble ALL candidate options at U ((c), (b), (a), flattened multi-way
+  // interval groupings for else-if ladders, and empty skip), rank descending
+  // by Gain, and select the first spill-feasible candidate in-DP (v4.2c).
+  SmallVector<RegionGroupingCandidate, 8> AllCands;
+  if (ValC > 0.0 && PostGainC > 0.0) {
+    RegionGroupingCandidate CC;
+    CC.Gain = ValC;
+    CC.Plan = PlanA;
     TreePlanStep St;
     St.BB = NodeBB;
     St.Kind = UseOT_C ? TreeStepKind::OpaqueTail : TreeStepKind::TwoWay;
-    NestedRes.BestPlan.push_back(std::move(St));
-    NestedRes.MergedAtNode = true;
-  } else if (ValB > 0.0 && ValB >= ValA) {
-    NestedRes.ChoiceChar = 'b';
-    NestedRes.BestGain = ValB;
+    CC.Plan.push_back(std::move(St));
+    CC.MergedAtNode = true;
+    CC.ChoiceChar = 'c';
+    AllCands.push_back(std::move(CC));
+  }
+  if (ValB > 0.0) {
+    RegionGroupingCandidate CB;
+    CB.Gain = ValB;
     TreePlanStep St;
     St.BB = NodeBB;
     St.Kind = UseOT_B ? TreeStepKind::OpaqueTail : TreeStepKind::TwoWay;
-    NestedRes.BestPlan.push_back(std::move(St));
-    NestedRes.MergedAtNode = true;
-  } else {
-    NestedRes.ChoiceChar = 'a';
-    NestedRes.BestGain = ValA;
-    NestedRes.BestPlan = PlanA;
-    NestedRes.MergedAtNode = false;
+    CB.Plan.push_back(std::move(St));
+    CB.MergedAtNode = true;
+    CB.ChoiceChar = 'b';
+    AllCands.push_back(std::move(CB));
+  }
+  if (ValA > 0.0 && !PlanA.empty()) {
+    RegionGroupingCandidate CA;
+    CA.Gain = ValA;
+    CA.Plan = PlanA;
+    CA.MergedAtNode = false;
+    CA.ChoiceChar = 'a';
+    AllCands.push_back(std::move(CA));
+  }
+  if (HasMW && HasFlatSol && FlatGain > 0.0) {
+    RegionGroupingCandidate CM;
+    CM.Gain = FlatGain;
+    CM.Plan = std::move(FlatPlan);
+    CM.MergedAtNode = true;
+    CM.ChoiceChar = 'm';
+    AllCands.push_back(std::move(CM));
+    for (auto &AC : FlatAltCandidates)
+      AllCands.push_back(std::move(AC));
+  }
+  {
+    RegionGroupingCandidate SkipC;
+    SkipC.Gain = 0.0;
+    SkipC.MergedAtNode = false;
+    SkipC.ChoiceChar = 'a';
+    AllCands.push_back(std::move(SkipC));
   }
 
-  // -------------------------------------------------------------------------
-  // 3. Step 5.8: Compete flattened else-if ladder vs nested 2-way chain
-  // -------------------------------------------------------------------------
-  RegionGroupingNodeResult FinalRes = NestedRes;
-  bool ChoseFlatMW = false;
+  double NestedBestBeforeSpill =
+      std::max({ValA, ValB > 0.0 ? ValB : 0.0, ValC > 0.0 ? ValC : 0.0});
+  RegionGroupingNodeResult FinalRes = selectFirstFeasibleCandidate(
+      F, AllCands, DirectChildren.size(), TTI, Profile, ForceMerging,
+      SkipUniformBranch, NoSimplifyCFG, SpillCheck);
+  bool ChoseFlatMW = (FinalRes.ChoiceChar == 'm');
+
   if (HasMW) {
     Stats.ElseIfCompetes++;
-    bool Diff = (HasFlatSol && std::abs(FlatGain - NestedRes.BestGain) > 1e-6);
+    bool Diff =
+        (HasFlatSol && std::abs(FlatGain - NestedBestBeforeSpill) > 1e-6);
     if (Diff)
       Stats.ElseIfDiffs++;
-    if (HasFlatSol && FlatGain > NestedRes.BestGain + 1e-9) {
-      ChoseFlatMW = true;
-      FinalRes.BestGain = FlatGain;
-      FinalRes.BestPlan = std::move(FlatPlan);
-      FinalRes.MergedAtNode = true;
-      FinalRes.ChoiceChar = 'm';
-    }
     if (EmitAudit) {
       errs() << "AUDIT_ELSEIF_COMPETE fn=" << F.getName()
              << " BB=" << NodeBB->getName()
              << " n=" << MWPat.Arms.size()
              << " flat=" << format("%.2f", HasFlatSol ? FlatGain : 0.0)
-             << " nest=" << format("%.2f", NestedRes.BestGain)
+             << " nest=" << format("%.2f", NestedBestBeforeSpill)
              << " winner=" << (ChoseFlatMW ? "flattened" : "nested")
              << " diff=" << (Diff ? 1 : 0) << "\n";
     }

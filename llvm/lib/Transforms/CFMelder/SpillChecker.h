@@ -31,6 +31,9 @@ struct SpillCheckStats {
   unsigned Calls = 0;
   unsigned CacheHits = 0;
   unsigned RejectedPlans = 0;
+  unsigned InfeasibleCands = 0;
+  unsigned RootOverrides = 0;
+  unsigned MonotonicityViolations = 0;
   double TotalMs = 0.0;
 };
 
@@ -57,6 +60,13 @@ public:
                   uint64_t *OutSpill = nullptr);
 
   void recordRejection(unsigned Count = 1) { Stats.RejectedPlans += Count; }
+  void recordInfeasibleCand(unsigned Count = 1) {
+    Stats.InfeasibleCands += Count;
+  }
+  void recordRootOverride(unsigned Count = 1) { Stats.RootOverrides += Count; }
+  void recordMonotonicityViolation(unsigned Count = 1) {
+    Stats.MonotonicityViolations += Count;
+  }
 
   static bool isEnabledByFlag();
   static bool isAuditEnabledByFlag();
