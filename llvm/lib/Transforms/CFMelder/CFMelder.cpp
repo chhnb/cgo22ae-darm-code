@@ -263,12 +263,12 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   bool Changed = false, LocalChange = false;
   SmallPtrSet<BasicBlock *, 16> RejectedBBs;
 
-  // In DDG mode, first collapse multi-way (N >= 3) divergent ladders and
-  // switches via MultiWayMelder (balanced binary tree / cost-guided clustering
-  // with Early Stop). Pure 2-way diamond flattening runs AFTER the main
-  // B2B/R2R/B2R loop so it never asymmetrically flattens one side of an
-  // isomorphic R2R region pair before RegionMelder can merge them.
-  if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+  // In DDG Greedy mode (!EnableRegionTreeDP), collapse multi-way (N >= 3)
+  // divergent ladders and switches via standalone MultiWayMelder before the
+  // greedy loop. When EnableRegionTreeDP is active (default), multi-way
+  // patterns are unified directly inside TreeDP so outer R2R/B2R and inner
+  // multi-way clusterings compete under the exact same evaluate() objective.
+  if (B2BMeldingMode == CFMelderB2BMode::DDG && !EnableRegionTreeDP) {
     if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging,
                             &FuncProfile)) {
       Changed = true;
@@ -350,22 +350,31 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       //   DP[N] = max(Val_a(N), Val_b(N), Val_c(N)).
       //===----------------------------------------------------------------===//
 
-      // 1. Collect all non-rejected valid divergent merge locations.
+      // 1. Collect all non-rejected valid divergent merge locations (both
+      //    2-way B2B/R2R/B2R entries and multi-way switch/ladder/opaque-tail
+      //    entries unified under the same SESE nesting forest).
       SmallVector<BasicBlock *, 64> CandBBs;
       SmallVector<BasicBlock *, 64> CandExits;
       for (BasicBlock *BBPtr : post_order(&F)) {
         if (RejectedBBs.count(BBPtr))
           continue;
-        if (!Utils::isValidMergeLocation(*BBPtr, PDT))
+        bool IsRMValid = Utils::isValidMergeLocation(*BBPtr, PDT);
+        BasicBlock *MWExit = nullptr;
+        bool IsMWValid = MultiWayMelder::hasCandidateAt(
+            BBPtr, DT, PDT, LI, GPUDA.get(), ForceMerging, MWExit);
+        if (!IsRMValid && !IsMWValid)
           continue;
-        if (SkipUniformBranchInDDG && GPUDA && !ForceMerging &&
+        if (!IsMWValid && SkipUniformBranchInDDG && GPUDA && !ForceMerging &&
             !GPUDA->isDivergent(*BBPtr->getTerminator())) {
           RejectedBBs.insert(BBPtr);
           continue;
         }
         auto *PNode = PDT.getNode(BBPtr);
-        BasicBlock *ExitBB =
+        BasicBlock *IDomExit =
             (PNode && PNode->getIDom()) ? PNode->getIDom()->getBlock() : nullptr;
+        BasicBlock *ExitBB =
+            (IsMWValid && MWExit && PDT.dominates(MWExit, BBPtr)) ? MWExit
+                                                                  : IDomExit;
         CandBBs.push_back(BBPtr);
         CandExits.push_back(ExitBB);
       }
@@ -440,15 +449,39 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                A.Pairs == B.Pairs;
       };
 
-      // Helper: execute a single merge location BB inside TargetF (real or
-      // sandbox), simplifying CFG and updating DT/PDT/LI.
-      auto applyMergeOnBB = [&](Function &TargetF, BasicBlock *BB,
-                                DominatorTree &TDT, PostDominatorTree &TPDT,
-                                LoopInfo &TLI, GPUDivergenceAnalysis *TGPUDA,
-                                AAResults *TAA, DARMProfileInfo *TProfile,
-                                bool IsSandbox) -> bool {
+      struct TreePlanStep {
+        BasicBlock *BB = nullptr;
+        bool UseMultiWay = false;
+        SmallVector<std::pair<unsigned, unsigned>, 16> ReplayPairs;
+      };
+
+      // Helper: execute a single merge step (either MultiWay or RegionMelder)
+      // inside TargetF (real or sandbox), simplifying CFG and updating DT/PDT/LI.
+      auto applyMergeStep =
+          [&](Function &TargetF, BasicBlock *BB, bool UseMultiWay,
+              const SmallVectorImpl<std::pair<unsigned, unsigned>> *ReplayPairs,
+              DominatorTree &TDT, PostDominatorTree &TPDT, LoopInfo &TLI,
+              GPUDivergenceAnalysis *TGPUDA, AAResults *TAA,
+              DARMProfileInfo *TProfile, bool IsSandbox) -> bool {
         if (!BB || BB->getParent() != &TargetF)
           return false;
+
+        bool DidMerge = false;
+        if (UseMultiWay) {
+          DidMerge = MultiWayMelder::applyAt(
+              BB, TDT, TPDT, TLI, TTI, TGPUDA, TAA, ForceMerging, TProfile,
+              ReplayPairs, IsSandbox, F.getName());
+          if (DidMerge && !NoSimplifyCFGAfterMelding) {
+            if (simplifyFunction(TargetF, TTI)) {
+              TDT.recalculate(TargetF);
+              TPDT.recalculate(TargetF);
+              TLI.releaseMemory();
+              TLI.analyze(TDT);
+            }
+          }
+          return DidMerge;
+        }
+
         if (!Utils::isValidMergeLocation(*BB, TPDT))
           return false;
         if (SkipUniformBranchInDDG && TGPUDA && !ForceMerging &&
@@ -465,7 +498,6 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         if (!MA.hasAnyProfitableMatch() && !TryDDGB2B)
           return false;
 
-        bool DidMerge = false;
         for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
           if (!TryDDGB2B && !MA.isRegionMatchProfitable(I))
             continue;
@@ -491,9 +523,83 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         return DidMerge;
       };
 
+      // Unified read-only node evaluator: competes RegionMelder (B2B/R2R/B2R)
+      // against MultiWayMelder (switch/ladder/opaque-tail) under the exact same
+      // evaluate() objective and returns max(GainRM, GainMW).
+      auto evalNodeUnified =
+          [&](BasicBlock *BB, DominatorTree &TDT, PostDominatorTree &TPDT,
+              LoopInfo &TLI, GPUDivergenceAnalysis *TGPUDA, AAResults *TAA,
+              DARMProfileInfo *TProfile, bool IsSandbox, bool &OutUseMW,
+              SmallVectorImpl<std::pair<unsigned, unsigned>> &OutMWPairs,
+              MatchSig &OutRMSig,
+              const DenseMap<const BasicBlock *, const BasicBlock *> *InvMap,
+              double ReuseValB = -1.0, const MatchSig *ReuseSigB = nullptr,
+              bool *OutReused = nullptr) -> double {
+        OutUseMW = false;
+        OutMWPairs.clear();
+        if (OutReused)
+          *OutReused = false;
+
+        double GainMW = 0.0;
+        BasicBlock *DummyMWExit = nullptr;
+        bool HasMW = MultiWayMelder::hasCandidateAt(
+            BB, TDT, TPDT, TLI, TGPUDA, ForceMerging, DummyMWExit);
+        if (HasMW) {
+          double G = 0.0;
+          if (MultiWayMelder::evaluateAt(BB, TDT, TPDT, TLI, TTI, TGPUDA, TAA,
+                                         ForceMerging, TProfile, G, &OutMWPairs,
+                                         F.getName()) &&
+              G > 0.0) {
+            GainMW = G;
+          }
+        }
+
+        double GainRM = 0.0;
+        if (Utils::isValidMergeLocation(*BB, TPDT) &&
+            (!SkipUniformBranchInDDG || !TGPUDA || ForceMerging ||
+             TGPUDA->isDivergent(*BB->getTerminator()))) {
+          RegionAnalyzer MA(BB, TDT, TPDT);
+          MA.computeRegionMatch();
+          bool TryB2B = (MA.regionMatchSize() == 1 && !MA.hasB2RCandidates() &&
+                         !MA.requireRegionReplication() &&
+                         !MA.getRegionMatchExitBlocks(0).first &&
+                         !MA.getRegionMatchExitBlocks(0).second);
+          if (MA.hasAnyProfitableMatch() || TryB2B) {
+            OutRMSig = buildMatchSig(MA, InvMap);
+            if (!HasMW && ReuseValB > 0.0 && ReuseSigB &&
+                sameMatchSig(*ReuseSigB, OutRMSig)) {
+              GainRM = ReuseValB;
+              if (OutReused)
+                *OutReused = true;
+              TreeDPReused++;
+            } else {
+              if (IsSandbox)
+                TreeDPReevals++;
+              RegionMelder RM(MA, &TTI, TGPUDA, TAA, &TLI, TProfile);
+              if (IsSandbox)
+                RM.setSandboxDryRun(true, F.getName());
+              for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
+                if (!TryB2B && !MA.isRegionMatchProfitable(I))
+                  continue;
+                double G = 0.0;
+                if (RM.evaluateMergeGain(I, G) && G > 0.0)
+                  GainRM += G;
+              }
+            }
+          }
+        }
+
+        if (GainMW > GainRM + 1e-6) {
+          OutUseMW = true;
+          return GainMW;
+        }
+        OutMWPairs.clear();
+        return GainRM;
+      };
+
       // 2. Exact pruning: isolated singletons have no nesting conflict and need
       //    no DP evaluation. Solve every non-trivial nested tree (|T| >= 2).
-      SmallVector<std::pair<double, SmallVector<BasicBlock *, 16>>, 8>
+      SmallVector<std::pair<double, SmallVector<TreePlanStep, 16>>, 8>
           ChosenTreePlans;
       SmallVector<BasicBlock *, 64> IsolatedSingletons;
       for (unsigned R = 0; R < NC; ++R) {
@@ -512,13 +618,17 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         collectPost(R);
 
         DenseMap<unsigned, double> DP;
-        DenseMap<unsigned, SmallVector<BasicBlock *, 16>> BestPlan;
+        DenseMap<unsigned, SmallVector<TreePlanStep, 16>> BestPlan;
 
         auto evalSandboxChildPlan =
-            [&](unsigned U, const SmallVector<BasicBlock *, 16> &ChildPlan,
-                double ValB, const MatchSig &SigB, bool &OutReused,
-                double &OutMs) -> double {
+            [&](unsigned U, const SmallVector<TreePlanStep, 16> &ChildPlan,
+                double ValB, bool UseMW_B, const MatchSig &SigB,
+                bool &OutUseMW_C,
+                SmallVectorImpl<std::pair<unsigned, unsigned>> &OutPairsC,
+                bool &OutReused, double &OutMs) -> double {
           double PostGain = 0.0;
+          OutUseMW_C = false;
+          OutPairsC.clear();
           OutReused = false;
           OutMs = 0.0;
           if (ChildPlan.empty())
@@ -537,10 +647,11 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                 InvBBMap[TmpBB] = &OrigBB;
           }
           WeakTrackingVH TmpUVH = VMap[CandBBs[U]];
-          SmallVector<WeakTrackingVH, 16> TmpChildVHs;
-          TmpChildVHs.reserve(ChildPlan.size());
-          for (BasicBlock *OrigC : ChildPlan)
-            TmpChildVHs.push_back(VMap[OrigC]);
+          SmallVector<std::pair<WeakTrackingVH, const TreePlanStep *>, 16>
+              TmpChildSteps;
+          TmpChildSteps.reserve(ChildPlan.size());
+          for (const TreePlanStep &Step : ChildPlan)
+            TmpChildSteps.push_back({VMap[Step.BB], &Step});
 
           DominatorTree TmpDT(*TmpF);
           PostDominatorTree TmpPDT(*TmpF);
@@ -549,9 +660,9 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
               Triple(TmpF->getParent()->getTargetTriple()));
           TargetLibraryInfo TmpTLI(TLII);
 
-          for (WeakTrackingVH &VH : TmpChildVHs) {
+          for (auto &CS : TmpChildSteps) {
             auto *TmpBB =
-                dyn_cast_or_null<BasicBlock>(static_cast<Value *>(VH));
+                dyn_cast_or_null<BasicBlock>(static_cast<Value *>(CS.first));
             if (!TmpBB || TmpBB->getParent() != TmpF)
               continue;
             AssumptionCache TmpAC(*TmpF);
@@ -563,15 +674,15 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             if (TTI.hasBranchDivergence())
               TmpGPUDA = std::make_unique<GPUDivergenceAnalysis>(
                   *TmpF, TmpDT, TmpPDT, TmpLI, TTI);
-            applyMergeOnBB(*TmpF, TmpBB, TmpDT, TmpPDT, TmpLI,
+            applyMergeStep(*TmpF, TmpBB, CS.second->UseMultiWay,
+                           &CS.second->ReplayPairs, TmpDT, TmpPDT, TmpLI,
                            TmpGPUDA.get(), &TmpAA, &TmpProfile,
                            /*IsSandbox=*/true);
           }
 
           if (auto *TmpU = dyn_cast_or_null<BasicBlock>(
                   static_cast<Value *>(TmpUVH))) {
-            if (TmpU->getParent() == TmpF &&
-                Utils::isValidMergeLocation(*TmpU, TmpPDT)) {
+            if (TmpU->getParent() == TmpF) {
               AssumptionCache TmpAC(*TmpF);
               BasicAAResult TmpBAA(TmpF->getParent()->getDataLayout(), *TmpF,
                                    TmpTLI, TmpAC, &TmpDT);
@@ -581,36 +692,12 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
               if (TTI.hasBranchDivergence())
                 TmpGPUDA = std::make_unique<GPUDivergenceAnalysis>(
                     *TmpF, TmpDT, TmpPDT, TmpLI, TTI);
-              if (!SkipUniformBranchInDDG || !TmpGPUDA || ForceMerging ||
-                  TmpGPUDA->isDivergent(*TmpU->getTerminator())) {
-                RegionAnalyzer PostMA(TmpU, TmpDT, TmpPDT);
-                PostMA.computeRegionMatch();
-                bool TryB2B = (PostMA.regionMatchSize() == 1 &&
-                               !PostMA.hasB2RCandidates() &&
-                               !PostMA.requireRegionReplication() &&
-                               !PostMA.getRegionMatchExitBlocks(0).first &&
-                               !PostMA.getRegionMatchExitBlocks(0).second);
-                if (PostMA.hasAnyProfitableMatch() || TryB2B) {
-                  MatchSig SigC = buildMatchSig(PostMA, &InvBBMap);
-                  if (ValB > 0.0 && sameMatchSig(SigB, SigC)) {
-                    PostGain = ValB;
-                    OutReused = true;
-                    TreeDPReused++;
-                  } else {
-                    TreeDPReevals++;
-                    RegionMelder PostRM(PostMA, &TTI, TmpGPUDA.get(), &TmpAA,
-                                        &TmpLI, &TmpProfile);
-                    PostRM.setSandboxDryRun(true, F.getName());
-                    for (unsigned I = 0; I < PostMA.regionMatchSize(); ++I) {
-                      if (!TryB2B && !PostMA.isRegionMatchProfitable(I))
-                        continue;
-                      double G = 0.0;
-                      if (PostRM.evaluateMergeGain(I, G) && G > 0.0)
-                        PostGain += G;
-                    }
-                  }
-                }
-              }
+              MatchSig SigC;
+              PostGain = evalNodeUnified(
+                  TmpU, TmpDT, TmpPDT, TmpLI, TmpGPUDA.get(), &TmpAA,
+                  &TmpProfile, /*IsSandbox=*/true, OutUseMW_C, OutPairsC, SigC,
+                  &InvBBMap, UseMW_B ? -1.0 : ValB,
+                  UseMW_B ? nullptr : &SigB, &OutReused);
             }
           }
           TmpF->eraseFromParent();
@@ -623,46 +710,33 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         for (unsigned U : PostNodes) {
           // (a) Skip U: sum of optimal child solutions
           double ValA = 0.0;
-          SmallVector<BasicBlock *, 16> PlanA;
+          SmallVector<TreePlanStep, 16> PlanA;
           for (unsigned C : Children[U]) {
             ValA += DP[C];
             const auto &CP = BestPlan[C];
             PlanA.append(CP.begin(), CP.end());
           }
 
-          // (b) Merge U directly on original CFG (children skipped)
-          double ValB = 0.0;
+          // (b) Merge U directly on original CFG (children skipped):
+          //     competes RegionMelder (B2B/R2R/B2R) vs MultiWay under evaluate()
+          bool UseMW_B = false;
+          SmallVector<std::pair<unsigned, unsigned>, 16> PairsB;
           MatchSig SigB;
-          {
-            RegionAnalyzer MA(CandBBs[U], DT, PDT);
-            MA.computeRegionMatch();
-            bool TryB2B = (MA.regionMatchSize() == 1 &&
-                           !MA.hasB2RCandidates() &&
-                           !MA.requireRegionReplication() &&
-                           !MA.getRegionMatchExitBlocks(0).first &&
-                           !MA.getRegionMatchExitBlocks(0).second);
-            if (MA.hasAnyProfitableMatch() || TryB2B) {
-              SigB = buildMatchSig(MA, nullptr);
-              RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI, &FuncProfile);
-              for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
-                if (!TryB2B && !MA.isRegionMatchProfitable(I))
-                  continue;
-                double G = 0.0;
-                if (RM.evaluateMergeGain(I, G) && G > 0.0)
-                  ValB += G;
-              }
-            }
-          }
+          double ValB = evalNodeUnified(
+              CandBBs[U], DT, PDT, LI, GPUDA.get(), AA, &FuncProfile,
+              /*IsSandbox=*/false, UseMW_B, PairsB, SigB, nullptr);
 
-          // (c) Apply optimal child plans (k=1; U1c ablation of k=2 showed 0/33
-          //     wins at 3.7x compile time) on a cloned sandbox CFG, then re-run
-          //     RegionAnalyzer + evaluateMergeGain on U in that CFG.
+          // (c) Apply optimal child plans on a cloned sandbox CFG, then
+          //     re-evaluate U with BOTH RegionMelder and MultiWay.
           double PostGainU = 0.0;
           double ValC = -1.0;
+          bool UseMW_C = false;
+          SmallVector<std::pair<unsigned, unsigned>, 16> PairsC;
           bool ReusedMatch = false;
           double EvalCMs = 0.0;
           if (!PlanA.empty()) {
-            PostGainU = evalSandboxChildPlan(U, PlanA, ValB, SigB, ReusedMatch,
+            PostGainU = evalSandboxChildPlan(U, PlanA, ValB, UseMW_B, SigB,
+                                             UseMW_C, PairsC, ReusedMatch,
                                              EvalCMs);
             if (PostGainU > 0.0)
               ValC = ValA + PostGainU;
@@ -674,12 +748,12 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             Chosen = 'c';
             DP[U] = ValC;
             BestPlan[U] = PlanA;
-            BestPlan[U].push_back(CandBBs[U]);
+            BestPlan[U].push_back({CandBBs[U], UseMW_C, std::move(PairsC)});
             TreeDPCountC++;
           } else if (ValB > 0.0 && ValB >= ValA) {
             Chosen = 'b';
             DP[U] = ValB;
-            BestPlan[U].push_back(CandBBs[U]);
+            BestPlan[U].push_back({CandBBs[U], UseMW_B, std::move(PairsB)});
             TreeDPCountB++;
           } else {
             Chosen = 'a';
@@ -697,6 +771,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                    << " c=" << format("%.2f", (ValC >= 0.0 ? ValC : ValA))
                    << " post_u=" << format("%.2f", PostGainU)
                    << " chosen=" << Chosen
+                   << " mw=" << (Chosen == 'b' ? UseMW_B : (Chosen == 'c' ? UseMW_C : 0))
                    << " reused=" << (ReusedMatch ? 1 : 0)
                    << " c_ms=" << format("%.2f", EvalCMs) << "\n";
           }
@@ -706,7 +781,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
           for (unsigned U : PostNodes)
             RejectedBBs.insert(CandBBs[U]);
         } else {
-          ChosenTreePlans.push_back({DP[R], BestPlan[R]});
+          ChosenTreePlans.push_back({DP[R], std::move(BestPlan[R])});
         }
       }
 
@@ -715,25 +790,29 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       if (!ChosenTreePlans.empty()) {
         std::stable_sort(
             ChosenTreePlans.begin(), ChosenTreePlans.end(),
-            [](const std::pair<double, SmallVector<BasicBlock *, 16>> &A,
-               const std::pair<double, SmallVector<BasicBlock *, 16>> &B) {
+            [](const std::pair<double, SmallVector<TreePlanStep, 16>> &A,
+               const std::pair<double, SmallVector<TreePlanStep, 16>> &B) {
               return A.first > B.first;
             });
         for (auto &Entry : ChosenTreePlans) {
-          SmallVector<WeakTrackingVH, 16> ExecVHs;
-          ExecVHs.reserve(Entry.second.size());
-          for (BasicBlock *BB : Entry.second)
-            ExecVHs.push_back(BB);
+          SmallVector<std::pair<WeakTrackingVH, const TreePlanStep *>, 16>
+              ExecSteps;
+          ExecSteps.reserve(Entry.second.size());
+          for (const TreePlanStep &St : Entry.second)
+            ExecSteps.push_back({St.BB, &St});
           bool TreeMergedAny = false;
-          for (WeakTrackingVH &VH : ExecVHs) {
-            auto *BB = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(VH));
+          for (auto &ES : ExecSteps) {
+            auto *BB =
+                dyn_cast_or_null<BasicBlock>(static_cast<Value *>(ES.first));
             if (!BB || BB->getParent() != &F)
               continue;
             if (TreeMergedAny && TTI.hasBranchDivergence())
               GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI,
                                                               TTI);
-            if (applyMergeOnBB(F, BB, DT, PDT, LI, GPUDA.get(), AA,
-                               &FuncProfile, /*IsSandbox=*/false)) {
+            if (applyMergeStep(F, BB, ES.second->UseMultiWay,
+                               &ES.second->ReplayPairs, DT, PDT, LI,
+                               GPUDA.get(), AA, &FuncProfile,
+                               /*IsSandbox=*/false)) {
               TreeMergedAny = true;
               LocalChange = true;
               if (RunMeldingOnce)
@@ -759,9 +838,36 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         }
       }
 
-      // No nested tree merged; fall through to isolated singletons.
-      for (BasicBlock *BBPtr : IsolatedSingletons)
-        WorkBBs.push_back(BBPtr);
+      // No nested tree merged; execute isolated singletons under the exact same
+      // unified RegionMelder-vs-MultiWay evaluator!
+      for (BasicBlock *BBPtr : IsolatedSingletons) {
+        if (RejectedBBs.count(BBPtr))
+          continue;
+        bool UseMW = false;
+        SmallVector<std::pair<unsigned, unsigned>, 16> MWPairs;
+        MatchSig Sig;
+        double Gain = evalNodeUnified(BBPtr, DT, PDT, LI, GPUDA.get(), AA,
+                                      &FuncProfile, /*IsSandbox=*/false, UseMW,
+                                      MWPairs, Sig, nullptr);
+        if (Gain > 0.0 &&
+            applyMergeStep(F, BBPtr, UseMW, &MWPairs, DT, PDT, LI, GPUDA.get(),
+                           AA, &FuncProfile, /*IsSandbox=*/false)) {
+          LocalChange = true;
+          RejectedBBs.clear();
+          break;
+        }
+        RejectedBBs.insert(BBPtr);
+      }
+      if (LocalChange) {
+        if (RunMeldingOnce) {
+          Changed |= LocalChange;
+          MainLoopChanged |= LocalChange;
+          break;
+        }
+        Changed |= LocalChange;
+        MainLoopChanged |= LocalChange;
+        continue;
+      }
     } else if (B2BMeldingMode == CFMelderB2BMode::DDG && UseBottomUpOrderInDDG) {
       for (BasicBlock *BBPtr : post_order(&F))
         WorkBBs.push_back(BBPtr);

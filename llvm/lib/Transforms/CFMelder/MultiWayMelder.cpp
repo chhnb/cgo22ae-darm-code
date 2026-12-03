@@ -859,7 +859,8 @@ static bool meldMultiWayPattern(
     DARMProfileInfo *Profile = nullptr, bool SandboxMode = false,
     const SmallVectorImpl<std::pair<unsigned, unsigned>> *ReplayPairs = nullptr,
     double *OutBestEval = nullptr,
-    SmallVectorImpl<std::pair<unsigned, unsigned>> *OutWinningPairs = nullptr) {
+    SmallVectorImpl<std::pair<unsigned, unsigned>> *OutWinningPairs = nullptr,
+    bool PlanOnly = false, bool SilentLog = false, StringRef OrigFnName = "") {
   // Skip uniform multi-way branches (no SIMT divergence to save)
   if (!ForceMerging && GPUDA) {
     bool AnyDivergent = false;
@@ -1289,7 +1290,8 @@ static bool meldMultiWayPattern(
   double PlannedBestEval = 0.0;
   const SmallVectorImpl<std::pair<unsigned, unsigned>> *ActiveReplayPairs =
       ReplayPairs;
-  if (Mode == MultiWayOrderMode::Auto && !SandboxMode && !ReplayPairs) {
+  if ((Mode == MultiWayOrderMode::Auto || PlanOnly) && !SandboxMode &&
+      !ReplayPairs) {
     ValueToValueMapTy VMap;
     Function *TmpF = CloneFunction(F, VMap);
     DARMProfileInfo TmpProfile;
@@ -1344,7 +1346,8 @@ static bool meldMultiWayPattern(
     TmpAA.addAAResult(TmpBAA);
 
     DDGB2BMelder TmpMelder(&TTI, nullptr, &TmpAA, &TmpDT, &TmpLI);
-    TmpMelder.setSilentDryRun(true, F->getName());
+    StringRef HashFn = OrigFnName.empty() ? F->getName() : OrigFnName;
+    TmpMelder.setSilentDryRun(true, HashFn);
     if (TmpProfile.hasProfile())
       TmpMelder.setProfile(&TmpProfile);
 
@@ -1354,7 +1357,8 @@ static bool meldMultiWayPattern(
                         ForceMerging, &TmpHotPeak, TmpErased,
                         TmpProfile.hasProfile() ? &TmpProfile : nullptr,
                         /*SandboxMode=*/true, /*ReplayPairs=*/nullptr,
-                        &PlannedBestEval, &PlannedWinPairs);
+                        &PlannedBestEval, &PlannedWinPairs,
+                        /*PlanOnly=*/false, /*SilentLog=*/true, HashFn);
     TmpF->eraseFromParent();
 
     if (PlannedWinPairs.empty() ||
@@ -1367,6 +1371,8 @@ static bool meldMultiWayPattern(
       *OutBestEval = PlannedBestEval;
     if (OutWinningPairs)
       *OutWinningPairs = PlannedWinPairs;
+    if (PlanOnly)
+      return true;
     ActiveReplayPairs = &PlannedWinPairs;
   }
 
@@ -1596,7 +1602,7 @@ static bool meldMultiWayPattern(
   if (Mode != MultiWayOrderMode::Auto && !hasAnyProfitablePair())
     return false;
 
-  if (!SandboxMode) {
+  if (!SandboxMode && !SilentLog) {
     INFO << "MultiWayMelder: transforming " << (Pat.IsSwitch ? "switch" : "ladder")
          << (Pat.IsMonotonicLadder ? " [monotonic]" : " [general]")
          << " at %" << Pat.EntryBB->getName() << " (" << N << " arms -> %"
@@ -2767,7 +2773,7 @@ static bool meldMultiWayPattern(
     }
   }
 
-  if (!SandboxMode) {
+  if (!SandboxMode && !SilentLog) {
     INFO << "MultiWayMelder: completed " << TotalMerges << " merges (" << N
          << " arms -> " << K << " clusters)\n";
   }
@@ -2796,7 +2802,8 @@ static bool tryMeldOpaqueTailElseIfPair(
     const LoopInfo &LI, const GPUDivergenceAnalysis *GPUDA, bool ForceMerging,
     SmallPtrSetImpl<BasicBlock *> &WaveTouchedBBs,
     SmallPtrSetImpl<BasicBlock *> &VisitedEntries,
-    DARMProfileInfo *Profile = nullptr) {
+    DARMProfileInfo *Profile = nullptr, bool DryRun = false,
+    double *OutGain = nullptr, bool SilentLog = false) {
   auto *Br0 = dyn_cast<BranchInst>(B0->getTerminator());
   if (!Br0 || !Br0->isConditional())
     return false;
@@ -2960,10 +2967,18 @@ static bool tryMeldOpaqueTailElseIfPair(
            EffectiveNetGain < DDGB2BMelder::getMinNetGainThreshold()))
         continue;
 
-      INFO << "MultiWayMelder: melding opaque-tail else-if pair (%"
-           << Arm0->getName() << ", %" << Arm1->getName()
-           << ") NetGain=" << Plan.Cost.getNetGain()
-           << ", merged=" << Plan.Cost.NumMerged << "\n";
+      if (DryRun) {
+        if (OutGain)
+          *OutGain = EffectiveNetGain;
+        return true;
+      }
+
+      if (!SilentLog) {
+        INFO << "MultiWayMelder: melding opaque-tail else-if pair (%"
+             << Arm0->getName() << ", %" << Arm1->getName()
+             << ") NetGain=" << Plan.Cost.getNetGain()
+             << ", merged=" << Plan.Cost.NumMerged << "\n";
+      }
 
       // Emit a 100% structured SESE DecisionGate (zero cross-edges for AMDGPU
       // StructurizeCFG):
@@ -3233,6 +3248,203 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   }
 
   return AnyChanged;
+}
+
+static bool hasOpaqueTailElseIfCandidate(BasicBlock *B0,
+                                         const DominatorTree &DT,
+                                         const LoopInfo &LI,
+                                         const GPUDivergenceAnalysis *GPUDA,
+                                         bool ForceMerging,
+                                         BasicBlock *&OutJoin) {
+  auto *Br0 = dyn_cast<BranchInst>(B0->getTerminator());
+  if (!Br0 || !Br0->isConditional())
+    return false;
+  if (!ForceMerging && SkipUniformBranchInDDG && GPUDA &&
+      GPUDA->isUniform(*Br0))
+    return false;
+
+  auto checkLeaf = [&](BasicBlock *Arm, BasicBlock *ExpectedPred,
+                       BasicBlock *&Join) -> bool {
+    if (!Arm || Arm == ExpectedPred || Arm == B0)
+      return false;
+    if (Arm->getSinglePredecessor() != ExpectedPred || !Arm->phis().empty())
+      return false;
+    auto *Term = dyn_cast<BranchInst>(Arm->getTerminator());
+    if (!Term || Term->isConditional() || Arm->size() <= 1)
+      return false;
+    Join = Term->getSuccessor(0);
+    if (!Join || Join == B0 || Join == ExpectedPred || Join == Arm)
+      return false;
+    for (Instruction &I : *Arm) {
+      if (I.getType()->isTokenTy())
+        return false;
+      for (User *U : I.users()) {
+        auto *UI = dyn_cast<Instruction>(U);
+        if (!UI)
+          return false;
+        if (UI->getParent() != Arm &&
+            (UI->getParent() != Join || !isa<PHINode>(UI)))
+          return false;
+      }
+    }
+    return true;
+  };
+
+  for (unsigned Arm0Idx = 0; Arm0Idx < 2; ++Arm0Idx) {
+    BasicBlock *Arm0 = Br0->getSuccessor(Arm0Idx);
+    BasicBlock *B1 = Br0->getSuccessor(1 - Arm0Idx);
+    if (!Arm0 || !B1 || Arm0 == B1 || B1->getSinglePredecessor() != B0 ||
+        !B1->phis().empty())
+      continue;
+    auto *Br1 = dyn_cast<BranchInst>(B1->getTerminator());
+    if (!Br1 || !Br1->isConditional())
+      continue;
+    BasicBlock *Join0 = nullptr;
+    if (!checkLeaf(Arm0, B0, Join0))
+      continue;
+    for (unsigned Arm1Idx = 0; Arm1Idx < 2; ++Arm1Idx) {
+      BasicBlock *Arm1 = Br1->getSuccessor(Arm1Idx);
+      BasicBlock *TailBB = Br1->getSuccessor(1 - Arm1Idx);
+      if (!Arm1 || !TailBB || Arm1 == TailBB || Arm1 == Arm0 ||
+          TailBB == Join0 || TailBB == B0 || TailBB == B1)
+        continue;
+      if (DT.dominates(TailBB, B0) ||
+          LI.getLoopDepth(Arm0) < LI.getLoopDepth(B0) ||
+          LI.getLoopDepth(Arm1) < LI.getLoopDepth(B1))
+        continue;
+      BasicBlock *Join1 = nullptr;
+      if (checkLeaf(Arm1, B1, Join1) && Join1 == Join0) {
+        OutJoin = Join0;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool MultiWayMelder::hasCandidateAt(BasicBlock *BB, const DominatorTree &DT,
+                                    PostDominatorTree &PDT, const LoopInfo &LI,
+                                    const GPUDivergenceAnalysis *GPUDA,
+                                    bool ForceMerging, BasicBlock *&OutExitBB) {
+  OutExitBB = nullptr;
+  if (MultiWayMode == MultiWayOrderMode::Off || !BB)
+    return false;
+  MultiWayPattern Pat;
+  if (recognizeSwitch(BB, PDT, Pat) || recognizeLadder(BB, PDT, Pat)) {
+    if (!ForceMerging && GPUDA) {
+      bool AnyDiv = false;
+      for (BasicBlock *DBB : Pat.DispatchBBs) {
+        if (GPUDA->isDivergent(*DBB->getTerminator())) {
+          AnyDiv = true;
+          break;
+        }
+      }
+      if (!AnyDiv)
+        return false;
+    }
+    OutExitBB = Pat.JoinBB;
+    return true;
+  }
+  BasicBlock *JoinBB = nullptr;
+  if (hasOpaqueTailElseIfCandidate(BB, DT, LI, GPUDA, ForceMerging, JoinBB)) {
+    auto *PN = PDT.getNode(BB);
+    BasicBlock *IDom = (PN && PN->getIDom()) ? PN->getIDom()->getBlock() : nullptr;
+    OutExitBB = IDom ? IDom : JoinBB;
+    return true;
+  }
+  return false;
+}
+
+bool MultiWayMelder::evaluateAt(
+    BasicBlock *BB, DominatorTree &DT, PostDominatorTree &PDT, LoopInfo &LI,
+    const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
+    AAResults *AA, bool ForceMerging, DARMProfileInfo *Profile, double &OutGain,
+    SmallVectorImpl<std::pair<unsigned, unsigned>> *OutWinPairs,
+    StringRef OrigFnName) {
+  OutGain = 0.0;
+  if (OutWinPairs)
+    OutWinPairs->clear();
+  if (MultiWayMode == MultiWayOrderMode::Off || !BB)
+    return false;
+
+  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI);
+  StringRef HashFn = OrigFnName.empty() ? BB->getParent()->getName() : OrigFnName;
+  Melder.setSilentDryRun(true, HashFn);
+  Melder.setProfile(Profile);
+
+  MultiWayPattern Pat;
+  if (recognizeSwitch(BB, PDT, Pat) || recognizeLadder(BB, PDT, Pat)) {
+    SmallPtrSet<BasicBlock *, 32> UnusedErased;
+    int CachedHotPeak = -1;
+    double BestEval = 0.0;
+    SmallVector<std::pair<unsigned, unsigned>, 16> WinPairs;
+    bool OK = meldMultiWayPattern(
+        Pat, Melder, DT, LI, TTI, GPUDA, ForceMerging, &CachedHotPeak,
+        UnusedErased, Profile, /*SandboxMode=*/false, /*ReplayPairs=*/nullptr,
+        &BestEval, &WinPairs, /*PlanOnly=*/true, /*SilentLog=*/true, HashFn);
+    if (!OK)
+      return false;
+    OutGain = BestEval;
+    if (OutWinPairs)
+      OutWinPairs->assign(WinPairs.begin(), WinPairs.end());
+    return true;
+  }
+
+  SmallPtrSet<BasicBlock *, 32> DummyTouched, DummyVisited;
+  double ElseIfGain = 0.0;
+  if (tryMeldOpaqueTailElseIfPair(BB, Melder, DT, LI, GPUDA, ForceMerging,
+                                  DummyTouched, DummyVisited, Profile,
+                                  /*DryRun=*/true, &ElseIfGain,
+                                  /*SilentLog=*/true)) {
+    OutGain = ElseIfGain;
+    return true;
+  }
+  return false;
+}
+
+bool MultiWayMelder::applyAt(
+    BasicBlock *BB, DominatorTree &DT, PostDominatorTree &PDT, LoopInfo &LI,
+    const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
+    AAResults *AA, bool ForceMerging, DARMProfileInfo *Profile,
+    const SmallVectorImpl<std::pair<unsigned, unsigned>> *ReplayPairs,
+    bool IsSandbox, StringRef OrigFnName) {
+  if (MultiWayMode == MultiWayOrderMode::Off || !BB)
+    return false;
+  Function &F = *BB->getParent();
+
+  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI);
+  StringRef HashFn = OrigFnName.empty() ? F.getName() : OrigFnName;
+  if (IsSandbox)
+    Melder.setSilentDryRun(true, HashFn);
+  Melder.setProfile(Profile);
+
+  bool Changed = false;
+  MultiWayPattern Pat;
+  if (recognizeSwitch(BB, PDT, Pat) || recognizeLadder(BB, PDT, Pat)) {
+    SmallPtrSet<BasicBlock *, 32> ErasedBBs;
+    int CachedHotPeak = -1;
+    const SmallVectorImpl<std::pair<unsigned, unsigned>> *UseReplay =
+        (ReplayPairs && !ReplayPairs->empty()) ? ReplayPairs : nullptr;
+    Changed = meldMultiWayPattern(
+        Pat, Melder, DT, LI, TTI, GPUDA, ForceMerging, &CachedHotPeak,
+        ErasedBBs, Profile, /*SandboxMode=*/false, UseReplay, nullptr, nullptr,
+        /*PlanOnly=*/false, /*SilentLog=*/IsSandbox, HashFn);
+  } else {
+    SmallPtrSet<BasicBlock *, 32> DummyTouched, DummyVisited;
+    Changed = tryMeldOpaqueTailElseIfPair(
+        BB, Melder, DT, LI, GPUDA, ForceMerging, DummyTouched, DummyVisited,
+        Profile, /*DryRun=*/false, nullptr, /*SilentLog=*/IsSandbox);
+  }
+
+  if (Changed) {
+    DT.recalculate(F);
+    PDT.recalculate(F);
+    LI.releaseMemory();
+    LI.analyze(DT);
+    assert(!verifyFunction(F, &errs()) &&
+           "MultiWayMelder::applyAt generated invalid LLVM IR!");
+  }
+  return Changed;
 }
 
 } // namespace llvm
