@@ -44,6 +44,8 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
@@ -105,6 +107,13 @@ static cl::opt<bool>
         "darm-audit-cascade", cl::init(false), cl::Hidden,
         cl::desc("Log cascade loop iteration count and safety-cap status per "
                  "function"));
+
+static cl::opt<bool>
+    EnablePreCanonicalize(
+        "darm-pre-canonicalize", cl::init(true), cl::Hidden,
+        cl::desc("Run pre-CFMelder SSA canonicalization (SROA -> EarlyCSE -> "
+                 "NewGVN -> InstCombine) so semantically equivalent values "
+                 "share SSA Value* before select cost modeling"));
 
 
     
@@ -215,6 +224,21 @@ static bool simplifyFunction(Function& F, TargetTransformInfo& TTI) {
   return Changed;
 }
 
+static bool canonicalizeBeforeCFMelder(Function &F) {
+  Module *M = F.getParent();
+  if (!M || F.isDeclaration())
+    return false;
+  legacy::FunctionPassManager FPM(M);
+  FPM.add(createSROAPass());
+  FPM.add(createEarlyCSEPass());
+  FPM.add(createNewGVNPass());
+  FPM.add(createInstructionCombiningPass());
+  FPM.doInitialization();
+  bool Changed = FPM.run(F);
+  FPM.doFinalization();
+  return Changed;
+}
+
 static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                     LoopInfo &LI, TargetTransformInfo &TTI,
                     AAResults *AA = nullptr) {
@@ -226,6 +250,17 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // analysis only
   if (RunCFMelderAnalysisOnly) {
     return runAnalysisOnly(F, DT, PDT, LI, TTI);
+  }
+
+  bool Changed = false, LocalChange = false;
+  if (EnablePreCanonicalize && B2BMeldingMode == CFMelderB2BMode::DDG) {
+    if (canonicalizeBeforeCFMelder(F)) {
+      Changed = true;
+      DT.recalculate(F);
+      PDT.recalculate(F);
+      LI.releaseMemory();
+      LI.analyze(DT);
+    }
   }
 
   DDGB2BMelder::resetFunctionILPBudget(F.getName());
@@ -260,7 +295,6 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   DARMProfileInfo FuncProfile;
   FuncProfile.loadForFunction(F);
 
-  bool Changed = false, LocalChange = false;
   SmallPtrSet<BasicBlock *, 16> RejectedBBs;
 
   // In DDG Greedy mode (!EnableRegionTreeDP), collapse multi-way (N >= 3)

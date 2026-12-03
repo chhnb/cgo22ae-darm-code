@@ -61,6 +61,8 @@ add_llvm_component_library(LLVMCFMelder
   LINK_COMPONENTS
   Analysis
   Core
+  InstCombine
+  Scalar
   Support
   )
 
