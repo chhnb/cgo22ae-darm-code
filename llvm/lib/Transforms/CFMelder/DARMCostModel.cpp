@@ -664,20 +664,20 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
     return CM.getSelectCost(Sel->getTrueValue(), Sel->getFalseValue(), DL,
                             /*IsNVPTX=*/false);
 
-  // 4. GEP
+  // 4. GEP (1-issue 32-bit VALU = 4.0, 2-issue 64-bit VALU = 8.0)
   if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
     unsigned AS = GEP->getPointerAddressSpace();
     bool Is32BitAS = (AS == 3 || AS == 5);
     if (GEP->hasAllConstantIndices()) {
       if (isConstGepFoldedIntoMemUsers(GEP))
         return 0.0;
-      return Is32BitAS ? 4.0 : 7.9;
+      return Is32BitAS ? 4.0 : 8.0;
     }
     if (Is32BitAS)
-      return 3.8; // gep_var_as3 @ O=4
+      return 4.0; // gep_var_as3 (measured 3.81; 1-issue VALU = 4.0)
     if (AS == 4)
       return 16.0;
-    return 8.2; // gep_var_as1 @ O=4
+    return 8.0; // gep_var_as1 (measured 8.16; 2-issue VALU = 8.0)
   }
 
   // 5. Calls / Intrinsics / OCML device math (Stage C1 measured O=4 cycles)
@@ -690,7 +690,7 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
       switch (II->getIntrinsicID()) {
       case Intrinsic::fma:
       case Intrinsic::fmuladd:
-        return (IsF64 ? 15.9 : 4.1) * NumElems;
+        return (IsF64 ? 16.0 : 4.0) * NumElems;
       case Intrinsic::fabs:
         if (!II->use_empty() &&
             llvm::all_of(II->users(), isAMDGPUFPModifierUser))
@@ -700,7 +700,7 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
         return 8.0 * NumElems;
       case Intrinsic::minnum:
       case Intrinsic::maxnum:
-        return (II->hasNoNaNs() ? 4.0 : 7.9) * NumElems;
+        return (II->hasNoNaNs() ? 4.0 : 8.0) * NumElems;
       case Intrinsic::sqrt:
         return (IsF64 ? 243.8 : 80.5) * NumElems;
       case Intrinsic::exp2:
@@ -744,8 +744,8 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
         if (Name == "__ocml_pown_f64" || Name == "__ocml_pow_f64") return 1463.1;
         if (Name == "__ocml_fmod_f32") return 118.0;
         if (Name == "__ocml_fmod_f64") return 216.2;
-        if (Name == "__ocml_fma_f32") return 4.1;
-        if (Name == "__ocml_fma_f64") return 15.9;
+        if (Name == "__ocml_fma_f32") return 4.0;
+        if (Name == "__ocml_fma_f64") return 16.0;
         if (Name == "__ocml_fabs_f32" || Name == "__ocml_fabs_f64") {
           if (!CI->use_empty() &&
               llvm::all_of(CI->users(), isAMDGPUFPModifierUser))
@@ -756,7 +756,7 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
           return 8.0;
         if (Name == "__ocml_fmin_f32" || Name == "__ocml_fmin_f64" ||
             Name == "__ocml_fmax_f32" || Name == "__ocml_fmax_f64")
-          return 7.9;
+          return 8.0;
       }
     }
     return 40.0;
@@ -769,7 +769,7 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
       ScalarTy->isIntegerTy() ? ScalarTy->getIntegerBitWidth() : 32;
 
   switch (I->getOpcode()) {
-  // 6. Integer ALU & Div/Rem (Stage C1 measured O=4 cycles)
+  // 6. Integer ALU & Div/Rem (Stage C1 measured O=4 cycles; 1-issue=4, 2-issue=8)
   case Instruction::Add:
   case Instruction::Sub:
   case Instruction::And:
@@ -778,7 +778,7 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
     if (ElemBits <= 32)
       return 4.0 * NumElems;
     if (ElemBits <= 64)
-      return 7.9 * NumElems;
+      return 8.0 * NumElems;
     return static_cast<double>((ElemBits + 31) / 32) * 4.0 * NumElems;
   case Instruction::Shl:
   case Instruction::LShr:
@@ -786,7 +786,7 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
     if (ElemBits <= 32)
       return 4.0 * NumElems;
     if (ElemBits <= 64)
-      return 7.7 * NumElems;
+      return 8.0 * NumElems;
     return static_cast<double>((ElemBits + 31) / 32) * 4.0 * NumElems;
   case Instruction::Mul:
     return (ElemBits <= 32 ? 8.0 : 27.6) * NumElems;
@@ -799,11 +799,11 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
   case Instruction::SRem:
     return (ElemBits > 32 ? 139.6 : 68.0) * NumElems;
 
-  // 7. Floating-Point ALU & Div/Rem (1/4-rate FP64 = 15.9 vs FP32/16 = 3.9)
+  // 7. Floating-Point ALU & Div/Rem (1/4-rate FP64 = 16.0 vs FP32/16 = 4.0)
   case Instruction::FAdd:
   case Instruction::FSub:
   case Instruction::FMul:
-    return (ScalarTy->isDoubleTy() ? 15.9 : 3.9) * NumElems;
+    return (ScalarTy->isDoubleTy() ? 16.0 : 4.0) * NumElems;
   case Instruction::FNeg:
     if (!I->use_empty() && llvm::all_of(I->users(), isAMDGPUFPModifierUser))
       return 0.0;
@@ -822,7 +822,7 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
     return 4.0 * NumElems;
   case Instruction::FCmp: {
     Type *OpScalar = I->getOperand(0)->getType()->getScalarType();
-    return (OpScalar->isDoubleTy() ? 7.9 : 4.0) * NumElems;
+    return (OpScalar->isDoubleTy() ? 8.0 : 4.0) * NumElems;
   }
 
   // 9. Casts
@@ -845,7 +845,7 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
   }
   case Instruction::FPExt:
   case Instruction::FPTrunc:
-    return 7.8 * NumElems;
+    return 8.0 * NumElems;
   case Instruction::BitCast:
   case Instruction::PtrToInt:
   case Instruction::IntToPtr:

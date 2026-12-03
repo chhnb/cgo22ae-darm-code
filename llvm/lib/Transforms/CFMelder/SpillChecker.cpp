@@ -10,6 +10,8 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Triple.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
@@ -306,16 +308,69 @@ Optional<uint64_t> SpillChecker::measureScratchSpill(Function &F,
 
   auto T0 = std::chrono::steady_clock::now();
 
-  // Clone a minimal single-function module containing only F's definition.
+  // Clone a minimal module containing F and any non-kernel device helper
+  // definitions (so device helpers inline normally without triggering a fake
+  // 16 KB AMDGPU ABI call frame).
   ValueToValueMapTy VMap;
   std::unique_ptr<Module> SingleMod = CloneModule(
       *M, VMap, [&](const GlobalValue *GV) {
-        if (const auto *Fn = dyn_cast<Function>(GV))
-          return Fn == &F;
+        if (const auto *Fn = dyn_cast<Function>(GV)) {
+          if (Fn == &F)
+            return true;
+          return !Fn->isDeclaration() &&
+                 Fn->getCallingConv() != CallingConv::AMDGPU_KERNEL;
+        }
         return true;
       });
   if (!SingleMod)
     return None;
+
+  // When ROCm device bitcode (ocml.bc / ockl.bc) is not linked in the sandbox,
+  // unresolved @__ocml_* / @__ockl_* declarations force AMDGPU's ABI calling
+  // convention (16 KB scratch stack + callee-saved VGPR inflation). Synthesize
+  // alwaysinline opaque inline-asm stubs inside SingleMod ONLY so register
+  // allocation and occupancy match inlined device-library codegen.
+  if (BitcodeDir.empty()) {
+    LLVMContext &Ctx = SingleMod->getContext();
+    for (Function &Decl : *SingleMod) {
+      if (!Decl.isDeclaration() || Decl.use_empty())
+        continue;
+      StringRef Name = Decl.getName();
+      if (!Name.startswith("__ocml_") && !Name.startswith("__ockl_"))
+        continue;
+      Type *RetTy = Decl.getReturnType();
+      if (!RetTy || (!RetTy->isIntegerTy() && !RetTy->isFloatingPointTy()))
+        continue;
+      bool ArgsOk = true;
+      for (Argument &Arg : Decl.args()) {
+        Type *ATy = Arg.getType();
+        if (!ATy->isIntegerTy() && !ATy->isFloatingPointTy()) {
+          ArgsOk = false;
+          break;
+        }
+      }
+      if (!ArgsOk)
+        continue;
+      Decl.setLinkage(GlobalValue::InternalLinkage);
+      Decl.addFnAttr(Attribute::AlwaysInline);
+      Decl.addFnAttr(Attribute::NoUnwind);
+      Decl.removeFnAttr(Attribute::NoInline);
+      BasicBlock *Entry = BasicBlock::Create(Ctx, "entry", &Decl);
+      IRBuilder<> B(Entry);
+      std::string Cons = "=v";
+      SmallVector<Value *, 4> AsmArgs;
+      SmallVector<Type *, 4> AsmArgTys;
+      for (Argument &Arg : Decl.args()) {
+        Cons += ",v";
+        AsmArgs.push_back(&Arg);
+        AsmArgTys.push_back(Arg.getType());
+      }
+      FunctionType *AsmFT = FunctionType::get(RetTy, AsmArgTys, false);
+      InlineAsm *IA = InlineAsm::get(AsmFT, "", Cons, /*hasSideEffects=*/false);
+      Value *Res = B.CreateCall(IA, AsmArgs);
+      B.CreateRet(Res);
+    }
+  }
 
   StringRef EffName = LogicalFnName.empty() ? F.getName() : LogicalFnName;
   if (auto *ClonedFn = dyn_cast_or_null<Function>(VMap.lookup(&F))) {
