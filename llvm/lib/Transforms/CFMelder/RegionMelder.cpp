@@ -967,6 +967,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
     double OuterNBr = OuterBr.first;
     double OuterCredit = OuterBr.second;
     bool ExitMismatch =
+        (ExitBlocks.first != ExitBlocks.second) &&
         (ExitBlocks.first->getTerminator()->getNumSuccessors() > 1 ||
          ExitBlocks.second->getTerminator()->getNumSuccessors() > 1 ||
          ExitBlocks.first->getUniqueSuccessor() !=
@@ -994,6 +995,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         DARMPairCounts PairC;
         double PairUB;
         double MinBrCost;
+        double InternalBrCredit;
       };
       SmallVector<std::pair<BasicBlock *, BasicBlock *>, 16> SortedIsoPairs;
       SortedIsoPairs.reserve(Iso.Mapping.size());
@@ -1038,6 +1040,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
               BL, BR, PairC, /*IsCanonicalDiamond=*/false, nullptr, 0.0);
         }
         double MinBrCost = 0.0;
+        double InternalBrCredit = 0.0;
         auto *LBr = dyn_cast<BranchInst>(BL->getTerminator());
         auto *RBr = dyn_cast<BranchInst>(BR->getTerminator());
         if (LBr && RBr && LBr->isConditional() && RBr->isConditional()) {
@@ -1052,9 +1055,26 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
           CM.addR2RBranchCondCost(LCond, RCond, IsFlipped, CanCondsMerge, DL,
                                   IsNVPTX, BrSel, BrFlip);
           MinBrCost = PairC.NMerged * (BrSel + BrFlip);
+          // Merging aligned internal conditional branches eliminates one
+          // branch execution on the PairC.NBoth wavefronts where both sides
+          // are active (1-way if one successor post-dominates the other, else
+          // 2-way).
+          auto isOneWayBr = [&](const BranchInst *Br) -> bool {
+            BasicBlock *S0 = Br->getSuccessor(0);
+            BasicBlock *S1 = Br->getSuccessor(1);
+            if (!S0 || !S1)
+              return true;
+            if (S0 == S1)
+              return true;
+            const PostDominatorTree *PDT = MA.getPDT();
+            return PDT && (PDT->dominates(S0, S1) || PDT->dominates(S1, S0));
+          };
+          bool IsOneWay = isOneWayBr(LBr) && isOneWayBr(RBr);
+          InternalBrCredit =
+              PairC.NBoth * (IsOneWay ? CM.CostSplit1Way : CM.CostSplit2Way);
         }
-        RunningUB += PUB - MinBrCost;
-        PairInfos.push_back({BL, BR, PairC, PUB, MinBrCost});
+        RunningUB += PUB + InternalBrCredit - MinBrCost;
+        PairInfos.push_back({BL, BR, PairC, PUB, MinBrCost, InternalBrCredit});
       }
 
       if ((!AllowNegativeGain && !CM.isProfitableGain(RunningUB + 1e-7)) ||
@@ -1106,6 +1126,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
                                   IsNVPTX, BrSel, BrFlip);
           R2RTerms.SelectCost += PairC.NMerged * BrSel;
           R2RTerms.FlipXorCost += PairC.NMerged * BrFlip;
+          R2RTerms.EliminatedBranchCredit += PI.InternalBrCredit;
           ActualBrCost = PairC.NMerged * (BrSel + BrFlip);
         }
         // Incremental branch-and-bound tightening as each block pair is solved.
