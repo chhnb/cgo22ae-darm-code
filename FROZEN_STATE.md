@@ -36,8 +36,8 @@ Measured across all **32 configs** (excluding `hydro_cal`) with 8 supported SQ c
 | `v4.0` All 3 variants (96 pts, hand $W$) | `+0.0642` | `+0.2347` | `60/92` (`65.2%`) | `+0.8382` (`0.648`) |
 | `v4.0` `U2_Prof` (32 pts, hand $W$) | `+0.1156` | `+0.2154` | `21/31` (`67.7%`) | `+0.8304` (`0.714`) |
 | `v4.0` `U2_Prof` ($W=1$ unweighted ablation) | `+0.3054` | `-0.0324` | `13/31` (`41.9%`) | `+0.8304` (`0.714`) |
-| **`v4.1_PGO` (`reprice`, measured ISA $W$)** | **`+0.6926`** | **`+0.6990`** | **`17/23` (`73.9%`)** (`23/32` all) | **`+0.9271` (`0.783`)** |
-| **`v4.1_PGO` (`direct_test`, measured ISA $W$)** | **`+0.7695`** | **`+0.6524`** | **`17/26` (`65.4%`)** | — |
+| **`v4.1_PGO` (`reprice`, measured ISA $W$)** | **`+0.7476`** | **`+0.6906`** | **`16/22` (`72.7%`)** (`22/32` all) | **`+0.9088` (`0.743`)** |
+| **`v4.1_PGO` (`direct_test`, measured ISA $W$)** | **`+0.8099`** | **`+0.6277`** | **`16/26` (`61.5%`)** | — |
 | **`v4.1_static` (`reprice`, measured ISA $W$)** | **`+0.6303`** | **`+0.5197`** | `18/31` (`58.1%`) | **`+0.8697`** |
 | **`v4.1_static` (`direct_test`, measured ISA $W$)** | **`+0.6830`** | **`+0.5572`** | **`20/26` (`76.9%`)** | — |
 
@@ -71,14 +71,14 @@ Statistical verdict rule: `|median - 1| > 0.5%`, 95% Bootstrap CI excludes `1.0`
 | `DARM_orig` (`e9bc05403`) | — (`lud_bs32` TIMEOUT) | `1.0610x` | `1.0356x` | 21W / 6T / 4L (31 cfg) |
 | `New_LG` (`v2.0`) | `1.1217x` | `1.1256x` | `1.0998x` | 23W / 8T / 1L |
 | `v3_Main` (`v3.0`) | `1.1238x` | `1.1278x` | `1.1048x` | 25W / 6T / 1L |
-| `v4.0_static` (`p=1.0`, ablation) | `1.1276x` | `1.1316x` | `1.1082x` | 27W / 3T / 2L |
-| `v4.0_PGO` (train prof, ablation) | `1.1303x` | `1.1344x` | `1.1080x` | 26W / 4T / 2L |
-| **`v4.1_static` (`p=1.0`, main)** | **`1.0885x`** | **`1.0910x`** | **`1.0811x`** | **18W / 12T / 2L** |
-| **`v4.1_PGO` (train prof, main)** | **`1.0653x`** | **`1.0670x`** | **`1.0659x`** | **15W / 12T / 5L** |
+| `v4.0_static` (`p=1.0`, ablation) | `1.1278x` | `1.1319x` | `1.1083x` | 27W / 3T / 2L |
+| `v4.0_PGO` (train prof, ablation) | `1.1305x` | `1.1347x` | `1.1081x` | 26W / 4T / 2L |
+| **`v4.1_static` (`p=1.0`, main)** | **`1.1082x`** | **`1.1114x`** | **`1.0922x`** | **19W / 12T / 1L** |
+| **`v4.1_PGO` (train prof, main)** | **`1.0772x`** | **`1.0793x`** | **`1.0727x`** | **15W / 12T / 5L** |
 
-- **`v4.1_PGO` vs `v4.0_PGO`**: `0.9420x` geomean (`4W / 15T / 13L` under strict Wilcoxon + Bootstrap; `+1.54%` median on `opencv_hsv_lab` is `p = 0.123` NOISE). Dynamic hardware instructions (`TOTAL_INSTS`) are `-9.50%` vs `Base` (`v4.0_PGO`: `-9.69%`), with `v4.1_PGO` executing **fewer** dynamic instructions than `v4.0_PGO` on **15 / 32** configs (same on 8, more on 9).
-- **`v4.1_PGO` vs `DARM_orig`**: `v4.1_PGO` outperforms `DARM_orig` on both 31-config (`1.0670x` vs `1.0610x`) and 14-kernel (`1.0659x` vs `1.0356x`) geomean while completing `lud_bs32` cleanly (`38.1 s` vs TIMEOUT).
-- The GPU-time gap between `v4.1` and `v4.0` is analyzed in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) (memory coalescing on `bit`/`ms`/`srad_bs16`, VGPR ceiling/scratch spill on `pcm_bs128`/`ms_bs128`, and instruction scheduling on `cholla_hlld`/`athena_hlld`/`rsbench_faddeeva`).
+- **`v4.1_PGO` vs `v4.0_PGO`**: `0.9529x` geomean (`4W / 15T / 13L` under strict Wilcoxon + Bootstrap; `+1.54%` median on `opencv_hsv_lab` is `p = 0.123` NOISE).
+- **`v4.1_PGO` vs `DARM_orig`**: `v4.1_PGO` outperforms `DARM_orig` on both 31-config (`1.0793x` vs `1.0610x`) and 14-kernel (`1.0727x` vs `1.0356x`) geomean while completing `lud_bs32` cleanly (`38.1 s` vs TIMEOUT).
+- The GPU-time gap between `v4.1` and `v4.0` is analyzed in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) (pre-GVN redundant selects on `ms`, memory coalescing on `bit`/`srad_bs16`, VGPR ceiling/scratch spill on `pcm_bs128`, and instruction scheduling on `cholla_hlld`/`athena_hlld`/`rsbench_faddeeva`).
 
 ### 4.2 Per-Kernel Geomean Speedups vs `Base` (14 Kernels)
 
@@ -90,7 +90,7 @@ Statistical verdict rule: `|median - 1| > 0.5%`, 95% Bootstrap CI excludes `1.0`
 | `cholla_hlld` | 1 | 0.8364x | 1.1015x | 1.0976x | 1.0694x | 1.0694x | **1.0249x** | **1.0249x** |
 | `dct` | 3 | 1.0125x | 1.0114x | 1.0114x | 1.0124x | 1.0124x | **1.0123x** | **1.0123x** |
 | `lud` | 4 | 1.0059x* | 1.0099x | 1.0101x | 1.0098x | 1.0084x | **1.0088x** | **1.0081x** |
-| `ms` | 4 | 1.1489x | 1.2475x | 1.2475x | 1.2438x | 1.2438x | **1.0770x** | **0.9086x** |
+| `ms` | 4 | 1.1489x | 1.2475x | 1.2475x | 1.2459x | 1.2459x | **1.2433x** | **0.9927x** |
 | `nqu` | 4 | 1.0413x | 1.0099x | 1.0099x | 1.0155x | 1.0264x | **1.0262x** | **1.0262x** |
 | `opencv_hsv_lab` | 1 | 1.0228x | 1.0756x | 1.0756x | 1.0680x | 1.0445x | **1.0597x** | **1.0597x** |
 | `pcm` | 4 | 1.2391x | 1.5811x | 1.5795x | 1.6052x | 1.6050x | **1.5362x** | **1.5431x** |
@@ -98,7 +98,7 @@ Statistical verdict rule: `|median - 1| > 0.5%`, 95% Bootstrap CI excludes `1.0`
 | `rsbench_faddeeva` | 1 | 1.0000x | 1.0004x | 1.0695x | 1.0898x | 1.0898x | **1.0815x** | **1.0815x** |
 | `srad` | 2 | 0.9542x | 1.0551x | 1.0551x | 1.0602x | 1.0708x | **0.9862x** | **0.9954x** |
 | `su2_ausm_up` | 1 | 1.0005x | 0.9991x | 0.9991x | 0.9922x | 0.9922x | **0.9993x** | **0.9993x** |
-| **14-Kernel Geomean** | **32** | **1.0356x** | **1.0998x** | **1.1048x** | **1.1082x** | **1.1080x** | **1.0811x** | **1.0659x** |
+| **14-Kernel Geomean** | **32** | **1.0356x** | **1.0998x** | **1.1048x** | **1.1083x** | **1.1081x** | **1.0922x** | **1.0727x** |
 
 *\*`DARM_orig` `lud` geomean is over 3 configs (`lud_bs8`, `lud_bs16`, `lud_bs64`) because `lud_bs32` times out `> 60 s`.*
 
@@ -122,7 +122,7 @@ Statistical verdict rule: `|median - 1| > 0.5%`, 95% Bootstrap CI excludes `1.0`
 | `lud_bs64` | 0.9956x | 1.0030x | 1.0030x | 1.0057x | 1.0002x | **1.0036x** | **1.0008x** | 1.0007x (NOISE) |
 | `ms_bs32` | 1.1558x | 1.2530x | 1.2530x | 1.2518x | 1.2518x | **1.2549x** | **0.9921x** | 0.7926x (SLOWER) |
 | `ms_bs64` | 1.1478x | 1.2520x | 1.2520x | 1.2474x | 1.2474x | **1.2453x** | **0.9917x** | 0.7962x (SLOWER) |
-| `ms_bs128` | 1.1492x | 1.2418x | 1.2418x | 1.2370x | 1.2370x | **0.6975x** | **0.6975x** | 0.5605x (SLOWER) |
+| `ms_bs128` | 1.1492x | 1.2418x | 1.2418x | 1.2452x | 1.2452x | **1.2386x** | **0.9941x** | 0.7983x (SLOWER) |
 | `ms_bs256` | 1.1431x | 1.2434x | 1.2434x | 1.2390x | 1.2390x | **1.2343x** | **0.9930x** | 0.8029x (SLOWER) |
 | `nqu_bs64` | 1.0459x | 1.0143x | 1.0143x | 1.0192x | 1.0312x | **1.0331x** | **1.0331x** | 1.0003x (NOISE) |
 | `nqu_bs96` | 1.0403x | 1.0092x | 1.0092x | 1.0153x | 1.0266x | **1.0265x** | **1.0265x** | 1.0014x (NOISE) |
@@ -138,5 +138,5 @@ Statistical verdict rule: `|median - 1| > 0.5%`, 95% Bootstrap CI excludes `1.0`
 | `srad_bs16` | 0.9408x | 1.1465x | 1.1465x | 1.1591x | 1.1721x | **0.9769x** | **0.9850x** | 0.8364x (SLOWER) |
 | `srad_bs32` | 0.9677x | 0.9709x | 0.9709x | 0.9698x | 0.9783x | **0.9956x** | **1.0059x** | 1.0263x (FASTER) |
 | `su2_ausm_up` | 1.0005x | 0.9991x | 0.9991x | 0.9922x | 0.9922x | **0.9993x** | **0.9993x** | 1.0075x (FASTER) |
-| **Geomean (32)** | — | **1.1217x** | **1.1238x** | **1.1276x** | **1.1303x** | **1.0885x** | **1.0653x** | **0.9420x** |
-| **Geomean (31)** | **1.0610x** | **1.1256x** | **1.1278x** | **1.1316x** | **1.1344x** | **1.0910x** | **1.0670x** | — |
+| **Geomean (32)** | — | **1.1217x** | **1.1238x** | **1.1278x** | **1.1305x** | **1.1082x** | **1.0772x** | **0.9529x** |
+| **Geomean (31)** | **1.0610x** | **1.1256x** | **1.1278x** | **1.1319x** | **1.1347x** | **1.1114x** | **1.0793x** | — |
