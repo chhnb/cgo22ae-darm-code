@@ -48,6 +48,7 @@ private:
   const LoopInfo *LI = nullptr;
   DARMProfileInfo *Profile = nullptr;
   bool SandboxDryRun = false;
+  bool AllowNegativeGain = false;
   std::string HashFnNameOverride;
 
   // Select CSE cache (keyed by (MergedBB, Cond, TrueV, FalseV)), commutative
@@ -157,7 +158,9 @@ private:
   // Single shared GPU NetGain evaluator & profitability gate for B2B/R2R/B2R.
   // Called by both evaluateMergeGain() (silent dry-run) and merge() (commit).
   bool evaluateMergeGainImpl(unsigned Index, double &OutGain,
-                             bool SilentDryRun, struct B2BPlan *OutB2BPlan);
+                             bool SilentDryRun, struct B2BPlan *OutB2BPlan,
+                             double *OutOuterCredit = nullptr,
+                             const char **OutKind = nullptr);
 
 public:
   RegionMelder(RegionAnalyzer &MA, const TargetTransformInfo *TTI = nullptr,
@@ -172,9 +175,16 @@ public:
     SandboxDryRun = S;
     HashFnNameOverride = OrigFnName.str();
   }
+  // When true (used by RegionGroupingDP for multi-arm interval ⊕ steps whose
+  // outer dispatch credit is accounted for globally in Disp), accept the best
+  // valid merge even if NetGain <= 0.
+  void setAllowNegativeGain(bool A) { AllowNegativeGain = A; }
   // Dry-run GPU NetGain evaluation for I'th region pair (side-effect-free).
-  // Returns true iff profitable and writes the loop-weighted NetGain to OutGain.
-  bool evaluateMergeGain(unsigned Index, double &OutGain);
+  // Returns true iff profitable (or valid when AllowNegativeGain is set) and
+  // writes NetGain to OutGain (plus optional OutOuterCredit and OutKind).
+  bool evaluateMergeGain(unsigned Index, double &OutGain,
+                         double *OutOuterCredit = nullptr,
+                         const char **OutKind = nullptr);
   // meld I'th region pair; returns true if IR was modified
   bool merge(unsigned Index);
 

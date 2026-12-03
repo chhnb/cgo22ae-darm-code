@@ -839,8 +839,14 @@ static bool isSafeToReplicateRegion(Region *R, BasicBlock *ExpandedBlock,
 
 bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
                                          bool SilentDryRun,
-                                         B2BPlan *OutB2BPlan) {
+                                         B2BPlan *OutB2BPlan,
+                                         double *OutOuterCredit,
+                                         const char **OutKind) {
   OutGain = 0.0;
+  if (OutOuterCredit)
+    *OutOuterCredit = 0.0;
+  if (OutKind)
+    *OutKind = "NONE";
   if (B2BMeldingMode != CFMelderB2BMode::DDG)
     return false;
   auto ExitBlocks = MA.getRegionMatchExitBlocks(Index);
@@ -905,19 +911,29 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       !ExitBlocks.first && !ExitBlocks.second) {
     B2BPlan Plan = Melder.planBlockPair(
         EntryBlocks.first, EntryBlocks.second, MA.getDivergentBlock(),
-        MA.getDivergentCondition());
-    if (!Plan.isProfitable()) {
+        MA.getDivergentCondition(), /*ExplicitMergeBB=*/nullptr, 0, 0,
+        AllowNegativeGain);
+    if (!AllowNegativeGain && !Plan.isProfitable()) {
       if (!SilentDryRun)
         INFO << "DDG-B2B rejected unprofitable merge (NetGain="
              << Plan.Cost.getNetGain() << ")\n";
       return false;
     }
+    if (AllowNegativeGain &&
+        (!Plan.LeftBB || !Plan.RightBB ||
+         (Plan.Segments.empty() &&
+          (Plan.LeftBB->size() > 1 || Plan.RightBB->size() > 1))))
+      return false;
     // U2b: dynamic wavefront counts already capture loop frequency; loop weight
     // 1+depth is deleted.
     OutGain = CM.evaluate(Plan.Cost.toCostTerms());
+    if (OutOuterCredit)
+      *OutOuterCredit = Plan.Cost.OuterBranchCredit;
+    if (OutKind)
+      *OutKind = "B2B";
     if (OutB2BPlan)
       *OutB2BPlan = std::move(Plan);
-    return CM.isProfitableGain(OutGain);
+    return AllowNegativeGain || CM.isProfitableGain(OutGain);
   }
 
   // 2) Region-to-Region (R2R) with exact flip-orientation enumeration & unified
@@ -1041,7 +1057,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         PairInfos.push_back({BL, BR, PairC, PUB, MinBrCost});
       }
 
-      if (!CM.isProfitableGain(RunningUB + 1e-7) ||
+      if ((!AllowNegativeGain && !CM.isProfitableGain(RunningUB + 1e-7)) ||
           (BestIsoIdx >= 0 && RunningUB <= BestGain + 1e-9))
         continue;
 
@@ -1095,7 +1111,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         // Incremental branch-and-bound tightening as each block pair is solved.
         RunningUB = RunningUB - (PI.PairUB - PI.MinBrCost) +
                     (ActualPairGain - ActualBrCost);
-        if (!CM.isProfitableGain(RunningUB + 1e-7) ||
+        if ((!AllowNegativeGain && !CM.isProfitableGain(RunningUB + 1e-7)) ||
             (BestIsoIdx >= 0 && RunningUB <= BestGain + 1e-9)) {
           PrunedMidIso = true;
           break;
@@ -1109,7 +1125,8 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         R2RTerms.GuardSegmentCost += OuterNBr * CM.CostSplit2Way;
 
       double Gain = CM.evaluate(R2RTerms);
-      if (TotalMerged > 0 && CM.isProfitableGain(Gain) &&
+      if (TotalMerged > 0 &&
+          (AllowNegativeGain || CM.isProfitableGain(Gain)) &&
           Gain > BestGain + 1e-9) {
         BestIsoIdx = static_cast<int>(IsoIdx);
         BestGain = Gain;
@@ -1142,6 +1159,10 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
            << ", merged=" << BestMerged << ", splits=" << BestSplits
            << ", iso=" << BestIsoIdx << "/" << IsoList->size() << ")\n";
     OutGain = BestGain;
+    if (OutOuterCredit)
+      *OutOuterCredit = OuterCredit;
+    if (OutKind)
+      *OutKind = "R2R";
     return true;
   }
 
@@ -1192,6 +1213,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
 
     BasicBlock *BestCand = nullptr;
     double BestGain = -1e30;
+    double BestOuterCredit = 0.0;
     unsigned BestMerged = 0, BestSplits = 0;
     double BestRepCost = 0.0;
     unsigned NumEvaluated = 0, NumPruned = 0, NumUnsafe = 0;
@@ -1285,9 +1307,11 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       double UB = PairUB +
                   (NeedsRep ? (OuterCredit - RepSelectCost - RepGuardCost)
                             : 0.0);
-      bool PruneByThresh = (CM.MinNetGainThreshold > 0.0)
-                               ? (UB < CM.MinNetGainThreshold - 1e-9)
-                               : (UB <= 1e-9);
+      bool PruneByThresh =
+          !AllowNegativeGain &&
+          ((CM.MinNetGainThreshold > 0.0)
+               ? (UB < CM.MinNetGainThreshold - 1e-9)
+               : (UB <= 1e-9));
       bool PruneByBest = (BestCand != nullptr && UB <= BestGain + 1e-9);
       if (PruneByThresh || PruneByBest) {
         ++NumPruned;
@@ -1298,20 +1322,24 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       B2BPlan Plan = Melder.planBlockPair(Left, Right, MA.getDivergentBlock(),
                                           MA.getDivergentCondition(),
                                           /*ExplicitMergeBB=*/nullptr, DepthL,
-                                          DepthR);
+                                          DepthR, AllowNegativeGain);
       DARMCostTerms B2RTerms;
       B2RTerms.addScaled(Plan.Cost.toCostTerms(), 1.0);
+      double UsedOuterCredit = Plan.Cost.OuterBranchCredit;
       if (NeedsRep) {
         B2RTerms.EliminatedBranchCredit += OuterCredit;
         B2RTerms.SelectCost += RepSelectCost;
         B2RTerms.GuardSegmentCost += RepGuardCost;
+        UsedOuterCredit += OuterCredit;
       }
       double Gain = CM.evaluate(B2RTerms);
       unsigned TotalSplits = Plan.Cost.NumBranch1Way + Plan.Cost.NumBranch2Way;
-      if (Plan.Cost.NumMerged > 0 && CM.isProfitableGain(Gain) &&
+      if (Plan.Cost.NumMerged > 0 &&
+          (AllowNegativeGain || CM.isProfitableGain(Gain)) &&
           Gain > BestGain + 1e-9) {
         BestCand = Cand;
         BestGain = Gain;
+        BestOuterCredit = UsedOuterCredit;
         BestMerged = Plan.Cost.NumMerged;
         BestSplits = TotalSplits;
         BestRepCost = RepSelectCost + RepGuardCost;
@@ -1343,6 +1371,10 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
            << ", repCost=" << BestRepCost << ", cands=" << Candidates.size()
            << ", pruned=" << NumPruned << ")\n";
     OutGain = BestGain;
+    if (OutOuterCredit)
+      *OutOuterCredit = BestOuterCredit;
+    if (OutKind)
+      *OutKind = ExpandingLeft ? "B2R" : "R2B";
     return true;
   }
 
@@ -1351,9 +1383,11 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
   return false;
 }
 
-bool RegionMelder::evaluateMergeGain(unsigned Index, double &OutGain) {
+bool RegionMelder::evaluateMergeGain(unsigned Index, double &OutGain,
+                                     double *OutOuterCredit,
+                                     const char **OutKind) {
   return evaluateMergeGainImpl(Index, OutGain, /*SilentDryRun=*/true,
-                               /*OutB2BPlan=*/nullptr);
+                               /*OutB2BPlan=*/nullptr, OutOuterCredit, OutKind);
 }
 
 bool RegionMelder::merge(unsigned Index) {

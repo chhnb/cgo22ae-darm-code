@@ -2,6 +2,8 @@
 #include "CFMelderUtils.h"
 #include "DARMCostModel.h"
 #include "DARMProfile.h"
+#include "RegionAnalyzer.h"
+#include "RegionMelder.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/PostOrderIterator.h"
@@ -48,37 +50,17 @@ static cl::opt<unsigned> MultiWayMaxArms(
     "darm-multiway-max-arms", cl::init(32), cl::Hidden,
     cl::desc("Maximum number of arms in a single multi-way branch pattern"));
 
+static cl::opt<unsigned> IntervalDPMaxArms(
+    "darm-interval-dp-max-arms", cl::init(16), cl::Hidden,
+    cl::desc("Maximum arm count n for exact RegionGroupingDP interval DP "
+             "(n > limit falls back to greedy trajectory search)"));
+
 static cl::opt<unsigned> MultiWayMaxRegionArmBlocks(
     "darm-multiway-max-region-arm-blocks", cl::init(8), cl::Hidden,
     cl::desc("Maximum basic blocks in an acyclic SESE region arm for "
              "isomorphic multi-way merging"));
 
 namespace {
-
-struct MultiWayArm {
-  BasicBlock *LeafBB = nullptr;          // Entry BB of arm (or nullptr if direct edge)
-  BasicBlock *ParentDispatchBB = nullptr; // Dispatch BB that jumps to this arm
-  SmallVector<BasicBlock *, 8> RegionBlocks; // Topological order; empty if direct edge
-  SmallVector<ConstantInt *, 4> SwitchCases;
-  bool IsSwitchDefault = false;
-};
-
-struct MultiWayPattern {
-  bool IsSwitch = false;
-  bool IsMonotonicLadder = false;
-  BasicBlock *EntryBB = nullptr;
-  BasicBlock *JoinBB = nullptr;
-  Value *SwitchKey = nullptr;
-
-  // For ladders: DispatchBBs[0] == EntryBB, total N-1 dispatch blocks.
-  // TakeLeftRawCond[i] is the raw branch cond of DispatchBBs[i];
-  // TakeLeftOnTrue[i] == true means True branch goes to Arm[i].
-  SmallVector<BasicBlock *, 16> DispatchBBs;
-  SmallVector<Value *, 16> TakeLeftRawCond;
-  SmallVector<bool, 16> TakeLeftOnTrue;
-
-  SmallVector<MultiWayArm, 16> Arms;
-};
 
 struct Cluster {
   BasicBlock *EntryBB = nullptr;
@@ -701,6 +683,7 @@ static bool recognizeLadder(BasicBlock *EntryBB, PostDominatorTree &PDT,
 
   if (Out.Arms.size() < 3 || Out.Arms.size() > MultiWayMaxArms)
     return false;
+  Out.ExceededMaxArms = (Out.Arms.size() > IntervalDPMaxArms);
 
   // Ensure no two arms share any block, and check that JoinBB does not have
   // multiple direct edges from the SAME dispatch block.
@@ -797,6 +780,27 @@ static bool recognizeSwitch(BasicBlock *EntryBB, PostDominatorTree &PDT,
 
   if (Out.Arms.size() < 3 || Out.Arms.size() > MultiWayMaxArms)
     return false;
+  Out.ExceededMaxArms = (Out.Arms.size() > IntervalDPMaxArms);
+  // Step 5.1: Canonical arm order for switch: non-default arms sorted by
+  // ascending minimum signed case value, default arm placed last (index N-1).
+  // Note: restricting switch clustering to contiguous intervals in this order
+  // is an approximation since arbitrary case subsets can share a cluster.
+  std::stable_sort(Out.Arms.begin(), Out.Arms.end(),
+                   [](const MultiWayArm &A, const MultiWayArm &B) {
+                     if (A.IsSwitchDefault != B.IsSwitchDefault)
+                       return !A.IsSwitchDefault;
+                     if (A.SwitchCases.empty() || B.SwitchCases.empty())
+                       return A.SwitchCases.size() > B.SwitchCases.size();
+                     const APInt *MinA = &A.SwitchCases[0]->getValue();
+                     for (ConstantInt *C : A.SwitchCases)
+                       if (C->getValue().slt(*MinA))
+                         MinA = &C->getValue();
+                     const APInt *MinB = &B.SwitchCases[0]->getValue();
+                     for (ConstantInt *C : B.SwitchCases)
+                       if (C->getValue().slt(*MinB))
+                         MinB = &C->getValue();
+                     return MinA->slt(*MinB);
+                   });
   return true;
 }
 
@@ -3322,6 +3326,38 @@ static bool hasOpaqueTailElseIfCandidate(BasicBlock *B0,
   return false;
 }
 
+unsigned MultiWayMelder::getMaxIntervalDPArms() {
+  return IntervalDPMaxArms.getValue();
+}
+
+bool MultiWayMelder::recognizePatternAt(
+    BasicBlock *EntryBB, const DominatorTree &DT, PostDominatorTree &PDT,
+    const LoopInfo &LI, const GPUDivergenceAnalysis *GPUDA, bool ForceMerging,
+    MultiWayPattern &OutPat, bool AllowOverMaxArms) {
+  (void)DT;
+  (void)LI;
+  OutPat = MultiWayPattern();
+  if (MultiWayMode == MultiWayOrderMode::Off || !EntryBB)
+    return false;
+  if (!recognizeSwitch(EntryBB, PDT, OutPat) &&
+      !recognizeLadder(EntryBB, PDT, OutPat))
+    return false;
+  if (!AllowOverMaxArms && OutPat.ExceededMaxArms)
+    return false;
+  if (!ForceMerging && GPUDA) {
+    bool AnyDiv = false;
+    for (BasicBlock *DBB : OutPat.DispatchBBs) {
+      if (GPUDA->isDivergent(*DBB->getTerminator())) {
+        AnyDiv = true;
+        break;
+      }
+    }
+    if (!AnyDiv)
+      return false;
+  }
+  return true;
+}
+
 bool MultiWayMelder::hasCandidateAt(BasicBlock *BB, const DominatorTree &DT,
                                     PostDominatorTree &PDT, const LoopInfo &LI,
                                     const GPUDivergenceAnalysis *GPUDA,
@@ -3330,18 +3366,8 @@ bool MultiWayMelder::hasCandidateAt(BasicBlock *BB, const DominatorTree &DT,
   if (MultiWayMode == MultiWayOrderMode::Off || !BB)
     return false;
   MultiWayPattern Pat;
-  if (recognizeSwitch(BB, PDT, Pat) || recognizeLadder(BB, PDT, Pat)) {
-    if (!ForceMerging && GPUDA) {
-      bool AnyDiv = false;
-      for (BasicBlock *DBB : Pat.DispatchBBs) {
-        if (GPUDA->isDivergent(*DBB->getTerminator())) {
-          AnyDiv = true;
-          break;
-        }
-      }
-      if (!AnyDiv)
-        return false;
-    }
+  if (recognizePatternAt(BB, DT, PDT, LI, GPUDA, ForceMerging, Pat,
+                         /*AllowOverMaxArms=*/true)) {
     OutExitBB = Pat.JoinBB;
     return true;
   }
@@ -3355,7 +3381,1212 @@ bool MultiWayMelder::hasCandidateAt(BasicBlock *BB, const DominatorTree &DT,
   return false;
 }
 
-bool MultiWayMelder::evaluateAt(
+namespace {
+
+/// Precomputed per-arm wavefront counts and pairwise joint matrix for a
+/// MultiWayPattern (shared between computeIntervalDispatchTable,
+/// evaluateIntervalRowInSandbox, and applyIntervalGrouping).
+struct IntervalWaveInfo {
+  unsigned N = 0;
+  bool HasProf = false;
+  double DefaultP = 1.0;
+  double EntryWaves = 1.0;
+  SmallVector<double, 16> ArmCount;
+  SmallVector<SmallVector<double, 16>, 16> ArmJoint;
+  SmallVector<double, 16> DispNBr;     // Original dispatch BB total waves (ladder)
+  SmallVector<double, 16> DispNBrBoth; // Original dispatch BB both-sides waves
+
+  void init(const MultiWayPattern &Pat, DARMProfileInfo *Profile) {
+    N = Pat.Arms.size();
+    HasProf = (Profile && Profile->hasProfile());
+    DefaultP = getDARMDefaultDivProb();
+    EntryWaves = HasProf ? Profile->getBBCount(Pat.EntryBB, 0.0) : 1.0;
+    ArmCount.assign(N, 0.0);
+    ArmJoint.assign(N, SmallVector<double, 16>(N, 0.0));
+    DispNBr.assign(Pat.DispatchBBs.size(), 1.0);
+    DispNBrBoth.assign(Pat.DispatchBBs.size(), DefaultP);
+
+    for (unsigned D = 0; D < Pat.DispatchBBs.size(); ++D) {
+      if (HasProf) {
+        auto BrC = Profile->getOuterBranchCounts(Pat.DispatchBBs[D]);
+        DispNBr[D] = BrC.first;
+        DispNBrBoth[D] = std::min(BrC.first, BrC.second);
+      }
+    }
+
+    double SumNonEmpty = 0.0;
+    for (unsigned I = 0; I < N; ++I) {
+      if (!HasProf) {
+        ArmCount[I] = 0.5 * (1.0 + DefaultP);
+        continue;
+      }
+      if (Pat.Arms[I].LeafBB) {
+        ArmCount[I] =
+            Profile->getBBCount(Pat.Arms[I].RegionBlocks.front(), 0.0);
+        SumNonEmpty += ArmCount[I];
+      } else if (!Pat.IsSwitch && Pat.Arms[I].ParentDispatchBB) {
+        DARMBranchProf BP;
+        if (Profile->getBranchProf(Pat.Arms[I].ParentDispatchBB, BP)) {
+          auto *Br = dyn_cast<BranchInst>(
+              Pat.Arms[I].ParentDispatchBB->getTerminator());
+          if (Br && Br->isConditional())
+            ArmCount[I] =
+                (Br->getSuccessor(0) == Pat.JoinBB) ? BP.nL() : BP.nR();
+        }
+      }
+    }
+    if (HasProf && Pat.IsSwitch) {
+      for (unsigned I = 0; I < N; ++I)
+        if (!Pat.Arms[I].LeafBB)
+          ArmCount[I] = std::max(0.0, EntryWaves - SumNonEmpty);
+    }
+
+    double OuterPBoth = DefaultP;
+    if (HasProf && EntryWaves > 0.0) {
+      DARMBranchProf EntryBP;
+      if (Profile->getBranchProf(Pat.EntryBB, EntryBP) && EntryBP.total() > 0.0)
+        OuterPBoth = EntryBP.Both / EntryBP.total();
+      else
+        OuterPBoth = 1.0;
+    }
+
+    for (unsigned I = 0; I < N; ++I) {
+      ArmJoint[I][I] = ArmCount[I];
+      for (unsigned J = I + 1; J < N; ++J) {
+        double JVal = 0.0;
+        if (!HasProf) {
+          JVal = DefaultP;
+        } else {
+          bool FoundJ = false;
+          if (Pat.Arms[I].LeafBB && Pat.Arms[J].LeafBB) {
+            FoundJ = Profile->getJointCount(Pat.Arms[I].RegionBlocks.front(),
+                                            Pat.Arms[J].RegionBlocks.front(),
+                                            JVal);
+          }
+          if (!FoundJ && !Pat.IsSwitch && J == I + 1 && J == N - 1 &&
+              Pat.Arms[I].ParentDispatchBB) {
+            DARMBranchProf BP;
+            if (Profile->getBranchProf(Pat.Arms[I].ParentDispatchBB, BP)) {
+              JVal = BP.Both;
+              FoundJ = true;
+            }
+          }
+          if (!FoundJ) {
+            double MinIJ = std::min(ArmCount[I], ArmCount[J]);
+            double Est = std::min(MinIJ, OuterPBoth * MinIJ);
+            double FrechetLB =
+                std::max(0.0, ArmCount[I] + ArmCount[J] - EntryWaves);
+            JVal = std::max(Est, FrechetLB);
+          }
+        }
+        ArmJoint[I][J] = ArmJoint[J][I] =
+            std::min({JVal, ArmCount[I], ArmCount[J]});
+      }
+    }
+  }
+
+  double computeRangeWaves(unsigned Lo, unsigned Hi) const {
+    if (Lo > Hi || Lo >= N)
+      return 0.0;
+    Hi = std::min(Hi, N - 1);
+    if (!HasProf)
+      return (Lo == Hi) ? 0.5 * (1.0 + DefaultP) : 1.0;
+    if (Lo == 0 && Hi == N - 1)
+      return EntryWaves;
+    double U = 0.0;
+    for (unsigned A = Lo; A <= Hi; ++A) {
+      double NA = ArmCount[A];
+      if (A == Lo) {
+        U = NA;
+        continue;
+      }
+      double SumJ = 0.0;
+      for (unsigned Prev = Lo; Prev < A; ++Prev)
+        SumJ += ArmJoint[A][Prev];
+      double Overlap = std::min({NA, U, SumJ});
+      double FrechetOverlap = std::max(0.0, U + NA - EntryWaves);
+      Overlap = std::max(Overlap, FrechetOverlap);
+      U = std::min(EntryWaves, std::max(U, U + NA - Overlap));
+    }
+    return U;
+  }
+
+  double computeSuffixWaves(const MultiWayPattern &Pat, unsigned Start) const {
+    if (Start >= N)
+      return 0.0;
+    if (!HasProf)
+      return 1.0;
+    if (Start == 0)
+      return EntryWaves;
+    if (!Pat.IsSwitch && Start < Pat.DispatchBBs.size())
+      return DispNBr[Start];
+    if (Start == N - 1)
+      return ArmCount[N - 1];
+    return computeRangeWaves(Start, N - 1);
+  }
+};
+
+/// Collect all blocks reachable from EntryBB inside the SESE region bounded by
+/// JoinBB (excluding JoinBB) in deterministic reverse-post-order.
+static void collectRegionBlocksRPO(BasicBlock *EntryBB, BasicBlock *JoinBB,
+                                   SmallVectorImpl<BasicBlock *> &OutBlocks) {
+  OutBlocks.clear();
+  if (!EntryBB || EntryBB == JoinBB)
+    return;
+  SmallPtrSet<BasicBlock *, 16> Visited;
+  SmallVector<BasicBlock *, 16> PostOrd;
+  std::function<void(BasicBlock *)> dfs = [&](BasicBlock *BB) {
+    if (!BB || BB == JoinBB || !Visited.insert(BB).second)
+      return;
+    for (BasicBlock *Succ : successors(BB))
+      dfs(Succ);
+    PostOrd.push_back(BB);
+  };
+  dfs(EntryBB);
+  OutBlocks.assign(PostOrd.rbegin(), PostOrd.rend());
+}
+
+/// Unified binary cluster merge `Cur ⊕ Next` (B2B / B2R / R2B / R2R) using
+/// DDGB2BMelder (for Block ⊕ Block) and RegionAnalyzer + RegionMelder on a
+/// temporary canonical 2-way SynthDivBB (for Block ⊕ Region, Region ⊕ Block,
+/// Region ⊕ Region). Returns true on feasible merge and writes exact intrinsic
+/// gain (excluding outer branch credit) and op kind ("B2B"/"B2R"/"R2B"/"R2R").
+static bool mergeClusterPairUnified(
+    Cluster &Cur, Cluster &Next, BasicBlock *DomBB, BasicBlock *JoinBB,
+    Value *Cond, const SmallVectorImpl<BasicBlock *> &OtherRoots,
+    const IntervalWaveInfo &WInfo, const MultiWayPattern &Pat,
+    DominatorTree &DT, PostDominatorTree &PDT, LoopInfo &LI,
+    const TargetTransformInfo &TTI, AAResults *AA, DARMProfileInfo *Profile,
+    StringRef HashFn, bool IsSandbox,
+    SmallVectorImpl<BasicBlock *> &BlocksToEraseLater, double &OutIntrinsicGain,
+    std::string &OutOpKind) {
+  OutIntrinsicGain = -1e30;
+  OutOpKind = "INFEASIBLE";
+  if (Cur.IsStub && Next.IsStub)
+    return false;
+
+  Function *F = DomBB->getParent();
+  LLVMContext &Ctx = F->getContext();
+
+  auto updateClusterMeta = [&](Cluster &Merged) {
+    Merged.ArmIndices.clear();
+    Merged.ArmIndices.append(Cur.ArmIndices.begin(), Cur.ArmIndices.end());
+    Merged.ArmIndices.append(Next.ArmIndices.begin(), Next.ArmIndices.end());
+    std::sort(Merged.ArmIndices.begin(), Merged.ArmIndices.end());
+    Merged.MinArmIdx = Merged.ArmIndices.front();
+    Merged.MaxArmIdx = Merged.ArmIndices.back();
+    Merged.IsContiguous =
+        (Merged.MaxArmIdx - Merged.MinArmIdx + 1 == Merged.ArmIndices.size());
+    Merged.SwitchCases.clear();
+    Merged.SwitchCases.append(Cur.SwitchCases.begin(), Cur.SwitchCases.end());
+    Merged.SwitchCases.append(Next.SwitchCases.begin(), Next.SwitchCases.end());
+    Merged.HasSwitchDefault = Cur.HasSwitchDefault || Next.HasSwitchDefault;
+    Merged.IsStub = false;
+  };
+
+  // Fast path: Block ⊕ Block via DDGB2BMelder (zero DT/PDT recompute).
+  if (Cur.RegionBlocks.size() == 1 && Next.RegionBlocks.size() == 1) {
+    DDGB2BMelder Melder(&TTI, nullptr, AA, &DT, &LI);
+    Melder.setProfile(Profile);
+    if (IsSandbox)
+      Melder.setSilentDryRun(true, HashFn);
+
+    B2BPlan Plan = Melder.planBlockPair(Cur.EntryBB, Next.EntryBB, DomBB, Cond,
+                                        JoinBB, 0, 0,
+                                        /*AllowUnprofitablePlan=*/true);
+    if (!Plan.LeftBB || !Plan.RightBB ||
+        (Plan.Segments.empty() &&
+         (Plan.LeftBB->size() > 1 || Plan.RightBB->size() > 1)))
+      return false;
+
+    double IntrinsicGain = Plan.Cost.getNetGain() - Plan.Cost.OuterBranchCredit;
+    BasicBlock *NewEntry = BasicBlock::Create(Ctx, "mw.shared", F, JoinBB);
+    DenseMap<Value *, Value *> MapL, MapR;
+    BasicBlock *NewExit = nullptr;
+    if (!Melder.emitMergedBlockBody(Plan, Cond, NewEntry, JoinBB, MapL, MapR,
+                                    NewExit)) {
+      NewEntry->eraseFromParent();
+      return false;
+    }
+
+    auto resolveVal = [](Value *V,
+                         const DenseMap<Value *, Value *> &Map) -> Value * {
+      auto It = Map.find(V);
+      return (It != Map.end()) ? It->second : V;
+    };
+
+    IRBuilder<> ExitB(NewExit);
+    DDGB2BMelder::CleanSelectCache ExitSelCache;
+    for (PHINode &PN : JoinBB->phis()) {
+      int IdxA = PN.getBasicBlockIndex(Cur.EntryBB);
+      int IdxB = PN.getBasicBlockIndex(Next.EntryBB);
+      if (IdxA < 0 && IdxB < 0)
+        continue;
+      Value *RL = (IdxA >= 0) ? resolveVal(PN.getIncomingValue(IdxA), MapL)
+                              : UndefValue::get(PN.getType());
+      Value *RR = (IdxB >= 0) ? resolveVal(PN.getIncomingValue(IdxB), MapR)
+                              : UndefValue::get(PN.getType());
+      Value *MV = DDGB2BMelder::createCleanSelect(Cond, RL, RR, ExitB,
+                                                  "mw.phi.sel", &ExitSelCache);
+      if (IdxA >= 0 && IdxB >= 0) {
+        if (IdxA > IdxB) {
+          PN.removeIncomingValue(IdxA, false);
+          PN.removeIncomingValue(IdxB, false);
+        } else {
+          PN.removeIncomingValue(IdxB, false);
+          PN.removeIncomingValue(IdxA, false);
+        }
+      } else if (IdxA >= 0) {
+        PN.removeIncomingValue(IdxA, false);
+      } else {
+        PN.removeIncomingValue(IdxB, false);
+      }
+      PN.addIncoming(MV, NewExit);
+    }
+    ExitB.CreateBr(JoinBB);
+
+    if (Profile) {
+      Profile->recordMergedBlock(NewEntry, Cur.EntryBB, Next.EntryBB,
+                                 Plan.Cost.NMergedCount);
+      if (NewExit != NewEntry)
+        Profile->recordMergedBlock(NewExit, Cur.EntryBB, Next.EntryBB,
+                                   Plan.Cost.NMergedCount);
+    }
+
+    BlocksToEraseLater.push_back(Cur.EntryBB);
+    BlocksToEraseLater.push_back(Next.EntryBB);
+
+    Cluster Merged;
+    Merged.EntryBB = NewEntry;
+    Merged.ExitBB = NewExit;
+    collectRegionBlocksRPO(NewEntry, JoinBB, Merged.RegionBlocks);
+    Merged.CanMerge = !Merged.RegionBlocks.empty();
+    updateClusterMeta(Merged);
+    Cur = std::move(Merged);
+    OutIntrinsicGain = IntrinsicGain;
+    OutOpKind = "B2B";
+    return true;
+  }
+
+  // General path: Block ⊕ Region (B2R), Region ⊕ Block (R2B), or
+  // Region ⊕ Region (R2R) via temporary canonical 2-way SynthDivBB +
+  // RegionAnalyzer + RegionMelder (reusing U1c exact B2R match enumeration
+  // and R2R flip enumeration k <= 6).
+  if (Cur.RegionBlocks.empty() || Next.RegionBlocks.empty())
+    return false;
+
+  BasicBlock *SynthDivBB =
+      BasicBlock::Create(Ctx, "mw.dp.div", F, Cur.EntryBB);
+  BranchInst::Create(Cur.EntryBB, Next.EntryBB, Cond, SynthDivBB);
+
+  // Wire DomBB temporarily with a switch reaching SynthDivBB + all OtherRoots
+  // so DomBB strictly dominates SynthDivBB and all remaining arms stay live.
+  // Save and ERASE DomBB's old terminator (never leave a parentless
+  // Instruction in value use-lists while DominatorTree queries run).
+  struct SavedTerm {
+    enum { None, UncondBr, CondBr, Switch } Kind = None;
+    Value *CondOrKey = nullptr;
+    BasicBlock *Succ0 = nullptr;
+    BasicBlock *Succ1 = nullptr;
+    SmallVector<std::pair<ConstantInt *, BasicBlock *>, 16> Cases;
+  } Saved;
+  if (Instruction *OldT = DomBB->getTerminator()) {
+    if (auto *BI = dyn_cast<BranchInst>(OldT)) {
+      if (BI->isConditional()) {
+        Saved.Kind = SavedTerm::CondBr;
+        Saved.CondOrKey = BI->getCondition();
+        Saved.Succ0 = BI->getSuccessor(0);
+        Saved.Succ1 = BI->getSuccessor(1);
+      } else {
+        Saved.Kind = SavedTerm::UncondBr;
+        Saved.Succ0 = BI->getSuccessor(0);
+      }
+    } else if (auto *SI = dyn_cast<SwitchInst>(OldT)) {
+      Saved.Kind = SavedTerm::Switch;
+      Saved.CondOrKey = SI->getCondition();
+      Saved.Succ0 = SI->getDefaultDest();
+      for (auto &C : SI->cases())
+        Saved.Cases.push_back({C.getCaseValue(), C.getCaseSuccessor()});
+    }
+    OldT->eraseFromParent();
+  }
+  auto restoreDomTerm = [&]() {
+    if (Saved.Kind == SavedTerm::UncondBr) {
+      BranchInst::Create(Saved.Succ0, DomBB);
+    } else if (Saved.Kind == SavedTerm::CondBr) {
+      BranchInst::Create(Saved.Succ0, Saved.Succ1, Saved.CondOrKey, DomBB);
+    } else if (Saved.Kind == SavedTerm::Switch) {
+      SwitchInst *SI = SwitchInst::Create(Saved.CondOrKey, Saved.Succ0,
+                                          Saved.Cases.size(), DomBB);
+      for (auto &C : Saved.Cases)
+        SI->addCase(C.first, C.second);
+    }
+  };
+  auto *ZeroI32 = ConstantInt::get(Type::getInt32Ty(Ctx), 0);
+  SmallVector<BasicBlock *, 16> LiveTargets;
+  SmallPtrSet<BasicBlock *, 16> SeenTargets;
+  SeenTargets.insert(SynthDivBB);
+  for (BasicBlock *R : OtherRoots) {
+    if (R && R != JoinBB && R != Cur.EntryBB && R != Next.EntryBB &&
+        SeenTargets.insert(R).second)
+      LiveTargets.push_back(R);
+  }
+  SwitchInst *TmpSw =
+      SwitchInst::Create(ZeroI32, SynthDivBB, LiveTargets.size(), DomBB);
+  for (unsigned K = 0; K < LiveTargets.size(); ++K)
+    TmpSw->addCase(ConstantInt::get(Type::getInt32Ty(Ctx), K + 1),
+                   LiveTargets[K]);
+
+  // Register SynthDivBB counts into Profile so RegionMelder computes exact
+  // wavefront-weighted R2R / B2R gain and synthetic-block profile propagation.
+  if (Profile && Profile->hasProfile()) {
+    double NL = WInfo.computeRangeWaves(Cur.MinArmIdx, Cur.MaxArmIdx);
+    double NR = WInfo.computeRangeWaves(Next.MinArmIdx, Next.MaxArmIdx);
+    double NTotal = WInfo.computeRangeWaves(
+        std::min(Cur.MinArmIdx, Next.MinArmIdx),
+        std::max(Cur.MaxArmIdx, Next.MaxArmIdx));
+    double Both = std::min({NL, NR, std::max(0.0, NL + NR - NTotal)});
+    double OnlyT = std::max(0.0, NL - Both);
+    double OnlyF = std::max(0.0, NR - Both);
+    Profile->setBBCount(SynthDivBB, NTotal);
+    Profile->setBranchProf(SynthDivBB, OnlyT, OnlyF, Both);
+  }
+
+  DT.recalculate(*F);
+  PDT.recalculate(*F);
+  LI.releaseMemory();
+  LI.analyze(DT);
+
+  auto restoreOnFail = [&]() {
+    TmpSw->eraseFromParent();
+    restoreDomTerm();
+    if (SynthDivBB->getTerminator())
+      SynthDivBB->getTerminator()->eraseFromParent();
+    SynthDivBB->eraseFromParent();
+    DT.recalculate(*F);
+    PDT.recalculate(*F);
+    LI.releaseMemory();
+    LI.analyze(DT);
+  };
+
+  if (!Utils::isValidMergeLocation(*SynthDivBB, PDT)) {
+    restoreOnFail();
+    return false;
+  }
+
+  RegionAnalyzer MA(SynthDivBB, DT, PDT);
+  MA.computeRegionMatch();
+  if (MA.regionMatchSize() == 0) {
+    restoreOnFail();
+    return false;
+  }
+
+  RegionMelder RM(MA, &TTI, nullptr, AA, &LI, Profile);
+  RM.setSandboxDryRun(/*S=*/true, HashFn);
+  RM.setAllowNegativeGain(true);
+
+  double Gain = 0.0;
+  double OuterCred = 0.0;
+  const char *KindStr = "NONE";
+  if (!RM.evaluateMergeGain(0, Gain, &OuterCred, &KindStr)) {
+    restoreOnFail();
+    return false;
+  }
+
+  // Enforce Step 5.3: Region ⊕ Region is only feasible when isomorphic (R2R),
+  // not via partial sub-region match that leaves unmatched outer structure.
+  bool CurIsReg = Cur.RegionBlocks.size() >= 2;
+  bool NextIsReg = Next.RegionBlocks.size() >= 2;
+  if (CurIsReg && NextIsReg && StringRef(KindStr) != "R2R") {
+    restoreOnFail();
+    return false;
+  }
+
+  if (!RM.merge(0)) {
+    restoreOnFail();
+    return false;
+  }
+
+  // Keep TmpSw as a valid temporary terminator on DomBB (caller rebuilds final
+  // dispatch CFG once all merges complete; note TmpSw's default target is
+  // SynthDivBB / merged entry).
+  // If SynthDivBB became a trivial empty unconditional bridge, unwrap it.
+  BasicBlock *NewEntry = SynthDivBB;
+  if (auto *Br = dyn_cast<BranchInst>(SynthDivBB->getTerminator())) {
+    if (Br->isUnconditional() && SynthDivBB->size() == 1 &&
+        SynthDivBB->phis().empty() && Br->getSuccessor(0) != JoinBB) {
+      NewEntry = Br->getSuccessor(0);
+      SynthDivBB->replaceAllUsesWith(NewEntry);
+      Br->eraseFromParent();
+      SynthDivBB->eraseFromParent();
+    }
+  }
+
+  // Note: RegionMelder::merge() already erased/reused old Cur/Next blocks.
+  Cluster Merged;
+  Merged.EntryBB = NewEntry;
+  collectRegionBlocksRPO(NewEntry, JoinBB, Merged.RegionBlocks);
+  Merged.ExitBB =
+      Merged.RegionBlocks.empty() ? NewEntry : Merged.RegionBlocks.back();
+  Merged.CanMerge = !Merged.RegionBlocks.empty();
+  updateClusterMeta(Merged);
+  Cur = std::move(Merged);
+  OutIntrinsicGain = Gain - OuterCred;
+  OutOpKind = KindStr;
+  return true;
+}
+
+} // namespace
+
+void MultiWayMelder::computeIntervalDispatchTable(
+    const MultiWayPattern &Pat, DARMProfileInfo *Profile, const DataLayout &DL,
+    bool IsNVPTX, double &OutOrigDispatchCost,
+    SmallVectorImpl<SmallVector<double, 16>> &OutDisp) {
+  const DARMCostModel &CM = getDARMCostModel();
+  unsigned N = Pat.Arms.size();
+  OutOrigDispatchCost = 0.0;
+  OutDisp.assign(N, SmallVector<double, 16>(N, 0.0));
+  if (N < 2)
+    return;
+
+  IntervalWaveInfo W;
+  W.init(Pat, Profile);
+
+  auto isAllStubs = [&](unsigned Lo, unsigned Hi) -> bool {
+    for (unsigned K = Lo; K <= Hi; ++K)
+      if (Pat.Arms[K].LeafBB != nullptr)
+        return false;
+    return true;
+  };
+
+  auto evalBranchCost = [&](unsigned Lo, unsigned Hi) -> double {
+    if (Hi + 1 >= N)
+      return 0.0; // Last interval: fallthrough target, no residual branch
+    bool OneWay =
+        isAllStubs(Lo, Hi) || (Hi + 1 == N - 1 && Pat.Arms[N - 1].LeafBB == nullptr);
+    if (!Pat.IsSwitch && Lo == Hi && Lo < Pat.DispatchBBs.size()) {
+      double NBr = W.DispNBr[Lo];
+      double NBrBoth = W.DispNBrBoth[Lo];
+      if (OneWay)
+        return NBr * CM.CostSplit1Way;
+      return NBrBoth * CM.CostSplit2Way +
+             std::max(0.0, NBr - NBrBoth) * CM.CostSplit1Way;
+    }
+    double NNode = W.computeSuffixWaves(Pat, Lo);
+    if (OneWay)
+      return NNode * CM.CostSplit1Way;
+    double NBoth = 0.0;
+    if (!W.HasProf) {
+      NBoth = W.DefaultP;
+    } else {
+      double NL = W.computeRangeWaves(Lo, Hi);
+      double NR = W.computeSuffixWaves(Pat, Hi + 1);
+      NBoth = std::min({NL, NR, std::max(0.0, NL + NR - NNode)});
+    }
+    return NBoth * CM.CostSplit2Way +
+           std::max(0.0, NNode - NBoth) * CM.CostSplit1Way;
+  };
+
+  // Precompute non-terminator instruction weight sum of each ladder DispatchBB.
+  SmallVector<double, 16> DispInstWeight(Pat.DispatchBBs.size(), 0.0);
+  if (!Pat.IsSwitch) {
+    for (unsigned D = 0; D < Pat.DispatchBBs.size(); ++D) {
+      double SumW = 0.0;
+      for (const Instruction &Inst : *Pat.DispatchBBs[D]) {
+        if (Inst.isTerminator())
+          continue;
+        SumW += CM.getInstructionWeight(&Inst, DL, IsNVPTX);
+      }
+      DispInstWeight[D] = SumW;
+    }
+  }
+
+  // Exact original unmerged dispatch branch cost == sum_{k=0..N-1} BrDisp(k..k).
+  for (unsigned K = 0; K < N; ++K)
+    OutOrigDispatchCost += evalBranchCost(K, K);
+
+  // Additive per-interval dispatch cost:
+  //   Disp[l][r] = BrDisp(l..r) + PredDisp(l..r) + HoistDisp(l..r)
+  for (unsigned L = 0; L < N; ++L) {
+    double NNodeL = W.computeSuffixWaves(Pat, L);
+    for (unsigned R = L; R < N; ++R) {
+      double BrCost = evalBranchCost(L, R);
+      double PredCost = 0.0;
+      double HoistCost = 0.0;
+
+      if (R > L) {
+        if (Pat.IsSwitch) {
+          unsigned Ops = (R - L); // mw.cl.or
+          if (R == N - 1 && Pat.Arms[N - 1].IsSwitchDefault)
+            Ops += 1; // mw.def
+          PredCost =
+              W.EntryWaves * CM.NonFoldableFlipXorCost * static_cast<double>(Ops);
+        } else {
+          // Per-interval hoisting of DispatchBBs[L+1 .. min(R, N-2)] into
+          // GroupDispBB[m] (at NNodeL waves).
+          unsigned MaxD = std::min(R, N - 2);
+          if (W.HasProf) {
+            for (unsigned D = L + 1; D <= MaxD && D < Pat.DispatchBBs.size(); ++D) {
+              double ExtraW = std::max(0.0, NNodeL - W.DispNBr[D]);
+              HoistCost += ExtraW * DispInstWeight[D];
+            }
+          }
+          // Non-monotonic ladders also synthesize interval prefix ORs and any
+          // non-foldable NOTs for TakeLeftConds[L..MaxD] inside GroupDispBB[m].
+          if (!Pat.IsMonotonicLadder) {
+            unsigned Ops = (MaxD > L) ? (MaxD - L) : 0; // interval prefix ORs
+            for (unsigned CI = L; CI <= MaxD && CI < Pat.TakeLeftOnTrue.size();
+                 ++CI) {
+              if (!Pat.TakeLeftOnTrue[CI]) {
+                Value *TmpRaw = Pat.TakeLeftRawCond[CI];
+                if (!DDGB2BMelder::stripNotCondition(TmpRaw))
+                  Ops += 1; // mw.not
+              }
+            }
+            PredCost = NNodeL * CM.NonFoldableFlipXorCost *
+                       static_cast<double>(Ops);
+          }
+        }
+      }
+      OutDisp[L][R] = BrCost + PredCost + HoistCost;
+    }
+  }
+}
+
+IntervalRowResult MultiWayMelder::evaluateIntervalRowInSandbox(
+    MultiWayPattern &Pat, unsigned StartIdx, DominatorTree &DT,
+    PostDominatorTree &PDT, LoopInfo &LI, const TargetTransformInfo &TTI,
+    AAResults *AA, DARMProfileInfo *Profile, StringRef OrigFnName) {
+  IntervalRowResult Res;
+  unsigned N = Pat.Arms.size();
+  Res.CumOpGain.assign(N, -1e30);
+  Res.Feasible.assign(N, false);
+  Res.StepKinds.resize(N);
+  if (StartIdx + 1 >= N)
+    return Res;
+
+  Function *F = Pat.EntryBB->getParent();
+  LLVMContext &Ctx = F->getContext();
+  StringRef HashFn = OrigFnName.empty() ? F->getName() : OrigFnName;
+  IntervalWaveInfo WInfo;
+  WInfo.init(Pat, Profile);
+
+  // Hoist all ladder DispatchBBs[1..] into EntryBB inside this sandbox so all
+  // conditions dominate every arm in [StartIdx..N-1].
+  Instruction *EntryTerm = Pat.EntryBB->getTerminator();
+  if (!Pat.IsSwitch) {
+    for (unsigned D = 1; D < Pat.DispatchBBs.size(); ++D) {
+      SmallVector<Instruction *, 8> ToMove;
+      for (Instruction &Inst : *Pat.DispatchBBs[D])
+        if (!Inst.isTerminator())
+          ToMove.push_back(&Inst);
+      for (Instruction *Inst : ToMove) {
+        DDGB2BMelder::sanitizeSpeculatedInst(Inst);
+        Inst->moveBefore(EntryTerm);
+      }
+    }
+  }
+
+  // Materialize normalized conditions in EntryBB.
+  IRBuilder<> EB(EntryTerm);
+  SmallVector<Value *, 16> TakeLeftConds;
+  SmallVector<Value *, 16> IntPref;
+  SmallVector<Value *, 16> ArmPreds;
+  if (!Pat.IsSwitch) {
+    TakeLeftConds.resize(Pat.TakeLeftRawCond.size());
+    for (unsigned I = 0; I < Pat.TakeLeftRawCond.size(); ++I) {
+      Value *Raw = Pat.TakeLeftRawCond[I];
+      if (Pat.TakeLeftOnTrue[I]) {
+        TakeLeftConds[I] = Raw;
+      } else {
+        Value *U = Raw;
+        if (DDGB2BMelder::stripNotCondition(U))
+          TakeLeftConds[I] = U;
+        else
+          TakeLeftConds[I] = EB.CreateNot(Raw, "mw.not");
+      }
+    }
+    if (!Pat.IsMonotonicLadder) {
+      IntPref.assign(N, nullptr);
+      for (unsigned K = StartIdx; K + 1 < N; ++K) {
+        IntPref[K] = (K == StartIdx)
+                         ? TakeLeftConds[K]
+                         : EB.CreateOr(IntPref[K - 1], TakeLeftConds[K],
+                                       "mw.ipref");
+      }
+    }
+  } else {
+    ArmPreds.assign(N, nullptr);
+    Value *AnyNonDef = nullptr;
+    int DefIdx = -1;
+    for (unsigned I = 0; I < N; ++I) {
+      if (Pat.Arms[I].IsSwitchDefault) {
+        DefIdx = static_cast<int>(I);
+        continue;
+      }
+      Value *P = nullptr;
+      for (ConstantInt *C : Pat.Arms[I].SwitchCases) {
+        Value *Eq = EB.CreateICmpEQ(Pat.SwitchKey, C, "mw.case");
+        P = P ? EB.CreateOr(P, Eq, "mw.case.or") : Eq;
+      }
+      ArmPreds[I] = P;
+      AnyNonDef = AnyNonDef ? EB.CreateOr(AnyNonDef, P, "mw.any") : P;
+    }
+    if (DefIdx >= 0) {
+      ArmPreds[DefIdx] =
+          AnyNonDef ? EB.CreateNot(AnyNonDef, "mw.def")
+                    : ConstantInt::getTrue(Type::getInt1Ty(Ctx));
+    }
+    IntPref.assign(N, nullptr);
+    for (unsigned K = StartIdx; K + 1 < N; ++K) {
+      IntPref[K] =
+          (K == StartIdx)
+              ? ArmPreds[K]
+              : EB.CreateOr(IntPref[K - 1], ArmPreds[K], "mw.sw.pref");
+    }
+  }
+
+  // Materialize initial Cluster objects (creating stubs for empty arms).
+  SmallVector<Cluster, 16> Clusters(N);
+  for (unsigned I = 0; I < N; ++I) {
+    Cluster &C = Clusters[I];
+    if (Pat.Arms[I].LeafBB) {
+      C.RegionBlocks.assign(Pat.Arms[I].RegionBlocks.begin(),
+                            Pat.Arms[I].RegionBlocks.end());
+      C.EntryBB = C.RegionBlocks.front();
+      C.ExitBB = C.RegionBlocks.back();
+      C.IsStub = false;
+    } else {
+      BasicBlock *Stub = BasicBlock::Create(Ctx, "mw.stub", F, Pat.JoinBB);
+      BranchInst::Create(Pat.JoinBB, Stub);
+      BasicBlock *ParentDisp = Pat.Arms[I].ParentDispatchBB;
+      for (PHINode &PN : Pat.JoinBB->phis()) {
+        bool ReboundFirst = false;
+        for (int K = static_cast<int>(PN.getNumIncomingValues()) - 1; K >= 0;
+             --K) {
+          if (PN.getIncomingBlock(K) != ParentDisp)
+            continue;
+          if (!ReboundFirst) {
+            PN.setIncomingBlock(K, Stub);
+            ReboundFirst = true;
+          } else {
+            PN.removeIncomingValue(K, /*DeletePHIIfEmpty=*/false);
+          }
+        }
+      }
+      if (Profile && Profile->hasProfile())
+        Profile->setBBCount(Stub, WInfo.ArmCount[I]);
+      C.EntryBB = Stub;
+      C.ExitBB = Stub;
+      C.RegionBlocks.push_back(Stub);
+      C.IsStub = true;
+    }
+    C.CanMerge = true;
+    C.ArmIndices.push_back(I);
+    C.MinArmIdx = I;
+    C.MaxArmIdx = I;
+    C.IsContiguous = true;
+    C.SwitchCases.append(Pat.Arms[I].SwitchCases.begin(),
+                         Pat.Arms[I].SwitchCases.end());
+    C.HasSwitchDefault = Pat.Arms[I].IsSwitchDefault;
+  }
+
+  // Detach old intermediate ladder dispatch terminators and point EntryBB to
+  // all arms so DT/PDT stay clean if RegionMelder runs inside the sandbox.
+  if (!Pat.IsSwitch && Pat.DispatchBBs.size() > 1) {
+    Pat.EntryBB->getTerminator()->eraseFromParent();
+    for (unsigned D = 1; D < Pat.DispatchBBs.size(); ++D)
+      Pat.DispatchBBs[D]->getTerminator()->eraseFromParent();
+    auto *Zero = ConstantInt::get(Type::getInt32Ty(Ctx), 0);
+    SwitchInst *Sw = SwitchInst::Create(Zero, Clusters[0].EntryBB, N - 1, Pat.EntryBB);
+    for (unsigned I = 1; I < N; ++I)
+      Sw->addCase(ConstantInt::get(Type::getInt32Ty(Ctx), I), Clusters[I].EntryBB);
+    for (unsigned D = 1; D < Pat.DispatchBBs.size(); ++D)
+      Pat.DispatchBBs[D]->eraseFromParent();
+    DT.recalculate(*F);
+    PDT.recalculate(*F);
+    LI.releaseMemory();
+    LI.analyze(DT);
+  }
+
+  Cluster Cur = Clusters[StartIdx];
+  double CumGain = 0.0;
+  SmallVector<std::string, 8> CurKinds;
+  SmallVector<BasicBlock *, 32> UnusedErase;
+
+  for (unsigned J = StartIdx + 1; J < N; ++J) {
+    Value *StepCond = nullptr;
+    if (!Pat.IsSwitch && Pat.IsMonotonicLadder)
+      StepCond = TakeLeftConds[J - 1];
+    else
+      StepCond = IntPref[J - 1];
+
+    SmallVector<BasicBlock *, 16> OtherRoots;
+    for (unsigned K = 0; K < N; ++K) {
+      if (K < StartIdx || K > J)
+        OtherRoots.push_back(Clusters[K].EntryBB);
+    }
+
+    double StepGain = 0.0;
+    std::string OpKind;
+    Res.NumOpCalls++;
+    if (!mergeClusterPairUnified(Cur, Clusters[J], Pat.EntryBB, Pat.JoinBB,
+                                 StepCond, OtherRoots, WInfo, Pat, DT, PDT, LI,
+                                 TTI, AA, Profile, HashFn, /*IsSandbox=*/true,
+                                 UnusedErase, StepGain, OpKind)) {
+      break; // Step 5.4: infeasible (-inf) stops extending right from StartIdx
+    }
+    CumGain += StepGain;
+    CurKinds.push_back(OpKind);
+    Res.Feasible[J] = true;
+    Res.CumOpGain[J] = CumGain;
+    Res.StepKinds[J] = CurKinds;
+  }
+  return Res;
+}
+
+bool MultiWayMelder::applyIntervalGrouping(
+    MultiWayPattern &Pat, const SmallVectorImpl<IntervalGroupSpec> &Groups,
+    DominatorTree &DT, PostDominatorTree &PDT, LoopInfo &LI,
+    const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
+    AAResults *AA, bool ForceMerging, DARMProfileInfo *Profile, bool IsSandbox,
+    StringRef OrigFnName) {
+  (void)GPUDA;
+  (void)ForceMerging;
+  unsigned N = Pat.Arms.size();
+  unsigned K = Groups.size();
+  if (N < 2 || K == 0)
+    return false;
+  bool AnyMerged = false;
+  for (const auto &G : Groups)
+    if (G.End > G.Start)
+      AnyMerged = true;
+  if (!AnyMerged)
+    return false;
+
+  Function *F = Pat.EntryBB->getParent();
+  LLVMContext &Ctx = F->getContext();
+  StringRef HashFn = OrigFnName.empty() ? F->getName() : OrigFnName;
+  bool HasProf = (Profile && Profile->hasProfile());
+  IntervalWaveInfo WInfo;
+  WInfo.init(Pat, Profile);
+
+  // Materialize initial Cluster structs for all N arms.
+  // Only create mw.stub BBs for empty arms that belong to a merged group (End > Start).
+  SmallVector<bool, 16> ArmInMergedGroup(N, false);
+  for (const auto &G : Groups)
+    if (G.End > G.Start)
+      for (unsigned A = G.Start; A <= G.End; ++A)
+        ArmInMergedGroup[A] = true;
+
+  SmallVector<Cluster, 16> ArmClusters(N);
+  SmallVector<BasicBlock *, 32> BlocksToEraseLater;
+  SmallVector<Instruction *, 32> SynthesizedPredInsts;
+  auto trackPred = [&](Value *V) -> Value * {
+    if (auto *I = dyn_cast_or_null<Instruction>(V))
+      SynthesizedPredInsts.push_back(I);
+    return V;
+  };
+
+  for (unsigned I = 0; I < N; ++I) {
+    Cluster &C = ArmClusters[I];
+    if (Pat.Arms[I].LeafBB) {
+      C.RegionBlocks.assign(Pat.Arms[I].RegionBlocks.begin(),
+                            Pat.Arms[I].RegionBlocks.end());
+      C.EntryBB = C.RegionBlocks.front();
+      C.ExitBB = C.RegionBlocks.back();
+      C.IsStub = false;
+    } else if (ArmInMergedGroup[I] || Pat.IsSwitch) {
+      BasicBlock *Stub = BasicBlock::Create(Ctx, "mw.stub", F, Pat.JoinBB);
+      BranchInst::Create(Pat.JoinBB, Stub);
+      BasicBlock *ParentDisp = Pat.Arms[I].ParentDispatchBB;
+      for (PHINode &PN : Pat.JoinBB->phis()) {
+        bool ReboundFirst = false;
+        for (int K = static_cast<int>(PN.getNumIncomingValues()) - 1; K >= 0;
+             --K) {
+          if (PN.getIncomingBlock(K) != ParentDisp)
+            continue;
+          if (!ReboundFirst) {
+            PN.setIncomingBlock(K, Stub);
+            ReboundFirst = true;
+          } else {
+            PN.removeIncomingValue(K, /*DeletePHIIfEmpty=*/false);
+          }
+        }
+      }
+      if (HasProf)
+        Profile->setBBCount(Stub, WInfo.ArmCount[I]);
+      C.EntryBB = Stub;
+      C.ExitBB = Stub;
+      C.RegionBlocks.push_back(Stub);
+      C.IsStub = true;
+    } else {
+      // Singleton stub arm: jumps directly to JoinBB from its dispatch block.
+      C.EntryBB = Pat.JoinBB;
+      C.ExitBB = Pat.JoinBB;
+      C.IsStub = true;
+    }
+    C.CanMerge = true;
+    C.ArmIndices.push_back(I);
+    C.MinArmIdx = I;
+    C.MaxArmIdx = I;
+    C.IsContiguous = true;
+    C.SwitchCases.append(Pat.Arms[I].SwitchCases.begin(),
+                         Pat.Arms[I].SwitchCases.end());
+    C.HasSwitchDefault = Pat.Arms[I].IsSwitchDefault;
+  }
+
+  if (Pat.IsSwitch) {
+    // Switch: EntryBB dominates all arms. Lazily synthesize ArmPreds for
+    // merged groups only.
+    SmallVector<Value *, 16> ArmPreds(N, nullptr);
+    Instruction *EntryTerm = Pat.EntryBB->getTerminator();
+    IRBuilder<> EB(EntryTerm);
+    Value *AnyNonDef = nullptr;
+    int DefIdx = -1;
+    bool NeedDefPred = false;
+    for (const auto &G : Groups)
+      if (G.End > G.Start && G.End == N - 1 && Pat.Arms[N - 1].IsSwitchDefault)
+        NeedDefPred = true;
+    for (unsigned I = 0; I < N; ++I) {
+      if (Pat.Arms[I].IsSwitchDefault) {
+        DefIdx = static_cast<int>(I);
+        continue;
+      }
+      if (!ArmInMergedGroup[I] && !NeedDefPred)
+        continue;
+      Value *P = nullptr;
+      for (ConstantInt *C : Pat.Arms[I].SwitchCases) {
+        Value *Eq = trackPred(EB.CreateICmpEQ(Pat.SwitchKey, C, "mw.case"));
+        P = P ? trackPred(EB.CreateOr(P, Eq, "mw.case.or")) : Eq;
+      }
+      ArmPreds[I] = P;
+      if (NeedDefPred)
+        AnyNonDef =
+            AnyNonDef ? trackPred(EB.CreateOr(AnyNonDef, P, "mw.any")) : P;
+    }
+    if (NeedDefPred && DefIdx >= 0) {
+      ArmPreds[DefIdx] =
+          AnyNonDef ? trackPred(EB.CreateNot(AnyNonDef, "mw.def"))
+                    : ConstantInt::getTrue(Type::getInt1Ty(Ctx));
+    }
+
+    SmallVector<Cluster, 16> FinalClusters;
+    FinalClusters.reserve(K);
+    for (unsigned M = 0; M < K; ++M) {
+      const auto &G = Groups[M];
+      Cluster Cur = ArmClusters[G.Start];
+      if (G.End > G.Start) {
+        Value *Pref = nullptr;
+        for (unsigned J = G.Start + 1; J <= G.End; ++J) {
+          IRBuilder<> PB(Pat.EntryBB->getTerminator());
+          Pref = (J == G.Start + 1)
+                     ? ArmPreds[G.Start]
+                     : trackPred(PB.CreateOr(Pref, ArmPreds[J - 1], "mw.cl.or"));
+          SmallVector<BasicBlock *, 16> OtherRoots;
+          for (const auto &FC : FinalClusters)
+            OtherRoots.push_back(FC.EntryBB);
+          for (unsigned U = J + 1; U < N; ++U)
+            OtherRoots.push_back(ArmClusters[U].EntryBB);
+          double StepGain = 0.0;
+          std::string OpKind;
+          bool OK = mergeClusterPairUnified(
+              Cur, ArmClusters[J], Pat.EntryBB, Pat.JoinBB, Pref, OtherRoots,
+              WInfo, Pat, DT, PDT, LI, TTI, AA, Profile, HashFn, IsSandbox,
+              BlocksToEraseLater, StepGain, OpKind);
+          if (!OK)
+            return false;
+        }
+      }
+      FinalClusters.push_back(std::move(Cur));
+    }
+
+    // Rebuild EntryBB terminator: unconditional br if K==1, else compacted Switch.
+    Pat.EntryBB->getTerminator()->eraseFromParent();
+    if (K == 1) {
+      BranchInst::Create(FinalClusters[0].EntryBB, Pat.EntryBB);
+      if (HasProf)
+        Profile->clearBranchProf(Pat.EntryBB);
+    } else {
+      unsigned DefC = K - 1;
+      for (unsigned M = 0; M < K; ++M)
+        if (FinalClusters[M].HasSwitchDefault) {
+          DefC = M;
+          break;
+        }
+      unsigned TotCases = 0;
+      for (unsigned M = 0; M < K; ++M)
+        if (M != DefC)
+          TotCases += FinalClusters[M].SwitchCases.size();
+      SwitchInst *NewSI = SwitchInst::Create(
+          Pat.SwitchKey, FinalClusters[DefC].EntryBB, TotCases, Pat.EntryBB);
+      for (unsigned M = 0; M < K; ++M) {
+        if (M == DefC)
+          continue;
+        for (ConstantInt *CV : FinalClusters[M].SwitchCases)
+          NewSI->addCase(CV, FinalClusters[M].EntryBB);
+      }
+      if (HasProf)
+        Profile->clearBranchProf(Pat.EntryBB);
+    }
+  } else {
+    // Else-if ladder: per-interval sequential dispatch + per-interval hoisting!
+    // Group m covers [L..R]:
+    //   - If L <= N-2: GroupDispBB[m] = Pat.DispatchBBs[L]; hoist
+    //     Pat.DispatchBBs[L+1 .. min(R, N-2)] into GroupDispBB[m].
+    //   - If L == N-1 (singleton last arm): no dispatch block needed.
+    SmallVector<BasicBlock *, 16> GroupDispBB(K, nullptr);
+    SmallVector<Value *, 16> GroupBranchCond(K, nullptr);
+    SmallVector<Cluster, 16> FinalClusters;
+    FinalClusters.reserve(K);
+
+    for (unsigned M = 0; M < K; ++M) {
+      const auto &G = Groups[M];
+      unsigned L = G.Start, R = G.End;
+      if (L < Pat.DispatchBBs.size())
+        GroupDispBB[M] = Pat.DispatchBBs[L];
+
+      if (R == L) {
+        // Singleton group: zero hoisting, zero extra predicate ops.
+        if (L < Pat.TakeLeftRawCond.size())
+          GroupBranchCond[M] = Pat.TakeLeftRawCond[L];
+        FinalClusters.push_back(ArmClusters[L]);
+        continue;
+      }
+
+      // Merged group [L..R] (R > L): hoist DispatchBBs[L+1..min(R, N-2)] into
+      // GroupDispBB[M], then merge A_L ⊕ A_{L+1} ⊕ ... ⊕ A_R.
+      BasicBlock *DispM = GroupDispBB[M];
+      assert(DispM && "Merged ladder group must have a dispatch block");
+      unsigned MaxD = std::min(R, N - 2);
+      Instruction *DispTerm = DispM->getTerminator();
+      for (unsigned D = L + 1; D <= MaxD && D < Pat.DispatchBBs.size(); ++D) {
+        SmallVector<Instruction *, 8> ToMove;
+        for (Instruction &Inst : *Pat.DispatchBBs[D])
+          if (!Inst.isTerminator())
+            ToMove.push_back(&Inst);
+        for (Instruction *Inst : ToMove) {
+          DDGB2BMelder::sanitizeSpeculatedInst(Inst);
+          Inst->moveBefore(DispTerm);
+        }
+        BlocksToEraseLater.push_back(Pat.DispatchBBs[D]);
+      }
+
+      // Materialize normalized TakeLeftConds[L..MaxD] inside DispM.
+      IRBuilder<> DB(DispTerm);
+      SmallVector<Value *, 16> LocalTL(MaxD - L + 1, nullptr);
+      for (unsigned D = L; D <= MaxD; ++D) {
+        Value *Raw = Pat.TakeLeftRawCond[D];
+        if (Pat.TakeLeftOnTrue[D]) {
+          LocalTL[D - L] = Raw;
+        } else {
+          Value *U = Raw;
+          if (DDGB2BMelder::stripNotCondition(U))
+            LocalTL[D - L] = U;
+          else
+            LocalTL[D - L] = trackPred(DB.CreateNot(Raw, "mw.not"));
+        }
+      }
+      SmallVector<Value *, 16> LocalPref(MaxD - L + 1, nullptr);
+      if (!Pat.IsMonotonicLadder) {
+        for (unsigned D = L; D <= MaxD; ++D) {
+          unsigned Off = D - L;
+          LocalPref[Off] =
+              (Off == 0)
+                  ? LocalTL[0]
+                  : trackPred(DB.CreateOr(LocalPref[Off - 1], LocalTL[Off],
+                                          "mw.cl.or"));
+        }
+      }
+
+      if (R < N - 1)
+        GroupBranchCond[M] =
+            Pat.IsMonotonicLadder ? LocalTL[R - L] : LocalPref[R - L];
+
+      // Merge arms L .. R left-to-right.
+      Cluster Cur = ArmClusters[L];
+      for (unsigned J = L + 1; J <= R; ++J) {
+        Value *StepCond = Pat.IsMonotonicLadder ? LocalTL[(J - 1) - L]
+                                                : LocalPref[(J - 1) - L];
+        SmallVector<BasicBlock *, 16> OtherRoots;
+        for (unsigned U = J + 1; U <= R; ++U)
+          OtherRoots.push_back(ArmClusters[U].EntryBB);
+        if (R + 1 < N) {
+          BasicBlock *NextRest =
+              (R + 1 < Pat.DispatchBBs.size()) ? Pat.DispatchBBs[R + 1]
+                                               : ArmClusters[N - 1].EntryBB;
+          OtherRoots.push_back(NextRest);
+        }
+        double StepGain = 0.0;
+        std::string OpKind;
+        bool OK = mergeClusterPairUnified(
+            Cur, ArmClusters[J], DispM, Pat.JoinBB, StepCond, OtherRoots, WInfo,
+            Pat, DT, PDT, LI, TTI, AA, Profile, HashFn, IsSandbox,
+            BlocksToEraseLater, StepGain, OpKind);
+        if (!OK)
+          return false;
+      }
+      FinalClusters.push_back(std::move(Cur));
+    }
+
+    // Wire sequential dispatch chain across GroupDispBB[0..K-1] and register
+    // exact per-block & per-branch profile counts.
+    for (unsigned M = 0; M < K; ++M) {
+      const auto &G = Groups[M];
+      BasicBlock *DispM = GroupDispBB[M];
+      if (!DispM)
+        continue; // Last singleton arm [N-1..N-1], jumped to by DispM[M-1]
+      if (DispM->getTerminator())
+        DispM->getTerminator()->eraseFromParent();
+
+      if (G.End == N - 1) {
+        // Last group (merged [L..N-1]): unconditional jump to cluster entry.
+        BranchInst::Create(FinalClusters[M].EntryBB, DispM);
+        if (HasProf) {
+          Profile->setBBCount(DispM, WInfo.computeSuffixWaves(Pat, G.Start));
+          Profile->clearBranchProf(DispM);
+        }
+      } else {
+        BasicBlock *NextTarget =
+            GroupDispBB[M + 1] ? GroupDispBB[M + 1] : FinalClusters[M + 1].EntryBB;
+        // If the next group is a singleton stub [N-1..N-1], update JoinBB PHI
+        // incoming from Pat.Arms[N-1].ParentDispatchBB to DispM.
+        if (!GroupDispBB[M + 1] && FinalClusters[M + 1].IsStub) {
+          BasicBlock *OldParent = Pat.Arms[N - 1].ParentDispatchBB;
+          if (OldParent && OldParent != DispM) {
+            for (PHINode &PN : Pat.JoinBB->phis()) {
+              int Idx = PN.getBasicBlockIndex(OldParent);
+              if (Idx >= 0)
+                PN.setIncomingBlock(Idx, DispM);
+            }
+          }
+        }
+        BasicBlock *TrueT = FinalClusters[M].EntryBB;
+        BasicBlock *FalseT = NextTarget;
+        Value *BrCond = GroupBranchCond[M];
+        if (G.Start == G.End && !Pat.TakeLeftOnTrue[G.Start])
+          std::swap(TrueT, FalseT);
+        DDGB2BMelder::createCleanCondBranch(BrCond, TrueT, FalseT, DispM);
+
+        if (HasProf) {
+          double NTotal = WInfo.computeSuffixWaves(Pat, G.Start);
+          double NL = WInfo.computeRangeWaves(G.Start, G.End);
+          double NR = WInfo.computeSuffixWaves(Pat, G.End + 1);
+          double Both = std::min({NL, NR, std::max(0.0, NL + NR - NTotal)});
+          double OnlyT = std::max(0.0, NL - Both);
+          double OnlyF = std::max(0.0, NR - Both);
+          if (auto *Br = dyn_cast<BranchInst>(DispM->getTerminator())) {
+            if (Br->isConditional() && Br->getSuccessor(0) == NextTarget)
+              std::swap(OnlyT, OnlyF);
+          }
+          Profile->setBBCount(DispM, NTotal);
+          Profile->setBranchProf(DispM, OnlyT, OnlyF, Both);
+        }
+      }
+    }
+  }
+
+  // Fold any trivial 1-incoming PHIs in JoinBB.
+  SmallVector<PHINode *, 8> SinglePhis;
+  for (PHINode &PN : Pat.JoinBB->phis())
+    if (PN.getNumIncomingValues() == 1)
+      SinglePhis.push_back(&PN);
+  for (PHINode *PN : SinglePhis) {
+    PN->replaceAllUsesWith(PN->getIncomingValue(0));
+    PN->eraseFromParent();
+  }
+
+  // Erase dead merged leaf blocks and hoisted intermediate dispatch blocks.
+  SmallPtrSet<BasicBlock *, 32> Erased;
+  for (BasicBlock *DeadBB : BlocksToEraseLater) {
+    if (!DeadBB || !Erased.insert(DeadBB).second)
+      continue;
+    if (DeadBB->getTerminator())
+      DeadBB->getTerminator()->eraseFromParent();
+    while (!DeadBB->empty()) {
+      Instruction &I = DeadBB->back();
+      if (!I.use_empty())
+        I.replaceAllUsesWith(UndefValue::get(I.getType()));
+      I.eraseFromParent();
+    }
+    DeadBB->eraseFromParent();
+  }
+
+  // Dead-predicate DCE.
+  bool ErasedPred = true;
+  while (ErasedPred) {
+    ErasedPred = false;
+    for (int I = static_cast<int>(SynthesizedPredInsts.size()) - 1; I >= 0;
+         --I) {
+      Instruction *PI = SynthesizedPredInsts[I];
+      if (!PI || !PI->getParent())
+        continue;
+      if (PI->use_empty()) {
+        PI->eraseFromParent();
+        SynthesizedPredInsts[I] = nullptr;
+        ErasedPred = true;
+      }
+    }
+  }
+
+  DT.recalculate(*F);
+  PDT.recalculate(*F);
+  LI.releaseMemory();
+  LI.analyze(DT);
+  assert(!verifyFunction(*F, &errs()) &&
+         "MultiWayMelder::applyIntervalGrouping generated invalid LLVM IR!");
+  return true;
+}
+
+bool MultiWayMelder::evaluateOpaqueTailAt(
+    BasicBlock *BB, const DominatorTree &DT, const LoopInfo &LI,
+    const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
+    AAResults *AA, bool ForceMerging, DARMProfileInfo *Profile, double &OutGain,
+    StringRef OrigFnName) {
+  OutGain = 0.0;
+  if (MultiWayMode == MultiWayOrderMode::Off || !BB)
+    return false;
+  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI);
+  StringRef HashFn =
+      OrigFnName.empty() ? BB->getParent()->getName() : OrigFnName;
+  Melder.setSilentDryRun(true, HashFn);
+  Melder.setProfile(Profile);
+  SmallPtrSet<BasicBlock *, 32> DummyTouched, DummyVisited;
+  return tryMeldOpaqueTailElseIfPair(BB, Melder, DT, LI, GPUDA, ForceMerging,
+                                     DummyTouched, DummyVisited, Profile,
+                                     /*DryRun=*/true, &OutGain,
+                                     /*SilentLog=*/true);
+}
+
+bool MultiWayMelder::applyOpaqueTailAt(
+    BasicBlock *BB, DominatorTree &DT, PostDominatorTree &PDT, LoopInfo &LI,
+    const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
+    AAResults *AA, bool ForceMerging, DARMProfileInfo *Profile, bool IsSandbox,
+    StringRef OrigFnName) {
+  if (MultiWayMode == MultiWayOrderMode::Off || !BB)
+    return false;
+  Function &F = *BB->getParent();
+  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI);
+  StringRef HashFn = OrigFnName.empty() ? F.getName() : OrigFnName;
+  if (IsSandbox)
+    Melder.setSilentDryRun(true, HashFn);
+  Melder.setProfile(Profile);
+  SmallPtrSet<BasicBlock *, 32> DummyTouched, DummyVisited;
+  bool Changed = tryMeldOpaqueTailElseIfPair(
+      BB, Melder, DT, LI, GPUDA, ForceMerging, DummyTouched, DummyVisited,
+      Profile, /*DryRun=*/false, nullptr, /*SilentLog=*/IsSandbox);
+  if (Changed) {
+    DT.recalculate(F);
+    PDT.recalculate(F);
+    LI.releaseMemory();
+    LI.analyze(DT);
+    assert(!verifyFunction(F, &errs()) &&
+           "MultiWayMelder::applyOpaqueTailAt generated invalid LLVM IR!");
+  }
+  return Changed;
+}
+
+bool MultiWayMelder::evaluateGreedyFallbackAt(
     BasicBlock *BB, DominatorTree &DT, PostDominatorTree &PDT, LoopInfo &LI,
     const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
     AAResults *AA, bool ForceMerging, DARMProfileInfo *Profile, double &OutGain,
@@ -3373,36 +4604,25 @@ bool MultiWayMelder::evaluateAt(
   Melder.setProfile(Profile);
 
   MultiWayPattern Pat;
-  if (recognizeSwitch(BB, PDT, Pat) || recognizeLadder(BB, PDT, Pat)) {
-    SmallPtrSet<BasicBlock *, 32> UnusedErased;
-    int CachedHotPeak = -1;
-    double BestEval = 0.0;
-    SmallVector<std::pair<unsigned, unsigned>, 16> WinPairs;
-    bool OK = meldMultiWayPattern(
-        Pat, Melder, DT, LI, TTI, GPUDA, ForceMerging, &CachedHotPeak,
-        UnusedErased, Profile, /*SandboxMode=*/false, /*ReplayPairs=*/nullptr,
-        &BestEval, &WinPairs, /*PlanOnly=*/true, /*SilentLog=*/true, HashFn);
-    if (!OK)
-      return false;
-    OutGain = BestEval;
-    if (OutWinPairs)
-      OutWinPairs->assign(WinPairs.begin(), WinPairs.end());
-    return true;
-  }
-
-  SmallPtrSet<BasicBlock *, 32> DummyTouched, DummyVisited;
-  double ElseIfGain = 0.0;
-  if (tryMeldOpaqueTailElseIfPair(BB, Melder, DT, LI, GPUDA, ForceMerging,
-                                  DummyTouched, DummyVisited, Profile,
-                                  /*DryRun=*/true, &ElseIfGain,
-                                  /*SilentLog=*/true)) {
-    OutGain = ElseIfGain;
-    return true;
-  }
-  return false;
+  if (!recognizeSwitch(BB, PDT, Pat) && !recognizeLadder(BB, PDT, Pat))
+    return false;
+  SmallPtrSet<BasicBlock *, 32> UnusedErased;
+  int CachedHotPeak = -1;
+  double BestEval = 0.0;
+  SmallVector<std::pair<unsigned, unsigned>, 16> WinPairs;
+  bool OK = meldMultiWayPattern(
+      Pat, Melder, DT, LI, TTI, GPUDA, ForceMerging, &CachedHotPeak,
+      UnusedErased, Profile, /*SandboxMode=*/false, /*ReplayPairs=*/nullptr,
+      &BestEval, &WinPairs, /*PlanOnly=*/true, /*SilentLog=*/true, HashFn);
+  if (!OK)
+    return false;
+  OutGain = BestEval;
+  if (OutWinPairs)
+    OutWinPairs->assign(WinPairs.begin(), WinPairs.end());
+  return true;
 }
 
-bool MultiWayMelder::applyAt(
+bool MultiWayMelder::applyGreedyFallbackAt(
     BasicBlock *BB, DominatorTree &DT, PostDominatorTree &PDT, LoopInfo &LI,
     const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
     AAResults *AA, bool ForceMerging, DARMProfileInfo *Profile,
@@ -3418,31 +4638,24 @@ bool MultiWayMelder::applyAt(
     Melder.setSilentDryRun(true, HashFn);
   Melder.setProfile(Profile);
 
-  bool Changed = false;
   MultiWayPattern Pat;
-  if (recognizeSwitch(BB, PDT, Pat) || recognizeLadder(BB, PDT, Pat)) {
-    SmallPtrSet<BasicBlock *, 32> ErasedBBs;
-    int CachedHotPeak = -1;
-    const SmallVectorImpl<std::pair<unsigned, unsigned>> *UseReplay =
-        (ReplayPairs && !ReplayPairs->empty()) ? ReplayPairs : nullptr;
-    Changed = meldMultiWayPattern(
-        Pat, Melder, DT, LI, TTI, GPUDA, ForceMerging, &CachedHotPeak,
-        ErasedBBs, Profile, /*SandboxMode=*/false, UseReplay, nullptr, nullptr,
-        /*PlanOnly=*/false, /*SilentLog=*/IsSandbox, HashFn);
-  } else {
-    SmallPtrSet<BasicBlock *, 32> DummyTouched, DummyVisited;
-    Changed = tryMeldOpaqueTailElseIfPair(
-        BB, Melder, DT, LI, GPUDA, ForceMerging, DummyTouched, DummyVisited,
-        Profile, /*DryRun=*/false, nullptr, /*SilentLog=*/IsSandbox);
-  }
-
+  if (!recognizeSwitch(BB, PDT, Pat) && !recognizeLadder(BB, PDT, Pat))
+    return false;
+  SmallPtrSet<BasicBlock *, 32> ErasedBBs;
+  int CachedHotPeak = -1;
+  const SmallVectorImpl<std::pair<unsigned, unsigned>> *UseReplay =
+      (ReplayPairs && !ReplayPairs->empty()) ? ReplayPairs : nullptr;
+  bool Changed = meldMultiWayPattern(
+      Pat, Melder, DT, LI, TTI, GPUDA, ForceMerging, &CachedHotPeak, ErasedBBs,
+      Profile, /*SandboxMode=*/false, UseReplay, nullptr, nullptr,
+      /*PlanOnly=*/false, /*SilentLog=*/IsSandbox, HashFn);
   if (Changed) {
     DT.recalculate(F);
     PDT.recalculate(F);
     LI.releaseMemory();
     LI.analyze(DT);
     assert(!verifyFunction(F, &errs()) &&
-           "MultiWayMelder::applyAt generated invalid LLVM IR!");
+           "MultiWayMelder::applyGreedyFallbackAt generated invalid LLVM IR!");
   }
   return Changed;
 }
