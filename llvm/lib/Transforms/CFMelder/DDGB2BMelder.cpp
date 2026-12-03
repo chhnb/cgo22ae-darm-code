@@ -1355,7 +1355,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
                                     Value *DivergentCond,
                                     BasicBlock *ExplicitMergeBB,
                                     unsigned NestedDepthL,
-                                    unsigned NestedDepthR) {
+                                    unsigned NestedDepthR,
+                                    bool AllowUnprofitablePlan) {
   B2BPlan Plan;
   Plan.LeftBB = LeftBB;
   Plan.RightBB = RightBB;
@@ -1406,7 +1407,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     Plan.Cost.IsCanonicalDiamond = false;
     Plan.Cost.NMergedCount = 0.0;
     Plan.Cost.OuterBranchCredit = 0.0;
-    if (!Plan.IsCanonicalDiamond) {
+    if (!Plan.IsCanonicalDiamond || AllowUnprofitablePlan) {
       // Non-canonical caller (e.g. R2R/MultiWay region) may still emit this
       // dead block pair if other blocks in the region are hot; build a valid
       // O(|L|+|R|) 0-merge guarded segment plan with zero ILP calls.
@@ -1441,7 +1442,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   // 2) Admissible O(|L|+|R|) upper-bound prune for canonical diamonds:
   //    If the provable upper bound on NetGain cannot be profitable, skip
   //    DDG construction, Stage-1 instance building, and HiGHS/LagFlow ILP.
-  if (Plan.IsCanonicalDiamond) {
+  if (Plan.IsCanonicalDiamond && !AllowUnprofitablePlan) {
     double PairUB = estimateBlockPairNetGainUpperBound(
         LeftBB, RightBB, PairC, /*IsCanonicalDiamond=*/true, Plan.MergeBB,
         OuterBrCredit);
@@ -3879,6 +3880,28 @@ bool DDGB2BMelder::emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
           HasL ? BasicBlock::Create(Ctx, "mw.then", F, SegJoin) : SegJoin;
       BasicBlock *ElseBB =
           HasR ? BasicBlock::Create(Ctx, "mw.else", F, SegJoin) : SegJoin;
+      if (Profile && Profile->hasProfile()) {
+        Profile->recordMergedBlock(SegJoin, Plan.LeftBB, Plan.RightBB,
+                                   Plan.Cost.NMergedCount);
+        if (HasL)
+          Profile->copyBBProfile(ThenBB, Plan.LeftBB);
+        if (HasR)
+          Profile->copyBBProfile(ElseBB, Plan.RightBB);
+        double NL = Profile->getBBCount(Plan.LeftBB, 0.0);
+        double NR = Profile->getBBCount(Plan.RightBB, 0.0);
+        double NM = Plan.Cost.NMergedCount;
+        double Both = std::max(0.0, NL + NR - NM);
+        double OnlyL = std::max(0.0, NL - Both);
+        double OnlyR = std::max(0.0, NR - Both);
+        if (HasL && HasR)
+          Profile->setBranchProf(CurBB, OnlyL, OnlyR, Both);
+        else if (HasL)
+          Profile->setBranchProf(CurBB, OnlyL, std::max(0.0, NM - NL),
+                                 std::min(NL, std::max(0.0, NM - NL)));
+        else if (HasR)
+          Profile->setBranchProf(CurBB, std::max(0.0, NM - NR), OnlyR,
+                                 std::min(NR, std::max(0.0, NM - NR)));
+      }
 
       createCleanCondBranch(Cond, ThenBB, ElseBB, CurBB);
 

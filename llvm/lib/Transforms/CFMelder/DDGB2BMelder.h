@@ -214,7 +214,8 @@ public:
                         BasicBlock *DivergentBB, Value *DivergentCond,
                         BasicBlock *ExplicitMergeBB = nullptr,
                         unsigned NestedDepthL = 0,
-                        unsigned NestedDepthR = 0);
+                        unsigned NestedDepthR = 0,
+                        bool AllowUnprofitablePlan = false);
 
   /// Fast mathematically admissible upper bound on B2B `DivBenefit` for exact
   /// branch-and-bound pruning during B2R Match-block enumeration (never prunes

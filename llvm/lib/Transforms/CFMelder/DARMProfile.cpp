@@ -509,4 +509,44 @@ void DARMProfileInfo::copyBBProfile(const BasicBlock *Dst,
     BranchCounts[Dst] = BrIt->second;
     watchBB(Dst);
   }
+  SmallVector<std::pair<const BasicBlock *, double>, 16> NewJoints;
+  for (const auto &JE : JointCounts) {
+    if (JE.first.first == Src || JE.first.second == Src) {
+      const BasicBlock *Other =
+          (JE.first.first == Src) ? JE.first.second : JE.first.first;
+      if (Other != Dst && !JointCounts.count(canonPair(Dst, Other)))
+        NewJoints.push_back({Other, JE.second});
+    }
+  }
+  for (const auto &NJ : NewJoints) {
+    JointCounts[canonPair(Dst, NJ.first)] = NJ.second;
+    watchBB(Dst);
+  }
+}
+
+void DARMProfileInfo::setBranchProf(const BasicBlock *DivBB, double OnlyT,
+                                    double OnlyF, double Both) {
+  if (!Loaded || !DivBB)
+    return;
+  DARMBranchProf BP;
+  BP.OnlyT = std::max(0.0, OnlyT);
+  BP.OnlyF = std::max(0.0, OnlyF);
+  BP.Both = std::max(0.0, Both);
+  BranchCounts[DivBB] = BP;
+  watchBB(DivBB);
+}
+
+void DARMProfileInfo::clearBranchProf(const BasicBlock *DivBB) {
+  if (!Loaded || !DivBB)
+    return;
+  BranchCounts.erase(DivBB);
+}
+
+void DARMProfileInfo::setJointCount(const BasicBlock *L, const BasicBlock *R,
+                                    double Joint) {
+  if (!Loaded || !L || !R || L == R)
+    return;
+  JointCounts[canonPair(L, R)] = std::max(0.0, Joint);
+  watchBB(L);
+  watchBB(R);
 }

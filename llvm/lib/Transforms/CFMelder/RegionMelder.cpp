@@ -508,6 +508,17 @@ void RegionMelder::splitExitTerminators(Instruction *LeftTerm,
   BasicBlock *NewBbRightBr =
       BasicBlock::Create(MA.getParentFunction()->getContext(),
                          "merged.branch.split", MA.getParentFunction());
+  if (Profile && Profile->hasProfile()) {
+    Profile->copyBBProfile(NewBbLeftBr, LeftTerm->getParent());
+    Profile->copyBBProfile(NewBbRightBr, RightTerm->getParent());
+    BasicBlock *MP = MergedTerm->getParent();
+    double NL = Profile->getBBCount(LeftTerm->getParent(), 0.0);
+    double NR = Profile->getBBCount(RightTerm->getParent(), 0.0);
+    double NM = Profile->getBBCount(MP, std::max(NL, NR));
+    double Both = std::max(0.0, NL + NR - NM);
+    Profile->setBranchProf(MP, std::max(0.0, NL - Both),
+                           std::max(0.0, NR - Both), Both);
+  }
 
   Instruction *NewLeftTerm = LeftTerm->clone();
   Instruction *NewRightTerm = RightTerm->clone();
@@ -1479,7 +1490,7 @@ bool RegionMelder::merge(unsigned Index) {
     // replicate the region
     RegionReplicator RR(MA, ExpandingLeft);
     Region *ReplicatedR =
-        RR.replicate(ExpandedBlock, MatchedBlock, RToReplicate);
+        RR.replicate(ExpandedBlock, MatchedBlock, RToReplicate, Profile);
     PredicatedRMWInsts = RR.getPredicatedRMWInsts();
 
     // prepare for melding
@@ -1731,6 +1742,25 @@ void RegionMelder::runUnpredicationPass() {
           BasicBlock *TailBlock =
               SplitBlock(Split2, NextR.getEnd()->getNextNode(), nullptr,
                          nullptr, nullptr, "predication.tail");
+          if (Profile && Profile->hasProfile()) {
+            // TailBlock inherits BB's original terminator & count
+            Profile->copyBBProfile(TailBlock, BB);
+            double NBB = Profile->getBBCount(BB, 0.0);
+            DARMBranchProf DivBP;
+            double NL = NBB, NR = NBB, NBoth = NBB;
+            if (Profile->getBranchProf(MA.getDivergentBlock(), DivBP)) {
+              double Tot = DivBP.total();
+              if (Tot > 0.0) {
+                NL = NBB * (DivBP.nL() / Tot);
+                NR = NBB * (DivBP.nR() / Tot);
+                NBoth = NBB * (DivBP.Both / Tot);
+              }
+            }
+            Profile->setBBCount(Split1, Range.splitToTrue() ? NL : NR);
+            Profile->setBBCount(Split2, Range.splitToTrue() ? NR : NL);
+            Profile->setBranchProf(BB, std::max(0.0, NL - NBoth),
+                                   std::max(0.0, NR - NBoth), NBoth);
+          }
 
           Instruction *OldBr = BB->getTerminator();
           BasicBlock *TrueT = Range.splitToTrue() ? Split1 : Split2;
@@ -1788,6 +1818,26 @@ void RegionMelder::runUnpredicationPass() {
     BasicBlock *TailBlock =
         SplitBlock(SplitBb, Range.getEnd()->getNextNode(), nullptr, nullptr,
                    nullptr, "predication.tail");
+    if (Profile && Profile->hasProfile()) {
+      Profile->copyBBProfile(TailBlock, BB);
+      double NBB = Profile->getBBCount(BB, 0.0);
+      DARMBranchProf DivBP;
+      double NSide = NBB;
+      if (Profile->getBranchProf(MA.getDivergentBlock(), DivBP)) {
+        double Tot = DivBP.total();
+        if (Tot > 0.0)
+          NSide = NBB * ((Range.splitToTrue() ? DivBP.nL() : DivBP.nR()) / Tot);
+      }
+      Profile->setBBCount(SplitBb, NSide);
+      double NSkip = std::max(0.0, NBB - NSide);
+      double Both = std::min(NSide, NSkip);
+      if (Range.splitToTrue())
+        Profile->setBranchProf(BB, std::max(0.0, NSide - Both),
+                               std::max(0.0, NSkip - Both), Both);
+      else
+        Profile->setBranchProf(BB, std::max(0.0, NSkip - Both),
+                               std::max(0.0, NSide - Both), Both);
+    }
     // now only execute the splitBlock conditionally
     Instruction *OldBr = BB->getTerminator();
     BasicBlock *TrueTarget = nullptr;
@@ -1870,6 +1920,8 @@ BasicBlock *RegionMelder::simplifyRegion(BasicBlock *Exit, BasicBlock *Entry) {
   Function *ParentFunc = MA.getParentFunction();
   BasicBlock *NewExit = BasicBlock::Create(ParentFunc->getContext(), "new.exit",
                                            ParentFunc, Exit);
+  if (Profile && Profile->hasProfile())
+    Profile->setBBCount(NewExit, Profile->getBBCount(Entry, 0.0));
   // add a jump from new exit to old exit
   BranchInst::Create(Exit, NewExit);
   Region *MergedR = MA.getRI()->getRegionFor(Entry);
@@ -1933,6 +1985,13 @@ void RegionMelder::mergeOutsideDefsAtEntry() {
     BasicBlock *UnifyBB =
         BasicBlock::Create(MA.getParentFunction()->getContext(), "unify.bb",
                            MA.getParentFunction(), EntryBlockL);
+    if (Profile && Profile->hasProfile()) {
+      DARMPairCounts UC = Profile->getPairCounts(
+          MA.getDivergentBlock(), EntryBlockL, EntryBlockR, /*IsB2B=*/false);
+      Profile->recordMergedBlock(UnifyBB, EntryBlockL, EntryBlockR, UC.NMerged);
+      Profile->setBranchProf(UnifyBB, std::max(0.0, UC.NL - UC.NBoth),
+                             std::max(0.0, UC.NR - UC.NBoth), UC.NBoth);
+    }
     BranchInst::Create(UnifyBB, UnifyBB, MA.getDivergentCondition(), UnifyBB);
 
     for (auto &PHI : EntryBlockL->phis()) {

@@ -172,6 +172,13 @@ public:
   void setBBCount(const BasicBlock *BB, double Count);
   void copyBBProfile(const BasicBlock *Dst, const BasicBlock *Src);
 
+  /// Set or clear branch divergence counts for a newly emitted or rewritten
+  /// dispatch/guard terminator block (e.g. mw.disp, EntryBB, predication split).
+  void setBranchProf(const BasicBlock *DivBB, double OnlyT, double OnlyF,
+                     double Both);
+  void clearBranchProf(const BasicBlock *DivBB);
+  void setJointCount(const BasicBlock *L, const BasicBlock *R, double Joint);
+
   /// Diagnostic summary sizes.
   size_t numBBs() const { return BBCounts.size(); }
   size_t numBranches() const { return BranchCounts.size(); }
