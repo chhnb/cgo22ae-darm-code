@@ -32,7 +32,7 @@ extern cl::opt<bool> DumpB2BPlan;
 /// Detailed breakdown of GPU NetGain for a B2B merge plan.
 /// All quantities are normalized to 1.0 = one 32-bit VALU throughput unit.
 struct B2BCostBreakdown {
-  double DivBenefit = 0.0;      // Saved divergent execution + coalescing bonus
+  double DivBenefit = 0.0;      // Saved divergent execution (measured ISA W)
   double SelectCost = 0.0;      // Cost of v_cndmask / select instructions added
   double SplitCostDelta = 0.0;  // Net CFG split cost vs original 1x 2-way split
   double SpecCost = 0.0;        // Resource cost of speculated pure I-G insts
@@ -354,7 +354,6 @@ private:
   mutable const Function *CachedHotLoopFunc = nullptr;
 
   int getCachedHotLoopPeakVGPR(Function &F) const;
-  double getCoalescingBonus(const Instruction *L, const Instruction *R) const;
   bool canSafelySpeculate(const Instruction *I) const;
 };
 

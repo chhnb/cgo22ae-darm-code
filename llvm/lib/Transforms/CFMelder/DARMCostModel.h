@@ -97,13 +97,137 @@ struct SelectSigmaTable {
   }
 };
 
+/// Per-target empirical instruction weight table W (machine instruction count
+/// per wavefront execution, 1:1 aligned with rocprof TOTAL_INSTS and the
+/// measured SelectSigmaTable / kappa constants).
+///
+/// AMDGPU (gfx906) values are derived directly from hardware instruction
+/// expansion via `experiments/w_microbench/measure_gfx906_w.py`
+/// (ROCm 6.3.4 `opt -O3 + llc -O3 -mcpu=gfx906` + `ocml.bc`, 418 straight-line
+/// & divergent-branch kernel pairs; raw results in
+/// `experiments/w_microbench/gfx906_w_results.json`).
+///
+/// Key measurement notes:
+///   - Uniform SALU/SMEM instructions execute once per wavefront and increment
+///     rocprof TOTAL_INSTS by 1 (identical to VALU/VMEM), so no uniform 0.2x
+///     discount is applied.
+///   - No CoalesceBonus: memory-transaction coalescing is not an instruction
+///     count; the saved load/store instruction is already counted by W.
+///   - Instructions with internal branches/loops (i64 div/rem, frem, OCML
+///     sin/cos/pow/pown, system-scope global atomicrmw max) use their measured
+///     static ISA count as an approximation (documented in KNOWN_ISSUES.md).
+///   - Context folding: constant-offset GEPs feeding only load/store/atomic
+///     pointer operands fold to 0; fneg/fabs feeding only FP arithmetic/compare
+///     instructions supporting AMDGPU source modifiers fold to 0.
+///
+/// NVPTX values preserve the pre-v4.1 heuristic and are explicitly marked
+/// UNMEASURED on NVPTX hardware.
+struct InstWeightTable {
+  // Load / store (non-scratch per <=128-bit op; scratch per 32-bit word)
+  double MemOpGlobalFlatLDSConst = 1.0;
+  double MemOpScratchPer32b = 1.0;
+
+  // Atomics (LDS & native global ops; system-scope global max/min CAS loop)
+  double AtomicNative = 1.0;
+  double AtomicGlobalSysMax32 = 11.0;
+  double AtomicGlobalSysMax64 = 14.0;
+
+  // Integer ALU
+  double IntAlu32 = 1.0;
+  double IntAlu64 = 2.0;
+  double IntShift64 = 1.0; // native v_lshlrev/lshrrev/ashrrev_b64
+  double IntMul32 = 1.0;   // v_mul_lo_u32
+  double IntMul64 = 4.0;   // v_mad_u64_u32 + 2*v_mul_lo_u32 + v_add3_u32
+  double IntUDiv32 = 19.0;
+  double IntSDiv32 = 28.0;
+  double IntURem32 = 17.0;
+  double IntSRem32 = 25.0;
+  double IntUDiv64 = 123.0;
+  double IntSDiv64 = 138.0;
+  double IntURem64 = 120.0;
+  double IntSRem64 = 134.0;
+
+  // Floating-point ALU & div/rem
+  double FPAlu = 1.0; // f16/f32/f64 add/sub/mul/standalone-fneg
+  double FPDiv16 = 4.0;
+  double FPDiv32 = 11.0;
+  double FPDiv64 = 11.0;
+  double FPRem32 = 59.0; // OCML fmod_f32
+  double FPRem64 = 72.0; // OCML fmod_f64
+
+  // Compare
+  double Cmp = 1.0;
+
+  // Casts
+  double ZExtSExt = 1.0;
+  double TruncToI1 = 2.0; // v_and_b32 + v_cmp_eq_u32
+  double TruncOther = 0.0;
+  double FPToInt32 = 1.0;
+  double FP32ToInt64 = 13.0;
+  double FP64ToInt64 = 9.0;
+  double Int32ToFP = 1.0;
+  double Int64ToFP32 = 12.0;
+  double Int64ToFP64 = 4.0;
+  double FPExtTrunc = 1.0;
+  double ZeroCostCast = 0.0; // bitcast, ptrtoint, inttoptr
+  double AscScratchToFlat = 1.0;
+  double AscFlatToLDSOrScratch = 2.0;
+
+  // GEP
+  double GepConstFolded = 0.0;
+  double GepConst32 = 1.0;
+  double GepConst64 = 2.0;
+  double GepVar32 = 1.0;
+  double GepVar64 = 3.0;
+  double GepVarConstAS = 4.0;
+
+  // Intrinsics & OCML device math
+  double Fma = 1.0;
+  double FabsStandalone = 1.0;
+  double Copysign = 2.0;
+  double MinMaxNNan = 1.0;
+  double MinMaxIEEE = 3.0;
+  double SqrtIntr32 = 18.0;
+  double SqrtOCML32 = 20.0;
+  double Sqrt64 = 23.0;
+  double Exp2F32 = 9.0;
+  double Exp2F64 = 52.0;
+  double Log2F32 = 9.0;
+  double Log2F64 = 96.0;
+  double ExpF32 = 17.0;
+  double ExpF64 = 54.0;
+  double LogF32 = 17.0;
+  double LogF64 = 105.0;
+  double SinF32 = 138.0;
+  double SinF64 = 180.0;
+  double CosF32 = 136.0;
+  double CosF64 = 180.0;
+  double PownF32 = 166.0;
+  double PownF64 = 230.0;
+  double PowF32 = 178.0;
+  double PowF64 = 257.0;
+  double GenericIntrinsic = 1.0;
+  double GenericCall = 10.0;
+
+  bool UseLegacyNVPTX = false;
+
+  static InstWeightTable forGFX906() { return InstWeightTable{}; }
+
+  // NVPTX: unmeasured legacy fallback.
+  static InstWeightTable forNVPTXLegacy() {
+    InstWeightTable T;
+    T.UseLegacyNVPTX = true;
+    return T;
+  }
+};
+
 /// Unified IR-level cost terms shared across all three optimization layers
 /// (Stage-1 ILP, Stage-2 B2B, and Region-level B2B/R2R/B2R).
 ///
 /// Every term is priced in normalized 32-bit VALU units (1.0 = one 32-bit
 /// VALU / v_cndmask_b32 on gfx906) and derived from hardware instruction
 /// lowering measurements (`experiments/sigma_microbench/`):
-///   - MergedBenefit:          sum of merged instruction benefits + coalescing
+///   - MergedBenefit:          sum of merged instruction weights W (measured ISA)
 ///   - SelectCost:             sum of sigma(A, B) for data, exit-PHI, & branch
 ///                             selects (r2r.cond.sel / B2R ExtraCondBr / RMW)
 ///   - GuardSegmentCost:       kappa1 * Num1Way + kappa2 * Num2Way (including
@@ -155,8 +279,7 @@ struct DARMCostModel {
   unsigned PureFlatMaxSelects = 8;      // Max non-trivial PHI selects per flattened pure branch
   double PureFlatBranchBenefit = 8.0;   // EXEC-mask + branch elimination benefit for pure flattening
 
-  // --- Coalescing & solver structural knobs ---
-  double CoalesceBonusWeight = 3.0;     // Bonus for merging memory ops on same underlying object
+  // --- Solver structural knobs ---
   unsigned MaxBranchSplitsPerBlock = 16;// Max guarded branch segments HMAX per B2B merge
   bool EnableBranchCoalescing = true;   // Coalesce legally reorderable fragmented BRANCH segments
   unsigned LagrangianMaxIters = 50;     // Max Polyak subgradient iterations in LagFlow solver
@@ -201,6 +324,14 @@ struct DARMCostModel {
   /// derived gfx906 table on AMDGPU and the unmeasured legacy fallback on NVPTX.
   double getSelectCost(const Value *A, const Value *B, const DataLayout &DL,
                        bool IsNVPTX = false) const;
+
+  /// Single canonical instruction weight W(I) shared by Stage-1 ILP, Stage-2
+  /// B2B, pure-diamond flattening, MultiWay hoisting, and upper-bound pruning.
+  /// Measured in gfx906 machine instruction counts via
+  /// `experiments/w_microbench/measure_gfx906_w.py` (unmeasured legacy fallback
+  /// on NVPTX).
+  double getInstructionWeight(const Instruction *I, const DataLayout &DL,
+                              bool IsNVPTX = false) const;
 
   /// Helper: returns true iff 32-bit word W can be encoded directly as an
   /// AMDGPU inline constant operand in v_cndmask_b32 (int [-16, 64] or IEEE-754

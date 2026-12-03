@@ -818,148 +818,10 @@ bool DDGB2BMelder::isCanonicalDiamond(BasicBlock *DivergentBB,
 double DDGB2BMelder::getInstructionBenefit(const Instruction *I) const {
   if (!I || isa<PHINode>(I) || I->isTerminator())
     return 0.0;
-
-  const DataLayout &DL = I->getModule()->getDataLayout();
-  double W = 1.0;
-
-  if (auto *LI = dyn_cast<LoadInst>(I)) {
-    unsigned AS = LI->getPointerAddressSpace();
-    if (AS == 1 || AS == 0)
-      W = 10.0; // Global / Flat VMEM
-    else if (AS == 5)
-      W = 6.0; // Private / Scratch
-    else if (AS == 3)
-      W = 5.0; // LDS
-    else if (AS == 4)
-      W = 2.0; // Constant / SMEM
-    else
-      W = 8.0;
-  } else if (auto *SI = dyn_cast<StoreInst>(I)) {
-    unsigned AS = SI->getPointerAddressSpace();
-    if (AS == 1 || AS == 0)
-      W = 10.0;
-    else if (AS == 5)
-      W = 6.0;
-    else if (AS == 3)
-      W = 5.0;
-    else
-      W = 8.0;
-  } else if (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I)) {
-    W = 12.0;
-  } else if (auto *CI = dyn_cast<CallInst>(I)) {
-    if (auto *II = dyn_cast<IntrinsicInst>(CI)) {
-      switch (II->getIntrinsicID()) {
-      case Intrinsic::fma:
-      case Intrinsic::fmuladd:
-        W = 2.0;
-        break;
-      case Intrinsic::sqrt:
-      case Intrinsic::sin:
-      case Intrinsic::cos:
-      case Intrinsic::exp:
-      case Intrinsic::exp2:
-      case Intrinsic::log:
-      case Intrinsic::log2:
-      case Intrinsic::pow:
-      case Intrinsic::powi:
-        W = 6.0;
-        break;
-      case Intrinsic::fabs:
-      case Intrinsic::copysign:
-      case Intrinsic::minnum:
-      case Intrinsic::maxnum:
-        W = 1.0;
-        break;
-      default:
-        // Target memory intrinsics (e.g., AMDGPU image.sample / buffer.load /
-        // ds_*) execute on VMEM/TMEM/LDS units with full memory latency.
-        W = II->mayReadOrWriteMemory() ? 10.0 : 4.0;
-        break;
-      }
-    } else {
-      W = 10.0; // General function call
-    }
-  } else if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) ||
-             isa<PtrToIntInst>(I) || isa<IntToPtrInst>(I) ||
-             isa<AddrSpaceCastInst>(I)) {
-    // Address calculations / casts often fold into AMDGPU addressing modes.
-    W = 0.5;
-  } else if (isa<SelectInst>(I)) {
-    // AMDGPU v_cndmask_b32 executes at full VALU rate (1 slot per 32-bit word),
-    // even for double/i64 values (2 x v_cndmask_b32, not quarter-rate FP64).
-    W = std::max(1.0, static_cast<double>(getVGPRSlots(I->getType(), DL)));
-  } else if (I->getOpcode() == Instruction::FDiv ||
-             I->getOpcode() == Instruction::UDiv ||
-             I->getOpcode() == Instruction::SDiv ||
-             I->getOpcode() == Instruction::URem ||
-             I->getOpcode() == Instruction::SRem ||
-             I->getOpcode() == Instruction::FRem) {
-    // 64-bit FP64/i64 div/rem has no native hardware divider on AMDGPU and
-    // expands to a 20+ instruction multi-step sequence (~3x 32-bit div cost).
-    W = (getVGPRSlots(I->getType(), DL) >= 2) ? 18.0 : 6.0;
-  } else {
-    if (TTI) {
-      int TCost = TTI->getInstructionCost(I, TTI::TCK_RecipThroughput);
-      if (TCost >= 0)
-        W = std::min(8.0, std::max(0.5, static_cast<double>(TCost)));
-    }
-    if (I->getType()->isDoubleTy())
-      W = std::max(W, 4.0);
-    else if (I->getOpcode() == Instruction::Mul)
-      W = std::max(W, 1.5);
-    else if (I->getOpcode() == Instruction::FMul ||
-             I->getOpcode() == Instruction::FAdd ||
-             I->getOpcode() == Instruction::FSub)
-      W = std::max(W, 1.0);
-    else {
-      int Slots = getVGPRSlots(I->getType(), DL);
-      if (Slots > 1)
-        W = std::max(W, static_cast<double>(Slots));
-    }
-  }
-
-  // Uniform instructions execute on SALU/SMEM without SIMT serialization.
-  if (GPUDA && !FreshDivergentBBs.count(I->getParent()) &&
-      GPUDA->isUniform(*I))
-    W *= 0.2;
-
-  return W;
-}
-
-double DDGB2BMelder::getCoalescingBonus(const Instruction *L,
-                                        const Instruction *R) const {
-  const Value *PtrL = nullptr;
-  const Value *PtrR = nullptr;
-  unsigned AS = 0;
-
-  if (auto *LI1 = dyn_cast<LoadInst>(L)) {
-    auto *LI2 = dyn_cast<LoadInst>(R);
-    if (!LI2)
-      return 0.0;
-    PtrL = LI1->getPointerOperand();
-    PtrR = LI2->getPointerOperand();
-    AS = LI1->getPointerAddressSpace();
-  } else if (auto *SI1 = dyn_cast<StoreInst>(L)) {
-    auto *SI2 = dyn_cast<StoreInst>(R);
-    if (!SI2)
-      return 0.0;
-    PtrL = SI1->getPointerOperand();
-    PtrR = SI2->getPointerOperand();
-    AS = SI1->getPointerAddressSpace();
-  } else {
-    return 0.0;
-  }
-
-  // Coalescing matters most for Global (1), Flat (0), and LDS (3)
-  if (AS != 0 && AS != 1 && AS != 3)
-    return 0.0;
-
-  const Value *ObjL = getUnderlyingObject(PtrL);
-  const Value *ObjR = getUnderlyingObject(PtrR);
-  if (ObjL && ObjL == ObjR)
-    return getDARMCostModel().CoalesceBonusWeight;
-
-  return 0.0;
+  const Module *M = I->getModule();
+  const DataLayout &DL = M->getDataLayout();
+  const bool IsNVPTX = Triple(M->getTargetTriple()).isNVPTX();
+  return getDARMCostModel().getInstructionWeight(I, DL, IsNVPTX);
 }
 
 double DDGB2BMelder::getCostSelectUnit() { return getDARMCostModel().CostSelectUnit; }
@@ -1047,7 +909,6 @@ double DDGB2BMelder::estimateBlockPairBenefitUpperBound(
     BasicBlock *LeftBB, BasicBlock *RightBB) const {
   if (!LeftBB || !RightBB)
     return 0.0;
-  const DARMCostModel &CM = getDARMCostModel();
   DenseMap<unsigned, SmallVector<double, 8>> BuckL, BuckR;
   for (Instruction &I : *LeftBB) {
     if (isa<PHINode>(&I) || I.isTerminator() || isa<DbgInfoIntrinsic>(&I) ||
@@ -1073,8 +934,6 @@ double DDGB2BMelder::estimateBlockPairBenefitUpperBound(
     size_t K = std::min(VL.size(), VR.size());
     for (size_t I = 0; I < K; ++I)
       UB += std::min(VL[I], VR[I]);
-    if (KV.first == Instruction::Load || KV.first == Instruction::Store)
-      UB += static_cast<double>(K) * CM.CoalesceBonusWeight;
   }
   return UB;
 }
@@ -1124,9 +983,6 @@ double DDGB2BMelder::estimateBlockPairNetGainUpperBound(
   std::map<CompatBucketKey, SmallVector<double, 8>> AllL, AllR, SpecL, SpecR;
   std::map<CompatBucketKey, SmallVector<double, 8>> NonSinkSpecL, NonSinkSpecR;
   std::map<CompatBucketKey, unsigned> NonSpecCntL, NonSpecCntR;
-  // Exact underlying-object buckets for Load/Store coalescing bonus UB.
-  using CoalKey = std::tuple<unsigned, unsigned, const Value *>;
-  std::map<CoalKey, unsigned> CoalL, CoalR;
 
   // Compute GuardableSet in O(|BB|) via forward + backward scan:
   // An unmatched speculable op can ONLY avoid SpecCost if it is either:
@@ -1187,8 +1043,7 @@ double DDGB2BMelder::estimateBlockPairNetGainUpperBound(
           std::map<CompatBucketKey, SmallVector<double, 8>> &All,
           std::map<CompatBucketKey, SmallVector<double, 8>> &Spec,
           std::map<CompatBucketKey, SmallVector<double, 8>> &NonSinkSpec,
-          std::map<CompatBucketKey, unsigned> &NonSpecCnt,
-          std::map<CoalKey, unsigned> &Coal) {
+          std::map<CompatBucketKey, unsigned> &NonSpecCnt) {
         if (isa<PHINode>(&I) || I.isTerminator() ||
             isa<DbgInfoIntrinsic>(&I) || I.isLifetimeStartOrEnd())
           return;
@@ -1202,30 +1057,15 @@ double DDGB2BMelder::estimateBlockPairNetGainUpperBound(
         } else {
           NonSpecCnt[K]++;
         }
-        if (auto *LI = dyn_cast<LoadInst>(&I)) {
-          unsigned AS = LI->getPointerAddressSpace();
-          if (AS == 0 || AS == 1 || AS == 3) {
-            if (const Value *Obj =
-                    getUnderlyingObject(LI->getPointerOperand()))
-              Coal[{Instruction::Load, AS, Obj}]++;
-          }
-        } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
-          unsigned AS = SI->getPointerAddressSpace();
-          if (AS == 0 || AS == 1 || AS == 3) {
-            if (const Value *Obj =
-                    getUnderlyingObject(SI->getPointerOperand()))
-              Coal[{Instruction::Store, AS, Obj}]++;
-          }
-        }
       };
 
   for (Instruction &I : *LeftBB)
-    recordInst(I, SinkableL, AllL, SpecL, NonSinkSpecL, NonSpecCntL, CoalL);
+    recordInst(I, SinkableL, AllL, SpecL, NonSinkSpecL, NonSpecCntL);
   for (Instruction &I : *RightBB)
-    recordInst(I, SinkableR, AllR, SpecR, NonSinkSpecR, NonSpecCntR, CoalR);
+    recordInst(I, SinkableR, AllR, SpecR, NonSinkSpecR, NonSpecCntR);
 
   // 1) Admissible upper bound on DivBenefit / NBoth: compatibility-bucketed
-  //    greedy sum of min(w_u, w_v) plus exact underlying-object coalescing UB.
+  //    greedy sum of min(w_u, w_v).
   double MaxDivBen = 0.0;
   for (auto &KV : AllL) {
     auto ItR = AllR.find(KV.first);
@@ -1238,12 +1078,6 @@ double DDGB2BMelder::estimateBlockPairNetGainUpperBound(
     size_t K = std::min(VL.size(), VR.size());
     for (size_t I = 0; I < K; ++I)
       MaxDivBen += std::min(VL[I], VR[I]);
-  }
-  for (const auto &KV : CoalL) {
-    auto ItR = CoalR.find(KV.first);
-    if (ItR != CoalR.end())
-      MaxDivBen += static_cast<double>(std::min(KV.second, ItR->second)) *
-                   CM.CoalesceBonusWeight;
   }
 
   // 2) Provable lower bound on GuardSegmentCost + SpecCost over all feasible
@@ -1568,9 +1402,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         },
         [&](const Instruction *I) { return isCommutativeBinOp(I); },
         [&](const Instruction *I) { return getInstructionBenefit(I); },
-        [&](const Instruction *U, const Instruction *V) {
-          return getCoalescingBonus(U, V);
-        },
+        [](const Instruction *, const Instruction *) { return 0.0; },
         [&](const Instruction *I) { return canSafelySpeculate(I); }, getSigma,
         &CompatPairCount);
     S1Inst.NMergedScale = NMerged;
@@ -2927,8 +2759,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
             Cost.NumMerged++;
             if (St.SwapRightOperands)
               Cost.NumCommutativeSwaps++;
-            Cost.DivBenefit +=
-                PairC.NBoth * (getPairBenefit(U, V) + getCoalescingBonus(U, V));
+            Cost.DivBenefit += PairC.NBoth * getPairBenefit(U, V);
 
             unsigned NumOps = U->getNumOperands();
             for (unsigned K = 0; K < NumOps; ++K) {
@@ -3082,8 +2913,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     for (unsigned IL : UnmergedL) {
       for (unsigned IR : UnmergedR) {
         if (canMatchInstructions(DDGL.Insts[IL], DDGR.Insts[IR])) {
-          double B = getPairBenefit(DDGL.Insts[IL], DDGR.Insts[IR]) +
-                     getCoalescingBonus(DDGL.Insts[IL], DDGR.Insts[IR]);
+          double B = getPairBenefit(DDGL.Insts[IL], DDGR.Insts[IR]);
           LeftCands.push_back({IL, IR, B});
         }
       }
@@ -4157,8 +3987,9 @@ static void runLocalPureCSE(BasicBlock *BB) {
 }
 
 static bool isPureFlattenableSideBB(BasicBlock *SideBB, BasicBlock *ExpectedPred,
-                                    BasicBlock *JoinBB, unsigned &OutInsts,
-                                    double &OutCost) {
+                                    BasicBlock *JoinBB, const DARMCostModel &CM,
+                                    const DataLayout &DL, bool IsNVPTX,
+                                    unsigned &OutInsts, double &OutCost) {
   OutInsts = 0;
   OutCost = 0.0;
 
@@ -4204,14 +4035,7 @@ static bool isPureFlattenableSideBB(BasicBlock *SideBB, BasicBlock *ExpectedPred
     }
 
     ++OutInsts;
-    if (isa<GetElementPtrInst>(&I) || isa<CastInst>(&I))
-      OutCost += 0.25;
-    else if (isa<SelectInst>(&I))
-      OutCost += 0.5;
-    else if (I.getType()->isFloatingPointTy())
-      OutCost += 1.0;
-    else
-      OutCost += 0.5;
+    OutCost += CM.getInstructionWeight(&I, DL, IsNVPTX);
   }
 
   return true;
@@ -4243,6 +4067,7 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
     return false;
 
   const DataLayout &DL = F.getParent()->getDataLayout();
+  const bool IsNVPTX = Triple(F.getParent()->getTargetTriple()).isNVPTX();
   bool AnyChanged = false;
   SmallPtrSet<BasicBlock *, 16> FlattenedLadderBBs;
 
@@ -4295,8 +4120,10 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
           TTerm->getSuccessor(0) == FTerm->getSuccessor(0)) {
         BasicBlock *CandJoin = TTerm->getSuccessor(0);
         if (CandJoin != H && CandJoin != TBB && CandJoin != FBB &&
-            isPureFlattenableSideBB(TBB, H, CandJoin, InstsT, CostT) &&
-            isPureFlattenableSideBB(FBB, H, CandJoin, InstsF, CostF)) {
+            isPureFlattenableSideBB(TBB, H, CandJoin, CM, DL, IsNVPTX, InstsT,
+                                    CostT) &&
+            isPureFlattenableSideBB(FBB, H, CandJoin, CM, DL, IsNVPTX, InstsF,
+                                    CostF)) {
           Shape = ShapeKind::Diamond;
           JoinBB = CandJoin;
         }
@@ -4305,7 +4132,8 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
       // Check Triangle-T: H -> TBB -> JoinBB (= FBB)
       if (Shape == ShapeKind::None && TTerm && TTerm->isUnconditional() &&
           TTerm->getSuccessor(0) == FBB &&
-          isPureFlattenableSideBB(TBB, H, FBB, InstsT, CostT)) {
+          isPureFlattenableSideBB(TBB, H, FBB, CM, DL, IsNVPTX, InstsT,
+                                  CostT)) {
         Shape = ShapeKind::TriangleT;
         JoinBB = FBB;
       }
@@ -4313,7 +4141,8 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
       // Check Triangle-F: H -> FBB -> JoinBB (= TBB)
       if (Shape == ShapeKind::None && FTerm && FTerm->isUnconditional() &&
           FTerm->getSuccessor(0) == TBB &&
-          isPureFlattenableSideBB(FBB, H, TBB, InstsF, CostF)) {
+          isPureFlattenableSideBB(FBB, H, TBB, CM, DL, IsNVPTX, InstsF,
+                                  CostF)) {
         Shape = ShapeKind::TriangleF;
         JoinBB = TBB;
       }
@@ -4353,7 +4182,7 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
             break;
           }
           ++NumSelects;
-          SelectCost += CM.CostSelectUnit * std::max(1, Slots);
+          SelectCost += CM.getSelectCost(VT, VF, DL, IsNVPTX);
         }
       }
       if (IllegalPHI || NumSelects > CM.PureFlatMaxSelects)
