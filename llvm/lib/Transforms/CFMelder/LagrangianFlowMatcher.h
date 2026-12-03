@@ -970,8 +970,8 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
 
   // General Primal Builder A: Exact O(|C| log NR) Topo-Ordered Needleman-Wunsch
   // (100% acyclic by construction, identical on all block shapes, zero patches!)
-  auto extractNWPrimal =
-      [&](const std::vector<double> &CandScores) -> PrimalSol {
+  auto extractNWSkeleton =
+      [&](const std::vector<double> &CandScores) -> std::vector<unsigned> {
     // Fenwick tree storing (best_score, best_prev_dp_entry_idx) over 1..NR
     std::vector<std::pair<double, int>> Bit(NR + 1, {0.0, -1});
     auto bitQuery = [&](unsigned Pos1) -> std::pair<double, int> {
@@ -1026,7 +1026,101 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     std::vector<unsigned> Skel;
     for (int Cur = GlobalBestIdx; Cur >= 0; Cur = Trail[Cur].Prev)
       Skel.push_back(Trail[Cur].CandIdx);
-    return evaluateSkeletonExact(Skel);
+    return Skel;
+  };
+
+  auto extractNWPrimal =
+      [&](const std::vector<double> &CandScores) -> PrimalSol {
+    return evaluateSkeletonExact(extractNWSkeleton(CandScores));
+  };
+
+  // Iterative Dependency-Aware Monotone NW primal recovery:
+  // Given current matching M (pair membership bitset), score each candidate
+  // (u, v, o) by its exact local net gain:
+  //   B(u, v, o) - sum_{s in Reqs(u, v, o), prod(s) not in M} sigma(s).
+  // Monotone (non-crossing) alignment in (TopoOrderL, TopoPosR) is guaranteed
+  // 1-to-1 and acyclic by construction. Iterate updating M from each round's
+  // exact Dinic-evaluated matching until exact objective stops improving or
+  // deterministic iteration cap is reached.
+  auto refineDepAwareMonotoneNW =
+      [&](const std::vector<unsigned> &SeedCands) -> PrimalSol {
+    PrimalSol BestIter;
+    if (!Cfg.ForceNonSpec) {
+      BestIter.ExactObj = 0.0;
+      BestIter.Valid = true;
+    }
+    if (NumC == 0 || NumP == 0)
+      return BestIter;
+
+    std::vector<uint8_t> InM(NumP, 0);
+    for (unsigned CIdx : SeedCands)
+      InM[CandPairIdx[CIdx]] = 1;
+
+    std::vector<unsigned> UseCnt(NumS, 0);
+    std::vector<double> ProdCredit(NumP, 0.0);
+    std::vector<double> DepScores(NumC, 0.0);
+    std::vector<unsigned> CurCands = SeedCands;
+
+    constexpr unsigned MaxDepNWIters = 16;
+    for (unsigned Iter = 0; Iter < MaxDepNWIters; ++Iter) {
+      // Count how many candidates in current M (plus exit PHIs) require each
+      // select s, and accumulate producer-side select savings for pairs in M.
+      std::fill(UseCnt.begin(), UseCnt.end(), 0);
+      for (unsigned SIdx = 0; SIdx < NumS; ++SIdx)
+        if (Inst.Selects[SIdx].IsExit)
+          UseCnt[SIdx] = 1;
+      for (unsigned CIdx : CurCands)
+        for (unsigned SIdx : Inst.Cands[CIdx].Reqs)
+          UseCnt[SIdx]++;
+
+      std::fill(ProdCredit.begin(), ProdCredit.end(), 0.0);
+      for (unsigned SIdx = 0; SIdx < NumS; ++SIdx) {
+        if (UseCnt[SIdx] > 0 && SelProdPair[SIdx] >= 0)
+          ProdCredit[static_cast<unsigned>(SelProdPair[SIdx])] +=
+              Inst.Selects[SIdx].Sigma;
+      }
+
+      for (unsigned M = 0; M < NumC; ++M) {
+        const auto &C = Inst.Cands[M];
+        unsigned PIdx = CandPairIdx[M];
+        // Dependency-aware local net gain under current matching M:
+        //   B(u,v,o) + ProdCredit(u,v)
+        //     - sum_{s in Reqs, prod(s) not in M} sigma(s) / max(1, UseCnt[s])
+        // Amortizing shared selects by UseCnt prevents 64x over-penalization
+        // of block-wide external selects while keeping exact MILP alignment.
+        double Net = C.B + ProdCredit[PIdx];
+        for (unsigned SIdx : C.Reqs) {
+          int ProdP = SelProdPair[SIdx];
+          if (ProdP < 0 || !InM[static_cast<unsigned>(ProdP)]) {
+            unsigned Div = std::max(1u, UseCnt[SIdx]);
+            Net -= Inst.Selects[SIdx].Sigma / static_cast<double>(Div);
+          }
+        }
+        if (Cfg.ForceNonSpec && NonSpecL[C.U] && NonSpecR[C.V])
+          Net += 10000.0;
+        DepScores[M] = Net;
+      }
+
+      std::vector<unsigned> Skel = extractNWSkeleton(DepScores);
+      PrimalSol Cur = evaluateSkeletonExact(Skel);
+      if (!Cur.Valid)
+        break;
+      bool Improved =
+          (!BestIter.Valid || Cur.ExactObj > BestIter.ExactObj + 1e-9);
+      if (Improved)
+        BestIter = Cur;
+      if (Iter > 0 && !Improved)
+        break;
+
+      std::vector<uint8_t> NextM(NumP, 0);
+      for (unsigned CIdx : Cur.ChosenCands)
+        NextM[CandPairIdx[CIdx]] = 1;
+      if (NextM == InM)
+        break;
+      InM.swap(NextM);
+      CurCands = Cur.ChosenCands;
+    }
+    return BestIter;
   };
 
   // General Primal Builder B: Bucketed Hungarian restricted to active vertices
@@ -1142,9 +1236,24 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
         Base += 10000.0;
       InitScores[M] = Base;
     }
-    PrimalSol InitNW = extractNWPrimal(InitScores);
-    if (InitNW.Valid && (!BestPrimal.Valid || InitNW.ExactObj > BestPrimal.ExactObj + 1e-9))
-      BestPrimal = std::move(InitNW);
+    std::vector<unsigned> InitSkel = extractNWSkeleton(InitScores);
+    PrimalSol InitNW = evaluateSkeletonExact(InitSkel);
+    if (InitNW.Valid &&
+        (!BestPrimal.Valid || InitNW.ExactObj > BestPrimal.ExactObj + 1e-9))
+      BestPrimal = InitNW;
+
+    // Iterative dependency-aware monotone NW refinement seeded from raw-B
+    // monotone skeleton (and from Dinic-pruned InitNW if different).
+    PrimalSol DepNW = refineDepAwareMonotoneNW(InitSkel);
+    if (DepNW.Valid &&
+        (!BestPrimal.Valid || DepNW.ExactObj > BestPrimal.ExactObj + 1e-9))
+      BestPrimal = std::move(DepNW);
+    if (InitNW.Valid && InitNW.ChosenCands.size() != InitSkel.size()) {
+      PrimalSol DepNW2 = refineDepAwareMonotoneNW(InitNW.ChosenCands);
+      if (DepNW2.Valid &&
+          (!BestPrimal.Valid || DepNW2.ExactObj > BestPrimal.ExactObj + 1e-9))
+        BestPrimal = std::move(DepNW2);
+    }
   }
 
   // 3. Lagrangian Relaxation Main Loop (100% unpruned -> exact valid LagUB!)
@@ -1487,6 +1596,13 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     }
     if (Rho < 0.015)
       break;
+  }
+
+  // Final dependency-aware monotone NW polish seeded from BestPrimal.
+  if (BestPrimal.Valid && !BestPrimal.ChosenCands.empty()) {
+    PrimalSol PolishNW = refineDepAwareMonotoneNW(BestPrimal.ChosenCands);
+    if (PolishNW.Valid && PolishNW.ExactObj > BestPrimal.ExactObj + 1e-9)
+      BestPrimal = std::move(PolishNW);
   }
 
   if (Cfg.ForceNonSpec && (!BestPrimal.Valid || DivergedInfeasible)) {
