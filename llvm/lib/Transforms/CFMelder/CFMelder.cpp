@@ -298,10 +298,19 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   FuncProfile.loadForFunction(F);
 
   // Initialize sandbox llc scratch-spill hard constraint (v4.2b) on the
-  // pre-merge (post-canonicalization) baseline function.
+  // pre-merge (post-canonicalization) baseline function, and publish the
+  // measured baseline gfx906 occupancy O_f to DARMCostModel (v4.3).
   SpillChecker SpillCheck;
   if (B2BMeldingMode == CFMelderB2BMode::DDG)
     SpillCheck.initForFunction(F);
+
+  struct OccScopeGuard {
+    double Prev;
+    explicit OccScopeGuard(double NewOcc) : Prev(getActiveFunctionOccupancy()) {
+      setActiveFunctionOccupancy(NewOcc);
+    }
+    ~OccScopeGuard() { setActiveFunctionOccupancy(Prev); }
+  } OccGuard(SpillCheck.isActive() ? SpillCheck.getBaselineOccupancy() : 4.0);
 
   SmallPtrSet<BasicBlock *, 16> RejectedBBs;
 
@@ -911,6 +920,11 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     const SpillCheckStats &SS = SpillCheck.getStats();
     errs() << "AUDIT_SPILL fn=" << F.getName()
            << " baseline=" << SS.BaselineSpill
+           << " vgpr=" << SS.BaselineVGPR
+           << " sgpr=" << SS.BaselineSGPR
+           << " lds=" << SS.BaselineStaticLDS
+           << " wg=" << SS.BaselineWGSize
+           << " occ=" << format("%.2f", SS.BaselineOccupancy)
            << " calls=" << SS.Calls
            << " cache_hits=" << SS.CacheHits
            << " infeasible=" << SS.InfeasibleCands

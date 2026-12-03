@@ -10,6 +10,8 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Triple.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
@@ -110,16 +112,15 @@ void SpillChecker::resolveTools(const Function &F) {
   }
 }
 
-static Optional<uint64_t> parseScratchSizeFromAsm(StringRef Asm,
-                                                  StringRef FnName) {
+static Optional<LlcAsmMetrics> parseMetricsFromAsm(StringRef Asm,
+                                                   StringRef FnName) {
   // Parse AMDGPU HSA metadata:
-  //   .amdhsa_private_segment_fixed_size <N>
-  //   ; ScratchSize: <N>
-  // In a single-function module, only the target kernel/function has a body;
-  // taking the max over emitted metadata entries is exact and resilient to
-  // mangling/formatting variations across LLVM 12..18.
+  //   .amdhsa_private_segment_fixed_size <N> / ; ScratchSize: <N>
+  //   .amdhsa_next_free_vgpr <N>             / ; NumVgprs: <N>
+  //   .amdhsa_next_free_sgpr <N>             / ; NumSgprs: <N>
+  //   .amdhsa_group_segment_fixed_size <N>   / ; LDSSize: <N>
   bool Found = false;
-  uint64_t MaxSpill = 0;
+  LlcAsmMetrics M;
 
   SmallVector<StringRef, 0> Lines;
   Asm.split(Lines, '\n');
@@ -129,22 +130,138 @@ static Optional<uint64_t> parseScratchSizeFromAsm(StringRef Asm,
     if (Trimmed.consume_front(".amdhsa_private_segment_fixed_size")) {
       Trimmed = Trimmed.trim();
       if (!Trimmed.getAsInteger(10, Val)) {
-        MaxSpill = std::max(MaxSpill, Val);
+        M.ScratchBytes = std::max(M.ScratchBytes, Val);
         Found = true;
       }
     } else if (Trimmed.contains("ScratchSize:")) {
       size_t Pos = Trimmed.find("ScratchSize:");
       StringRef Rest = Trimmed.substr(Pos + 12).trim();
       if (!Rest.getAsInteger(10, Val)) {
-        MaxSpill = std::max(MaxSpill, Val);
+        M.ScratchBytes = std::max(M.ScratchBytes, Val);
         Found = true;
       }
+    } else if (Trimmed.consume_front(".amdhsa_next_free_vgpr")) {
+      Trimmed = Trimmed.trim();
+      if (!Trimmed.getAsInteger(10, Val))
+        M.NumVGPRs = std::max<unsigned>(M.NumVGPRs, static_cast<unsigned>(Val));
+    } else if (Trimmed.contains("NumVgprs:")) {
+      size_t Pos = Trimmed.find("NumVgprs:");
+      StringRef Rest = Trimmed.substr(Pos + 9).trim();
+      if (!Rest.getAsInteger(10, Val))
+        M.NumVGPRs = std::max<unsigned>(M.NumVGPRs, static_cast<unsigned>(Val));
+    } else if (Trimmed.consume_front(".amdhsa_next_free_sgpr")) {
+      Trimmed = Trimmed.trim();
+      if (!Trimmed.getAsInteger(10, Val))
+        M.NumSGPRs = std::max<unsigned>(M.NumSGPRs, static_cast<unsigned>(Val));
+    } else if (Trimmed.contains("NumSgprs:")) {
+      size_t Pos = Trimmed.find("NumSgprs:");
+      StringRef Rest = Trimmed.substr(Pos + 9).trim();
+      if (!Rest.getAsInteger(10, Val))
+        M.NumSGPRs = std::max<unsigned>(M.NumSGPRs, static_cast<unsigned>(Val));
+    } else if (Trimmed.consume_front(".amdhsa_group_segment_fixed_size")) {
+      Trimmed = Trimmed.trim();
+      if (!Trimmed.getAsInteger(10, Val))
+        M.StaticLDSBytes =
+            std::max<unsigned>(M.StaticLDSBytes, static_cast<unsigned>(Val));
+    } else if (Trimmed.contains("LDSSize:")) {
+      size_t Pos = Trimmed.find("LDSSize:");
+      StringRef Rest = Trimmed.substr(Pos + 8).trim();
+      if (!Rest.getAsInteger(10, Val))
+        M.StaticLDSBytes =
+            std::max<unsigned>(M.StaticLDSBytes, static_cast<unsigned>(Val));
     }
   }
   (void)FnName;
   if (!Found)
     return None;
-  return MaxSpill;
+  return M;
+}
+
+static unsigned parseWorkgroupSize(const Function &F) {
+  if (F.hasFnAttribute("amdgpu-flat-work-group-size")) {
+    StringRef S = F.getFnAttribute("amdgpu-flat-work-group-size").getValueAsString();
+    // Format: "min,max" (e.g. "256,256" or "1,256" or "64,1024")
+    auto Pair = S.split(',');
+    unsigned MinWG = 0, MaxWG = 0;
+    bool HasMin = !Pair.first.trim().getAsInteger(10, MinWG);
+    bool HasMax = !Pair.second.trim().getAsInteger(10, MaxWG);
+    if (HasMin && HasMax) {
+      if (MinWG == MaxWG && MinWG > 0)
+        return std::min(1024u, MinWG);
+      // When only a broad upper bound like "1,1024" is present, use 256 as the
+      // standard 4-wave workgroup size unless max < 256.
+      if (MaxWG > 0 && MaxWG < 256)
+        return MaxWG;
+      return 256u;
+    }
+    if (HasMax && MaxWG > 0)
+      return std::min(1024u, MaxWG);
+  }
+  return 256u;
+}
+
+static bool functionHasBarrier(const Function &F) {
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      if (const auto *CI = dyn_cast<CallInst>(&I)) {
+        if (const Function *Callee = CI->getCalledFunction()) {
+          StringRef Name = Callee->getName();
+          if (Name.contains("amdgcn.s.barrier") || Name == "llvm.amdgcn.s.barrier")
+            return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+double SpillChecker::computeGFX906Occupancy(unsigned NumVGPRs, unsigned NumSGPRs,
+                                            unsigned StaticLDSBytes,
+                                            unsigned WGSize, bool HasBarrier) {
+  // 1. VGPR occupancy limit (gfx906: 256 VGPRs/SIMD, alloc granularity 4)
+  unsigned WV = 1;
+  if (NumVGPRs <= 24)
+    WV = 10;
+  else if (NumVGPRs <= 28)
+    WV = 9;
+  else if (NumVGPRs <= 32)
+    WV = 8;
+  else if (NumVGPRs <= 36)
+    WV = 7;
+  else if (NumVGPRs <= 40)
+    WV = 6;
+  else if (NumVGPRs <= 48)
+    WV = 5;
+  else if (NumVGPRs <= 64)
+    WV = 4;
+  else if (NumVGPRs <= 84)
+    WV = 3;
+  else if (NumVGPRs <= 128)
+    WV = 2;
+  else
+    WV = 1;
+
+  // 2. SGPR occupancy limit (gfx906: 800 SGPRs/SIMD, alloc granularity 16)
+  unsigned SGPRAlloc = std::max(16u, ((std::max(1u, NumSGPRs) + 15u) / 16u) * 16u);
+  unsigned WS = std::min(10u, 800u / SGPRAlloc);
+
+  // 3. Workgroup / LDS / Barrier slot limit (64 KB LDS/CU; 16 WGs/CU or 8 with barrier)
+  unsigned WavesPerWG = std::max(1u, (WGSize + 63u) / 64u);
+  unsigned MaxWGsHW = HasBarrier ? 8u : 16u;
+  unsigned MaxWGsLDS = 40u;
+  if (StaticLDSBytes > 0) {
+    unsigned LDSAlloc = ((StaticLDSBytes + 255u) / 256u) * 256u;
+    MaxWGsLDS = std::max(1u, 65536u / LDSAlloc);
+  }
+  unsigned MaxWGs = std::min(MaxWGsHW, MaxWGsLDS);
+  double WL = std::min(10.0, static_cast<double>(MaxWGs * WavesPerWG) / 4.0);
+
+  // 4. Verified gfx906 (60 CUs = 4 SEs x 15 CUs/SE) whole-GPU SE SPI wave cap:
+  //    512 concurrent waves/SE = 2048 waves / 240 SIMDs = 8.5333 waves/SIMD.
+  constexpr double GFX906WholeGPUCap = 2048.0 / 240.0;
+  double Occ = std::min({static_cast<double>(WV), static_cast<double>(WS), WL,
+                         GFX906WholeGPUCap});
+  return std::max(1.0, Occ);
 }
 
 bool SpillChecker::initForFunction(Function &F) {
@@ -162,17 +279,27 @@ bool SpillChecker::initForFunction(Function &F) {
   if (LlcBin.empty())
     return false;
 
-  auto Base = measureScratchSpill(F, F.getName());
+  LlcAsmMetrics BaseM;
+  auto Base = measureScratchSpill(F, F.getName(), &BaseM);
   if (!Base.hasValue())
     return false;
 
   Stats.BaselineSpill = *Base;
+  Stats.BaselineVGPR = BaseM.NumVGPRs;
+  Stats.BaselineSGPR = BaseM.NumSGPRs;
+  Stats.BaselineStaticLDS = BaseM.StaticLDSBytes;
+  Stats.BaselineWGSize = parseWorkgroupSize(F);
+  Stats.BaselineHasBarrier = functionHasBarrier(F);
+  Stats.BaselineOccupancy = computeGFX906Occupancy(
+      Stats.BaselineVGPR, Stats.BaselineSGPR, Stats.BaselineStaticLDS,
+      Stats.BaselineWGSize, Stats.BaselineHasBarrier);
   Active = true;
   return true;
 }
 
 Optional<uint64_t> SpillChecker::measureScratchSpill(Function &F,
-                                                     StringRef LogicalFnName) {
+                                                     StringRef LogicalFnName,
+                                                     LlcAsmMetrics *OutMetrics) {
   const Module *M = F.getParent();
   if (!M || LlcBin.empty())
     return None;
@@ -210,7 +337,9 @@ Optional<uint64_t> SpillChecker::measureScratchSpill(Function &F,
   auto It = IRHashCache.find(H);
   if (It != IRHashCache.end()) {
     ++Stats.CacheHits;
-    return It->second;
+    if (OutMetrics)
+      *OutMetrics = It->second;
+    return It->second.ScratchBytes;
   }
 
   ++Stats.Calls;
@@ -316,10 +445,14 @@ Optional<uint64_t> SpillChecker::measureScratchSpill(Function &F,
   if (!BufOrErr)
     return None;
 
-  auto Parsed = parseScratchSizeFromAsm((*BufOrErr)->getBuffer(), EffName);
-  if (Parsed.hasValue())
+  auto Parsed = parseMetricsFromAsm((*BufOrErr)->getBuffer(), EffName);
+  if (Parsed.hasValue()) {
     IRHashCache[H] = *Parsed;
-  return Parsed;
+    if (OutMetrics)
+      *OutMetrics = *Parsed;
+    return Parsed->ScratchBytes;
+  }
+  return None;
 }
 
 bool SpillChecker::isFeasible(Function &F, StringRef LogicalFnName,

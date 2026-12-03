@@ -28,6 +28,12 @@ namespace llvm {
 
 struct SpillCheckStats {
   uint64_t BaselineSpill = 0;
+  unsigned BaselineVGPR = 0;
+  unsigned BaselineSGPR = 0;
+  unsigned BaselineStaticLDS = 0;
+  unsigned BaselineWGSize = 256;
+  bool BaselineHasBarrier = false;
+  double BaselineOccupancy = 4.0; // Effective waves/SIMD on gfx906 ([1.0, 8.5333])
   unsigned Calls = 0;
   unsigned CacheHits = 0;
   unsigned RejectedPlans = 0;
@@ -35,6 +41,13 @@ struct SpillCheckStats {
   unsigned RootOverrides = 0;
   unsigned MonotonicityViolations = 0;
   double TotalMs = 0.0;
+};
+
+struct LlcAsmMetrics {
+  uint64_t ScratchBytes = 0;
+  unsigned NumVGPRs = 0;
+  unsigned NumSGPRs = 0;
+  unsigned StaticLDSBytes = 0;
 };
 
 class SpillChecker {
@@ -47,12 +60,20 @@ public:
 
   bool isActive() const { return Active; }
   uint64_t getBaselineSpill() const { return Stats.BaselineSpill; }
+  double getBaselineOccupancy() const { return Stats.BaselineOccupancy; }
   const SpillCheckStats &getStats() const { return Stats; }
 
-  /// Measure scratch spill bytes of function F in an isolated single-function
-  /// module using the target compilation pipeline.
+  /// Compute effective gfx906 occupancy (waves/SIMD in [1.0, 8.5333]) from
+  /// baseline VGPR, SGPR, static LDS, workgroup size, and barrier presence.
+  static double computeGFX906Occupancy(unsigned NumVGPRs, unsigned NumSGPRs,
+                                       unsigned StaticLDSBytes,
+                                       unsigned WGSize, bool HasBarrier);
+
+  /// Measure scratch spill bytes (and optionally VGPR/SGPR/LDS metrics) of
+  /// function F in an isolated single-function module.
   Optional<uint64_t> measureScratchSpill(Function &F,
-                                         StringRef LogicalFnName = "");
+                                         StringRef LogicalFnName = "",
+                                         LlcAsmMetrics *OutMetrics = nullptr);
 
   /// Check whether F satisfies Spill(F) <= BaselineSpill.
   /// If llc invocation fails unexpectedly, returns true (fail-open).
@@ -80,7 +101,7 @@ private:
   std::string LlvmLinkBin;
   std::string BitcodeDir;
   SpillCheckStats Stats;
-  DenseMap<uint64_t, uint64_t> IRHashCache;
+  DenseMap<uint64_t, LlcAsmMetrics> IRHashCache;
 
   void resolveTools(const Function &F);
 };
