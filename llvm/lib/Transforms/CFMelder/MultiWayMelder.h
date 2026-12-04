@@ -83,8 +83,7 @@ public:
   /// Run multi-way melding across function F (post-loop sweep / standalone).
   static bool run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                   LoopInfo &LI, const TargetTransformInfo &TTI,
-                  AAResults *AA, bool ForceMerging = false,
-                  DARMProfileInfo *Profile = nullptr);
+                  AAResults *AA, bool ForceMerging = false);
 
   /// Fast read-only structural check for whether BB is the entry of a
   /// multi-way switch, maximal else-if ladder, or opaque-tail else-if pair.
@@ -108,7 +107,7 @@ public:
   /// All singletons sum identically to OutOrigDispatchCost; all-in-one [0..N-1]
   /// has BrDisp = 0 (capturing full eliminated outer branch credit once).
   static void computeIntervalDispatchTable(
-      const MultiWayPattern &Pat, DARMProfileInfo *Profile,
+      const MultiWayPattern &Pat,
       const DataLayout &DL, double &OutOrigDispatchCost,
       SmallVectorImpl<SmallVector<double, 16>> &OutDisp);
 
@@ -120,18 +119,17 @@ public:
   static IntervalRowResult evaluateIntervalRowInSandbox(
       MultiWayPattern &SandboxPat, unsigned StartIdx, DominatorTree &DT,
       PostDominatorTree &PDT, LoopInfo &LI, const TargetTransformInfo &TTI,
-      AAResults *AA, DARMProfileInfo *Profile, StringRef OrigFnName = "");
+      AAResults *AA, StringRef OrigFnName = "");
 
   /// Execute a chosen contiguous interval grouping plan Groups on Pat's
   /// function in place: runs left-to-right `⊕` merges for every group with
   /// End > Start, emits the sequential interval dispatch CFG matching
-  /// computeIntervalDispatchTable 1:1, registers all synthetic blocks into
-  /// Profile, and recalculates DT/PDT/LI.
+  /// computeIntervalDispatchTable 1:1, and recalculates DT/PDT/LI.
   static bool applyIntervalGrouping(
       MultiWayPattern &Pat, const SmallVectorImpl<IntervalGroupSpec> &Groups,
       DominatorTree &DT, PostDominatorTree &PDT, LoopInfo &LI,
       const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
-      AAResults *AA, bool ForceMerging, DARMProfileInfo *Profile,
+      AAResults *AA, bool ForceMerging,
       bool IsSandbox = false, StringRef OrigFnName = "");
 
   /// Read-only evaluation of an opaque-tail else-if pair at BB (where the
@@ -141,7 +139,7 @@ public:
                                    const TargetTransformInfo &TTI,
                                    const GPUDivergenceAnalysis *GPUDA,
                                    AAResults *AA, bool ForceMerging,
-                                   DARMProfileInfo *Profile, double &OutGain,
+                                   double &OutGain,
                                    StringRef OrigFnName = "");
 
   /// Apply an opaque-tail else-if pair merge at BB.
@@ -150,7 +148,6 @@ public:
                                 const TargetTransformInfo &TTI,
                                 const GPUDivergenceAnalysis *GPUDA,
                                 AAResults *AA, bool ForceMerging,
-                                DARMProfileInfo *Profile,
                                 bool IsSandbox = false,
                                 StringRef OrigFnName = "");
 
@@ -161,7 +158,7 @@ public:
                            PostDominatorTree &PDT, LoopInfo &LI,
                            const TargetTransformInfo &TTI,
                            const GPUDivergenceAnalysis *GPUDA, AAResults *AA,
-                           bool ForceMerging, DARMProfileInfo *Profile,
+                           bool ForceMerging,
                            double &OutGain,
                            SmallVectorImpl<std::pair<unsigned, unsigned>>
                                *OutWinPairs = nullptr,
@@ -171,7 +168,7 @@ public:
   applyGreedyFallbackAt(
       BasicBlock *BB, DominatorTree &DT, PostDominatorTree &PDT, LoopInfo &LI,
       const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
-      AAResults *AA, bool ForceMerging, DARMProfileInfo *Profile,
+      AAResults *AA, bool ForceMerging,
       const SmallVectorImpl<std::pair<unsigned, unsigned>> *ReplayPairs =
           nullptr,
       bool IsSandbox = false, StringRef OrigFnName = "");

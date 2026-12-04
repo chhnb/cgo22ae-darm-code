@@ -11,29 +11,10 @@ using namespace llvm;
 
 Region *RegionReplicator::replicate(BasicBlock *ExpandedBlock,
                                     BasicBlock *MatchedBlock,
-                                    Region *RegionToReplicate,
-                                    DARMProfileInfo *Profile) {
-  SmallPtrSet<BasicBlock *, 16> ExpandedReachable;
-  if (Profile && Profile->hasProfile())
-    ExpandedReachable =
-        computeExpandedReachableBlocks(RegionToReplicate, MatchedBlock);
-
+                                    Region *RegionToReplicate) {
   // replicate the CFG of region and place the ExpandedBlock in right place
   BasicBlock *ReplicatedEntry =
       replicateCFG(ExpandedBlock, MatchedBlock, RegionToReplicate);
-
-  if (Profile && Profile->hasProfile()) {
-    for (const auto &KV : Mapping) {
-      BasicBlock *Orig = KV.first;
-      BasicBlock *Rep = KV.second;
-      if (Rep == ExpandedBlock)
-        continue;
-      if (ExpandedReachable.count(Orig))
-        Profile->copyBBProfile(Rep, ExpandedBlock);
-      else
-        Profile->setBBCount(Rep, 0.0);
-    }
-  }
 
   // recompute CF analysis
   MA.recomputeControlFlowAnalyses();

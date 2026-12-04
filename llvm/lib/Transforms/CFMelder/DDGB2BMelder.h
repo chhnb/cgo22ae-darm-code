@@ -2,7 +2,6 @@
 #define LLVM_LIB_TRANSFORMS_DDG_B2B_MELDER_H
 
 #include "DARMCostModel.h"
-#include "DARMProfile.h"
 #include "SeqAlignmentUtils.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
@@ -175,7 +174,6 @@ public:
   /// Provably >= true optimal ILP/Stage-2 NetGain for every feasible schedule.
   double estimateBlockPairNetGainUpperBound(BasicBlock *LeftBB,
                                             BasicBlock *RightBB,
-                                            const DARMPairCounts &PairC,
                                             bool IsCanonicalDiamond,
                                             BasicBlock *MergeBB,
                                             double OuterBrCredit) const;
@@ -256,11 +254,7 @@ public:
   static bool flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
                                            PostDominatorTree &PDT, LoopInfo &LI,
                                            const TargetTransformInfo &TTI,
-                                           bool ForceMerging,
-                                           DARMProfileInfo *Profile = nullptr);
-
-  /// Attach dynamic wavefront profile info (owned by CFMelder pass).
-  void setProfile(DARMProfileInfo *P) { Profile = P; }
+                                           bool ForceMerging);
 
   /// Suppress audit logging & JSON dumping during dry-run Tree DP scoring.
   /// Optional OrigFnName preserves FNV-1a plan lookup on cloned sandbox functions.
@@ -279,7 +273,6 @@ private:
   AAResults *AA;
   const DominatorTree *DT;
   const LoopInfo *LI;
-  DARMProfileInfo *Profile = nullptr;
   bool SilentDryRun = false;
   std::string HashFnNameOverride;
   SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;

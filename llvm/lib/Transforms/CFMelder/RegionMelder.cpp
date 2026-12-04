@@ -39,7 +39,6 @@ AlignedSeq<Value *> RegionMelder::getAlignmentOfBlocks(BasicBlock *LeftBb,
                                                        BasicBlock *RightBb) {
   if (B2BMeldingMode == CFMelderB2BMode::DDG) {
     DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
-    Melder.setProfile(Profile);
     if (SandboxDryRun)
       Melder.setSilentDryRun(true, HashFnNameOverride);
     B2BPlan Plan = Melder.planBlockPair(LeftBb, RightBb, MA.getDivergentBlock(),
@@ -153,12 +152,6 @@ void RegionMelder::cloneInstructions() {
         // update label map
         LeftBbToMergedBb[LeftBb] = NewBb;
         RightBbToMergedBb[RightBb] = NewBb;
-        if (Profile && Profile->hasProfile()) {
-          DARMPairCounts PC = Profile->getPairCounts(
-              MA.getDivergentBlock(), LeftBb, RightBb,
-              /*IsB2B=*/(LeftBb == EntryBlockL && RightBb == EntryBlockR));
-          Profile->recordMergedBlock(NewBb, LeftBb, RightBb, PC.NMerged);
-        }
 
         for (auto &I : *dyn_cast<BasicBlock>(LEntry)) {
           if (isa<PHINode>(&I)) {
@@ -484,17 +477,6 @@ void RegionMelder::splitExitTerminators(Instruction *LeftTerm,
   BasicBlock *NewBbRightBr =
       BasicBlock::Create(MA.getParentFunction()->getContext(),
                          "merged.branch.split", MA.getParentFunction());
-  if (Profile && Profile->hasProfile()) {
-    Profile->copyBBProfile(NewBbLeftBr, LeftTerm->getParent());
-    Profile->copyBBProfile(NewBbRightBr, RightTerm->getParent());
-    BasicBlock *MP = MergedTerm->getParent();
-    double NL = Profile->getBBCount(LeftTerm->getParent(), 0.0);
-    double NR = Profile->getBBCount(RightTerm->getParent(), 0.0);
-    double NM = Profile->getBBCount(MP, std::max(NL, NR));
-    double Both = std::max(0.0, NL + NR - NM);
-    Profile->setBranchProf(MP, std::max(0.0, NL - Both),
-                           std::max(0.0, NR - Both), Both);
-  }
 
   Instruction *NewLeftTerm = LeftTerm->clone();
   Instruction *NewRightTerm = RightTerm->clone();
@@ -803,42 +785,12 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
   }
 
   DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
-  Melder.setProfile(Profile);
   if (SilentDryRun)
     Melder.setSilentDryRun(true, HashFnNameOverride);
 
-  // Helper: compute nesting depth of block BB inside region starting at Entry
-  // (number of dominating conditional branches strictly between DivBB and BB,
-  // used only in profile-free mode to scale nested B2R/R2R reach probability).
-  auto getNestingDepth = [&](BasicBlock *BB, BasicBlock *DivBB) -> unsigned {
-    if (!BB || !DivBB || BB == DivBB || !MA.getDT())
-      return 0;
-    unsigned Depth = 0;
-    DomTreeNode *N = MA.getDT()->getNode(BB);
-    DomTreeNode *DivN = MA.getDT()->getNode(DivBB);
-    if (!N || !DivN)
-      return 0;
-    N = N->getIDom();
-    while (N && N != DivN) {
-      if (BasicBlock *DomBB = N->getBlock())
-        if (auto *BI = dyn_cast<BranchInst>(DomBB->getTerminator()))
-          if (BI->isConditional())
-            ++Depth;
-      N = N->getIDom();
-    }
-    return Depth;
-  };
-
+  // Static mode (p = 1.0): outer branch credit is 1.0 * CostSplit2Way.
   auto getOuterBranchCredit = [&]() -> std::pair<double, double> {
-    double NBr = 1.0, NBrBoth = getDARMDefaultDivProb();
-    if (Profile) {
-      auto P = Profile->getOuterBranchCounts(MA.getDivergentBlock());
-      NBr = P.first;
-      NBrBoth = P.second;
-    }
-    double Credit = NBrBoth * CM.CostSplit2Way +
-                    std::max(0.0, NBr - NBrBoth) * CM.CostSplit1Way;
-    return {NBr, Credit};
+    return {1.0, CM.CostSplit2Way};
   };
 
   // 1) Pure single-BB (B2B) without region-side candidate enumeration
@@ -889,11 +841,9 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       auto It = PairPlanCache.find({BL, BR});
       if (It != PairPlanCache.end())
         return It->second;
-      unsigned DL_ = getNestingDepth(BL, MA.getDivergentBlock());
-      unsigned DR_ = getNestingDepth(BR, MA.getDivergentBlock());
       B2BPlan P = Melder.planBlockPair(BL, BR, MA.getDivergentBlock(),
                                        MA.getDivergentCondition(),
-                                       /*ExplicitMergeBB=*/nullptr, DL_, DR_);
+                                       /*ExplicitMergeBB=*/nullptr);
       return PairPlanCache.try_emplace({BL, BR}, std::move(P)).first->second;
     };
 
@@ -926,7 +876,6 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       struct IsoPairInfo {
         BasicBlock *BL;
         BasicBlock *BR;
-        DARMPairCounts PairC;
         double PairUB;
         double MinBrCost;
         double InternalBrCredit;
@@ -956,22 +905,10 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       for (const auto &KV : SortedIsoPairs) {
         BasicBlock *BL = KV.first;
         BasicBlock *BR = KV.second;
-        unsigned DL_ = getNestingDepth(BL, MA.getDivergentBlock());
-        unsigned DR_ = getNestingDepth(BR, MA.getDivergentBlock());
-        bool IsEntryPair = (BL == EntryBlocks.first && BR == EntryBlocks.second);
-        DARMPairCounts PairC =
-            Profile ? Profile->getPairCounts(MA.getDivergentBlock(), BL, BR,
-                                             IsEntryPair, DL_, DR_)
-                    : DARMPairCounts::fromDefaultProb(
-                          getDARMDefaultDivProb(),
-                          std::pow(0.5 * (1.0 + getDARMDefaultDivProb()),
-                                   static_cast<double>(DL_)),
-                          std::pow(0.5 * (1.0 + getDARMDefaultDivProb()),
-                                   static_cast<double>(DR_)));
         double PUB = 0.0;
         if (BL->size() > 1 || BR->size() > 1) {
           PUB = Melder.estimateBlockPairNetGainUpperBound(
-              BL, BR, PairC, /*IsCanonicalDiamond=*/false, nullptr, 0.0);
+              BL, BR, /*IsCanonicalDiamond=*/false, nullptr, 0.0);
         }
         double MinBrCost = 0.0;
         double InternalBrCredit = 0.0;
@@ -988,11 +925,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
           double BrSel = 0.0, BrFlip = 0.0;
           CM.addR2RBranchCondCost(LCond, RCond, IsFlipped, CanCondsMerge, DL,
                                   BrSel, BrFlip);
-          MinBrCost = PairC.NMerged * (BrSel + BrFlip);
-          // Merging aligned internal conditional branches eliminates one
-          // branch execution on the PairC.NBoth wavefronts where both sides
-          // are active (1-way if one successor post-dominates the other, else
-          // 2-way).
+          MinBrCost = BrSel + BrFlip;
           auto isOneWayBr = [&](const BranchInst *Br) -> bool {
             BasicBlock *S0 = Br->getSuccessor(0);
             BasicBlock *S1 = Br->getSuccessor(1);
@@ -1004,11 +937,10 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
             return PDT && (PDT->dominates(S0, S1) || PDT->dominates(S1, S0));
           };
           bool IsOneWay = isOneWayBr(LBr) && isOneWayBr(RBr);
-          InternalBrCredit =
-              PairC.NBoth * (IsOneWay ? CM.CostSplit1Way : CM.CostSplit2Way);
+          InternalBrCredit = IsOneWay ? CM.CostSplit1Way : CM.CostSplit2Way;
         }
         RunningUB += PUB + InternalBrCredit - MinBrCost;
-        PairInfos.push_back({BL, BR, PairC, PUB, MinBrCost, InternalBrCredit});
+        PairInfos.push_back({BL, BR, PUB, MinBrCost, InternalBrCredit});
       }
 
       if ((!AllowNegativeGain && !CM.isProfitableGain(RunningUB + 1e-7)) ||
@@ -1024,7 +956,6 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       for (const IsoPairInfo &PI : PairInfos) {
         BasicBlock *BL = PI.BL;
         BasicBlock *BR = PI.BR;
-        const DARMPairCounts &PairC = PI.PairC;
         const B2BPlan *SubPlanPtr = nullptr;
         double ActualPairGain = 0.0;
         if (BL->size() > 1 || BR->size() > 1) {
@@ -1037,7 +968,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
               SubPlanPtr->Cost.NumBranch1Way + SubPlanPtr->Cost.NumBranch2Way;
         }
         // Account for internal conditional branch r2r.cond.sel & r2r.flip.cond
-        // emitted by setOperendsForBr, scaled by this pair's n_merged.
+        // emitted by setOperendsForBr.
         double ActualBrCost = 0.0;
         auto *LBr = dyn_cast<BranchInst>(BL->getTerminator());
         auto *RBr = dyn_cast<BranchInst>(BR->getTerminator());
@@ -1058,10 +989,10 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
           bool IsFlipped = Iso.FlippedLeftBranches.count(BL) > 0;
           CM.addR2RBranchCondCost(LCond, RCond, IsFlipped, CondsMerged, DL,
                                   BrSel, BrFlip);
-          R2RTerms.SelectCost += PairC.NMerged * BrSel;
-          R2RTerms.FlipXorCost += PairC.NMerged * BrFlip;
+          R2RTerms.SelectCost += BrSel;
+          R2RTerms.FlipXorCost += BrFlip;
           R2RTerms.EliminatedBranchCredit += PI.InternalBrCredit;
-          ActualBrCost = PairC.NMerged * (BrSel + BrFlip);
+          ActualBrCost = BrSel + BrFlip;
         }
         // Incremental branch-and-bound tightening as each block pair is solved.
         RunningUB = RunningUB - (PI.PairUB - PI.MinBrCost) +
@@ -1183,18 +1114,6 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         continue;
       }
 
-      unsigned DepthL = getNestingDepth(Left, MA.getDivergentBlock());
-      unsigned DepthR = getNestingDepth(Right, MA.getDivergentBlock());
-      DARMPairCounts MatchC =
-          Profile ? Profile->getPairCounts(MA.getDivergentBlock(), Left, Right,
-                                           /*IsB2B=*/false, DepthL, DepthR)
-                  : DARMPairCounts::fromDefaultProb(
-                        getDARMDefaultDivProb(),
-                        std::pow(0.5 * (1.0 + getDARMDefaultDivProb()),
-                                 static_cast<double>(DepthL)),
-                        std::pow(0.5 * (1.0 + getDARMDefaultDivProb()),
-                                 static_cast<double>(DepthR)));
-
       bool NeedsRep = !MA.getPDT()->dominates(Cand, OtherPathEntry);
       double RepSelectCost = 0.0;
       double RepGuardCost = 0.0;
@@ -1207,17 +1126,10 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         auto ActiveBlocks =
             RegionReplicator::computeExpandedReachableBlocks(RToRep, Cand);
         for (BasicBlock *BB : ActiveBlocks) {
-          double BBExec = MatchC.NMerged;
-          if (Profile && Profile->hasProfile()) {
-            double OrigN = Profile->getBBCount(BB, 0.0);
-            bool OnPathToCand =
-                (BB == OtherPathEntry || MA.getDT()->dominates(BB, Cand));
-            BBExec = OnPathToCand ? std::max(OrigN, MatchC.NMerged) : OrigN;
-          }
           if (auto *BI = dyn_cast<BranchInst>(BB->getTerminator()))
             if (BI->isConditional())
               RepSelectCost +=
-                  BBExec * CM.getSelectCost(BI->getCondition(), ConstTrue, DL);
+                  CM.getSelectCost(BI->getCondition(), ConstTrue, DL);
           bool HasGuardedSideEffect = false;
           for (Instruction &I : *BB) {
             if (I.isTerminator() || isa<PHINode>(&I))
@@ -1226,9 +1138,9 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
               if (RegionReplicator::isSafeForPredicatedRMW(SI, MA.getDT(),
                                                            DivTerm)) {
                 RepSelectCost +=
-                    BBExec * CM.getSafeRMWSelectCost(SI->getValueOperand(), DL);
+                    CM.getSafeRMWSelectCost(SI->getValueOperand(), DL);
                 RepGuardCost +=
-                    BBExec * CM.getSafeRMWLoadCost(
+                    CM.getSafeRMWLoadCost(
                                  SI->getValueOperand()->getType(), DL);
               } else {
                 HasGuardedSideEffect = true;
@@ -1238,24 +1150,16 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
             }
           }
           if (HasGuardedSideEffect)
-            RepGuardCost += BBExec * CM.CostSplit1Way; // GuardedBBs = kappa1
+            RepGuardCost += CM.CostSplit1Way; // GuardedBBs = kappa1
         }
       }
 
-      // U2c: Zero-count skip + tighter admissible upper-bound prune using
-      // Match block's counts (including provable minimum Guard+Spec cost).
-      if (MatchC.HasProfile && MatchC.NMerged <= 1e-12) {
-        ++NumPruned;
-        continue;
-      }
       BasicBlock *CandMergeBB = nullptr;
       bool CandIsCanon = DDGB2BMelder::isCanonicalDiamond(
           MA.getDivergentBlock(), Left, Right, CandMergeBB);
-      double CandOuterCredit =
-          CandIsCanon ? MatchC.outerBranchCost(CM.CostSplit1Way, CM.CostSplit2Way)
-                      : 0.0;
+      double CandOuterCredit = CandIsCanon ? CM.CostSplit2Way : 0.0;
       double PairUB = Melder.estimateBlockPairNetGainUpperBound(
-          Left, Right, MatchC, CandIsCanon, CandMergeBB, CandOuterCredit);
+          Left, Right, CandIsCanon, CandMergeBB, CandOuterCredit);
       double UB = PairUB +
                   (NeedsRep ? (OuterCredit - RepSelectCost - RepGuardCost)
                             : 0.0);
@@ -1273,8 +1177,8 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       ++NumEvaluated;
       B2BPlan Plan = Melder.planBlockPair(Left, Right, MA.getDivergentBlock(),
                                           MA.getDivergentCondition(),
-                                          /*ExplicitMergeBB=*/nullptr, DepthL,
-                                          DepthR, AllowNegativeGain);
+                                          /*ExplicitMergeBB=*/nullptr, 0,
+                                          0, AllowNegativeGain);
       DARMCostTerms B2RTerms;
       B2RTerms.addScaled(Plan.Cost.toCostTerms(), 1.0);
       double UsedOuterCredit = Plan.Cost.OuterBranchCredit;
@@ -1383,8 +1287,7 @@ bool RegionMelder::merge(unsigned Index) {
       EntryBlockR = EntryBlocks.second;
       if (B2BPlanOut.IsCanonicalDiamond) {
         DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
-        Melder.setProfile(Profile);
-        if (SandboxDryRun)
+            if (SandboxDryRun)
           Melder.setSilentDryRun(true, HashFnNameOverride);
         INFO << "DDG-B2B committing canonical diamond merge (NetGain="
              << B2BPlanOut.Cost.getNetGain() << ")\n";
@@ -1467,7 +1370,7 @@ bool RegionMelder::merge(unsigned Index) {
     // replicate the region
     RegionReplicator RR(MA, ExpandingLeft);
     Region *ReplicatedR =
-        RR.replicate(ExpandedBlock, MatchedBlock, RToReplicate, Profile);
+        RR.replicate(ExpandedBlock, MatchedBlock, RToReplicate);
     PredicatedRMWInsts = RR.getPredicatedRMWInsts();
 
     // prepare for melding
@@ -1693,25 +1596,6 @@ void RegionMelder::runUnpredicationPass() {
           BasicBlock *TailBlock =
               SplitBlock(Split2, NextR.getEnd()->getNextNode(), nullptr,
                          nullptr, nullptr, "predication.tail");
-          if (Profile && Profile->hasProfile()) {
-            // TailBlock inherits BB's original terminator & count
-            Profile->copyBBProfile(TailBlock, BB);
-            double NBB = Profile->getBBCount(BB, 0.0);
-            DARMBranchProf DivBP;
-            double NL = NBB, NR = NBB, NBoth = NBB;
-            if (Profile->getBranchProf(MA.getDivergentBlock(), DivBP)) {
-              double Tot = DivBP.total();
-              if (Tot > 0.0) {
-                NL = NBB * (DivBP.nL() / Tot);
-                NR = NBB * (DivBP.nR() / Tot);
-                NBoth = NBB * (DivBP.Both / Tot);
-              }
-            }
-            Profile->setBBCount(Split1, Range.splitToTrue() ? NL : NR);
-            Profile->setBBCount(Split2, Range.splitToTrue() ? NR : NL);
-            Profile->setBranchProf(BB, std::max(0.0, NL - NBoth),
-                                   std::max(0.0, NR - NBoth), NBoth);
-          }
 
           Instruction *OldBr = BB->getTerminator();
           BasicBlock *TrueT = Range.splitToTrue() ? Split1 : Split2;
@@ -1769,26 +1653,6 @@ void RegionMelder::runUnpredicationPass() {
     BasicBlock *TailBlock =
         SplitBlock(SplitBb, Range.getEnd()->getNextNode(), nullptr, nullptr,
                    nullptr, "predication.tail");
-    if (Profile && Profile->hasProfile()) {
-      Profile->copyBBProfile(TailBlock, BB);
-      double NBB = Profile->getBBCount(BB, 0.0);
-      DARMBranchProf DivBP;
-      double NSide = NBB;
-      if (Profile->getBranchProf(MA.getDivergentBlock(), DivBP)) {
-        double Tot = DivBP.total();
-        if (Tot > 0.0)
-          NSide = NBB * ((Range.splitToTrue() ? DivBP.nL() : DivBP.nR()) / Tot);
-      }
-      Profile->setBBCount(SplitBb, NSide);
-      double NSkip = std::max(0.0, NBB - NSide);
-      double Both = std::min(NSide, NSkip);
-      if (Range.splitToTrue())
-        Profile->setBranchProf(BB, std::max(0.0, NSide - Both),
-                               std::max(0.0, NSkip - Both), Both);
-      else
-        Profile->setBranchProf(BB, std::max(0.0, NSkip - Both),
-                               std::max(0.0, NSide - Both), Both);
-    }
     // now only execute the splitBlock conditionally
     Instruction *OldBr = BB->getTerminator();
     BasicBlock *TrueTarget = nullptr;
@@ -1871,8 +1735,6 @@ BasicBlock *RegionMelder::simplifyRegion(BasicBlock *Exit, BasicBlock *Entry) {
   Function *ParentFunc = MA.getParentFunction();
   BasicBlock *NewExit = BasicBlock::Create(ParentFunc->getContext(), "new.exit",
                                            ParentFunc, Exit);
-  if (Profile && Profile->hasProfile())
-    Profile->setBBCount(NewExit, Profile->getBBCount(Entry, 0.0));
   // add a jump from new exit to old exit
   BranchInst::Create(Exit, NewExit);
   Region *MergedR = MA.getRI()->getRegionFor(Entry);
@@ -1936,13 +1798,6 @@ void RegionMelder::mergeOutsideDefsAtEntry() {
     BasicBlock *UnifyBB =
         BasicBlock::Create(MA.getParentFunction()->getContext(), "unify.bb",
                            MA.getParentFunction(), EntryBlockL);
-    if (Profile && Profile->hasProfile()) {
-      DARMPairCounts UC = Profile->getPairCounts(
-          MA.getDivergentBlock(), EntryBlockL, EntryBlockR, /*IsB2B=*/false);
-      Profile->recordMergedBlock(UnifyBB, EntryBlockL, EntryBlockR, UC.NMerged);
-      Profile->setBranchProf(UnifyBB, std::max(0.0, UC.NL - UC.NBoth),
-                             std::max(0.0, UC.NR - UC.NBoth), UC.NBoth);
-    }
     BranchInst::Create(UnifyBB, UnifyBB, MA.getDivergentCondition(), UnifyBB);
 
     for (auto &PHI : EntryBlockL->phis()) {

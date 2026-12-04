@@ -15,7 +15,6 @@
 #ifndef LLVM_TRANSFORMS_CFMELDER_REGIONGROUPINGDP_H
 #define LLVM_TRANSFORMS_CFMELDER_REGIONGROUPINGDP_H
 
-#include "DARMProfile.h"
 #include "MultiWayMelder.h"
 #include "SpillChecker.h"
 #include "llvm/ADT/DenseMap.h"
@@ -95,7 +94,7 @@ public:
   static RegionGroupingNodeResult solveNode(
       Function &F, BasicBlock *NodeBB, DominatorTree &DT,
       PostDominatorTree &PDT, LoopInfo &LI, const TargetTransformInfo &TTI,
-      GPUDivergenceAnalysis *GPUDA, AAResults *AA, DARMProfileInfo *Profile,
+      GPUDivergenceAnalysis *GPUDA, AAResults *AA,
       bool ForceMerging, bool SkipUniformBranch, bool NoSimplifyCFG,
       bool EmitAudit,
       const DenseMap<BasicBlock *, double> &NodeDP,
@@ -108,7 +107,7 @@ public:
   /// Spill(sandbox) <= SpillCheck.getBaselineSpill().
   static bool checkPlanFeasibleInSandbox(
       Function &F, ArrayRef<TreePlanStep> Plan, const TargetTransformInfo &TTI,
-      DARMProfileInfo *Profile, bool ForceMerging, bool SkipUniformBranch,
+      bool ForceMerging, bool SkipUniformBranch,
       bool NoSimplifyCFG, SpillChecker &SpillCheck,
       uint64_t *OutSpill = nullptr);
 
@@ -119,7 +118,7 @@ public:
                         PostDominatorTree &TPDT, LoopInfo &TLI,
                         const TargetTransformInfo &TTI,
                         GPUDivergenceAnalysis *TGPUDA, AAResults *TAA,
-                        DARMProfileInfo *TProfile, bool ForceMerging,
+                        bool ForceMerging,
                         bool SkipUniformBranch, bool NoSimplifyCFG,
                         bool IsSandbox, StringRef OrigFnName);
 };

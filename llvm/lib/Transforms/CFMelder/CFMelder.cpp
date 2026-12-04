@@ -12,7 +12,6 @@
 //===----------------------------------------------------------------------===//
 #include "llvm/Transforms/CFMelder/CFMelder.h"
 #include "CFMelderUtils.h"
-#include "DARMProfile.h"
 #include "DDGB2BMelder.h"
 #include "MultiWayMelder.h"
 #include "RegionGroupingDP.h"
@@ -279,11 +278,6 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // if (RunCFMeldingOnlyOnFunction.size() > 0 && !F.getName().contains(RunCFMeldingOnlyOnFunction))
   //   return false;
 
-  // Load dynamic wavefront execution profile (if -darm-profile=<file> given)
-  // BEFORE any CFMelder transformation mutates the CFG.
-  DARMProfileInfo FuncProfile;
-  FuncProfile.loadForFunction(F);
-
   // Initialize sandbox llc scratch-spill hard constraint (v4.2b) on the
   // pre-merge (post-canonicalization) baseline function, and publish the
   // measured baseline gfx906 occupancy O_f to DARMCostModel (v4.3).
@@ -307,8 +301,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // patterns are unified directly inside TreeDP so outer R2R/B2R and inner
   // multi-way clusterings compete under the exact same evaluate() objective.
   if (B2BMeldingMode == CFMelderB2BMode::DDG && !EnableRegionTreeDP) {
-    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging,
-                            &FuncProfile)) {
+    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging)) {
       Changed = true;
       if (!NoSimplifyCFGAfterMelding) {
         if (simplifyFunction(F, TTI)) {
@@ -480,7 +473,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
           BasicBlock *UBB = CandBBs[U];
           const auto &DirCh = AllChildrenMap[UBB];
           RegionGroupingNodeResult NRes = RegionGroupingDP::solveNode(
-              F, UBB, DT, PDT, LI, TTI, GPUDA.get(), AA, &FuncProfile,
+              F, UBB, DT, PDT, LI, TTI, GPUDA.get(), AA,
               ForceMerging, SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
               AuditRegionTreeDP, NodeDP, NodeBestPlan, DirCh, AllChildrenMap,
               GroupDPStats, SpillCheck.isActive() ? &SpillCheck : nullptr);
@@ -527,7 +520,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
           if (RejectedBBs.count(BBPtr))
             continue;
           RegionGroupingNodeResult SRes = RegionGroupingDP::solveNode(
-              F, BBPtr, DT, PDT, LI, TTI, GPUDA.get(), AA, &FuncProfile,
+              F, BBPtr, DT, PDT, LI, TTI, GPUDA.get(), AA,
               ForceMerging, SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
               AuditRegionTreeDP, EmptyDP, EmptyPlans, NoChildren,
               AllChildrenMap, GroupDPStats, &SpillCheck);
@@ -572,7 +565,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
           if (ChosenRoots.size() >= 2 ||
               (!ChosenRoots[0].Ranked[0].MergedAtNode)) {
             WholeFeasible = RegionGroupingDP::checkPlanFeasibleInSandbox(
-                F, CombinedSteps, TTI, &FuncProfile, ForceMerging,
+                F, CombinedSteps, TTI, ForceMerging,
                 SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding, SpillCheck,
                 &WholeSpill);
           }
@@ -607,7 +600,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                 SmallVector<TreePlanStep, 64> Trial = FinalSteps;
                 Trial.append(Cand.Plan.begin(), Cand.Plan.end());
                 if (RegionGroupingDP::checkPlanFeasibleInSandbox(
-                        F, Trial, TTI, &FuncProfile, ForceMerging,
+                        F, Trial, TTI, ForceMerging,
                         SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
                         SpillCheck)) {
                   FinalSteps = std::move(Trial);
@@ -643,7 +636,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                                                               TTI);
             if (RegionGroupingDP::applyStep(
                     F, *ES.second, BB, DT, PDT, LI, TTI, GPUDA.get(), AA,
-                    &FuncProfile, ForceMerging, SkipUniformBranchInDDG,
+                    ForceMerging, SkipUniformBranchInDDG,
                     NoSimplifyCFGAfterMelding, /*IsSandbox=*/false,
                     F.getName())) {
               AnyCommitted = true;
@@ -685,7 +678,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                                                                 TTI);
               if (RegionGroupingDP::applyStep(
                       F, *ES.second, BB, DT, PDT, LI, TTI, GPUDA.get(), AA,
-                      &FuncProfile, ForceMerging, SkipUniformBranchInDDG,
+                      ForceMerging, SkipUniformBranchInDDG,
                       NoSimplifyCFGAfterMelding, /*IsSandbox=*/false,
                       F.getName())) {
                 TreeMergedAny = true;
@@ -709,7 +702,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
           if (RejectedBBs.count(BBPtr))
             continue;
           RegionGroupingNodeResult SRes = RegionGroupingDP::solveNode(
-              F, BBPtr, DT, PDT, LI, TTI, GPUDA.get(), AA, &FuncProfile,
+              F, BBPtr, DT, PDT, LI, TTI, GPUDA.get(), AA,
               ForceMerging, SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
               AuditRegionTreeDP, EmptyDP, EmptyPlans, NoChildren,
               AllChildrenMap, GroupDPStats, nullptr);
@@ -717,7 +710,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
               !SRes.BestPlan.empty() &&
               RegionGroupingDP::applyStep(
                   F, SRes.BestPlan.back(), BBPtr, DT, PDT, LI, TTI, GPUDA.get(),
-                  AA, &FuncProfile, ForceMerging, SkipUniformBranchInDDG,
+                  AA, ForceMerging, SkipUniformBranchInDDG,
                   NoSimplifyCFGAfterMelding, /*IsSandbox=*/false,
                   F.getName())) {
             LocalChange = true;
@@ -781,7 +774,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             // skip unprofitable melding (unless DDG B2B will evaluate NetGain)
             if (!TryDDGB2B && !MA.isRegionMatchProfitable(I))
               continue;
-            RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI, &FuncProfile);
+            RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI);
             if (RM.merge(I)) {
               LocalChange = true;
               MA.recomputeControlFlowAnalyses();
@@ -835,8 +828,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // flattening.
   if (B2BMeldingMode == CFMelderB2BMode::DDG && !EnableRegionTreeDP &&
       MainLoopChanged) {
-    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging,
-                            &FuncProfile)) {
+    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging)) {
       Changed = true;
       if (!NoSimplifyCFGAfterMelding) {
         if (simplifyFunction(F, TTI)) {
@@ -854,14 +846,11 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     if (SpillCheck.isActive()) {
       ValueToValueMapTy VMap;
       Function *TmpF = CloneFunction(&F, VMap);
-      DARMProfileInfo TmpProfile;
-      if (FuncProfile.hasProfile())
-        TmpProfile = FuncProfile.cloneViaVMap(VMap);
       DominatorTree TmpDT(*TmpF);
       PostDominatorTree TmpPDT(*TmpF);
       LoopInfo TmpLI(TmpDT);
       if (DDGB2BMelder::flattenDivergentPureDiamonds(
-              *TmpF, TmpDT, TmpPDT, TmpLI, TTI, ForceMerging, &TmpProfile)) {
+              *TmpF, TmpDT, TmpPDT, TmpLI, TTI, ForceMerging)) {
         canonicalizePHIIncomingOrder(*TmpF);
         if (!SpillCheck.isFeasible(*TmpF, F.getName())) {
           AllowFlatten = false;
@@ -872,8 +861,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
     if (AllowFlatten &&
         DDGB2BMelder::flattenDivergentPureDiamonds(F, DT, PDT, LI, TTI,
-                                                   ForceMerging,
-                                                   &FuncProfile)) {
+                                                   ForceMerging)) {
       Changed = true;
       if (!NoSimplifyCFGAfterMelding) {
         if (simplifyFunction(F, TTI)) {

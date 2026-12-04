@@ -1,7 +1,6 @@
 #ifndef LLVM_LIB_TRANSFORMS_REGION_REPLICATOR_H
 #define LLVM_LIB_TRANSFORMS_REGION_REPLICATOR_H
 
-#include "DARMProfile.h"
 #include "RegionAnalyzer.h"
 
 namespace llvm {
@@ -30,8 +29,7 @@ public:
 
   // expands SingleBB to have the same control flow as R
   Region *replicate(BasicBlock *ExpandedBlock, BasicBlock *MatchedBlock,
-                    Region *RegionToReplicate,
-                    DARMProfileInfo *Profile = nullptr);
+                    Region *RegionToReplicate);
   void getBasicBlockMapping(DenseMap<BasicBlock *, BasicBlock *> &Map,
                             bool IsExpandingLeft);
   const SmallPtrSet<const Instruction *, 32> &getPredicatedRMWInsts() const {

@@ -691,11 +691,9 @@ double DDGB2BMelder::estimateBlockPairBenefitUpperBound(
 }
 
 double DDGB2BMelder::estimateBlockPairNetGainUpperBound(
-    BasicBlock *LeftBB, BasicBlock *RightBB, const DARMPairCounts &PairC,
+    BasicBlock *LeftBB, BasicBlock *RightBB,
     bool IsCanonicalDiamond, BasicBlock *MergeBB, double OuterBrCredit) const {
   if (!LeftBB || !RightBB)
-    return 0.0;
-  if (PairC.HasProfile && PairC.NMerged <= 1e-12)
     return 0.0;
 
   const DARMCostModel &CM = getDARMCostModel();
@@ -890,21 +888,17 @@ double DDGB2BMelder::estimateBlockPairNetGainUpperBound(
     }
   }
 
-  const double NM = PairC.NMerged;
-  const double SL = std::max(0.0, NM - PairC.NL);
-  const double SR = std::max(0.0, NM - PairC.NR);
-  const double K1 = NM * CM.CostSplit1Way;
-  const double K2 = NM * std::min(CM.CostSplit2Way, 2.0 * CM.CostSplit1Way);
-  // Case LR (both sides guarded) still pays MandatorySpecWL/WR!
-  double MinGuardSpec = K2 + SL * MandatorySpecWL + SR * MandatorySpecWR;
+  const double K1 = CM.CostSplit1Way;
+  const double K2 = std::min(CM.CostSplit2Way, 2.0 * CM.CostSplit1Way);
+  double MinGuardSpec = K2;
   if (!MustGuardL && !MustGuardR)
-    MinGuardSpec = std::min(MinGuardSpec, SL * ExcessSpecWL + SR * ExcessSpecWR);
-  if (!MustGuardR)
-    MinGuardSpec =
-        std::min(MinGuardSpec, K1 + SL * MandatorySpecWL + SR * ExcessSpecWR);
-  if (!MustGuardL)
-    MinGuardSpec =
-        std::min(MinGuardSpec, K1 + SL * ExcessSpecWL + SR * MandatorySpecWR);
+    MinGuardSpec = 0.0;
+  else if (!MustGuardR || !MustGuardL)
+    MinGuardSpec = std::min(MinGuardSpec, K1);
+  (void)MandatorySpecWL;
+  (void)MandatorySpecWR;
+  (void)ExcessSpecWL;
+  (void)ExcessSpecWR;
 
   // 3) Provable lower bound on mandatory external Exit-PHI selects (identical
   //    to UnmodeledExitSel for canonical diamonds).
@@ -926,11 +920,11 @@ double DDGB2BMelder::estimateBlockPairNetGainUpperBound(
       bool InL = (IL && IL->getParent() == LeftBB);
       bool InR = (IR && IR->getParent() == RightBB);
       if (!InL && !InR && SeenUnm.insert({VL, VR}).second)
-        MinExitSel += NM * CM.getSelectCost(VL, VR, DL);
+        MinExitSel += CM.getSelectCost(VL, VR, DL);
     }
   }
 
-  return PairC.NBoth * MaxDivBen + (IsCanonicalDiamond ? OuterBrCredit : 0.0) -
+  return MaxDivBen + (IsCanonicalDiamond ? OuterBrCredit : 0.0) -
          MinGuardSpec - MinExitSel;
 }
 
@@ -955,80 +949,22 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   }
 
   const DARMCostModel &CM = getDARMCostModel();
-  const DARMPairCounts PairC =
-      Profile
-          ? Profile->getPairCounts(DivergentBB, LeftBB, RightBB,
-                                   Plan.IsCanonicalDiamond && !ExplicitMergeBB,
-                                   NestedDepthL, NestedDepthR)
-          : DARMPairCounts::fromDefaultProb(
-                getDARMDefaultDivProb(),
-                std::pow(0.5 * (1.0 + getDARMDefaultDivProb()),
-                         static_cast<double>(NestedDepthL)),
-                std::pow(0.5 * (1.0 + getDARMDefaultDivProb()),
-                         static_cast<double>(NestedDepthR)));
-  const double NMerged = PairC.NMerged;
-  const double SafeScale = (NMerged > 1e-12) ? NMerged : 1.0;
-  const double MergeMult = (NMerged > 1e-12) ? (PairC.NBoth / SafeScale) : 0.0;
-  const double SpecLCount = std::max(0.0, NMerged - PairC.NL);
-  const double SpecRCount = std::max(0.0, NMerged - PairC.NR);
-  const double SpecLMult = (NMerged > 1e-12) ? (SpecLCount / SafeScale) : 0.0;
-  const double SpecRMult = (NMerged > 1e-12) ? (SpecRCount / SafeScale) : 0.0;
-  const double OuterBrCredit =
-      (Plan.IsCanonicalDiamond && NMerged > 1e-12)
-          ? (ExplicitMergeBB
-                 ? (PairC.NBoth * CM.CostSplit2Way +
-                    std::max(0.0, NMerged - PairC.NBoth) * CM.CostSplit1Way)
-                 : PairC.outerBranchCost(CM.CostSplit1Way, CM.CostSplit2Way))
-          : 0.0;
-  const double OuterBrNorm =
-      (Plan.IsCanonicalDiamond && NMerged > 1e-12) ? (OuterBrCredit / SafeScale)
-                                                   : 0.0;
+  // Static mode (p = 1.0): uniform wavefront divergence counts.
+  const double NMerged = 1.0;
+  const double MergeMult = 1.0;
+  const double SpecLCount = 0.0;
+  const double SpecRCount = 0.0;
+  const double SpecLMult = 0.0;
+  const double SpecRMult = 0.0;
+  const double OuterBrCredit = Plan.IsCanonicalDiamond ? CM.CostSplit2Way : 0.0;
+  const double OuterBrNorm = OuterBrCredit;
 
-  // U2c fast early exits BEFORE building DDGs / Stage1Instance / calling ILP:
-  // 1) Zero-execution-count block pairs (n_merged == 0 under profile):
-  //    Every cost term is 0, so ILP has nothing to optimize.
-  if (PairC.HasProfile && NMerged <= 1e-12) {
-    Plan.Cost.IsCanonicalDiamond = false;
-    Plan.Cost.NMergedCount = 0.0;
-    Plan.Cost.OuterBranchCredit = 0.0;
-    if (!Plan.IsCanonicalDiamond || AllowUnprofitablePlan) {
-      // Non-canonical caller (e.g. R2R/MultiWay region) may still emit this
-      // dead block pair if other blocks in the region are hot; build a valid
-      // O(|L|+|R|) 0-merge guarded segment plan with zero ILP calls.
-      B2BSegment Seg;
-      Seg.IsBranch = true;
-      for (Instruction &I : *LeftBB) {
-        if (isa<PHINode>(&I) || I.isTerminator() ||
-            isa<DbgInfoIntrinsic>(&I) || I.isLifetimeStartOrEnd())
-          continue;
-        Seg.BranchLeftInsts.push_back(&I);
-        Plan.Steps.push_back({B2BStep::BRANCH_L, &I, nullptr, false});
-      }
-      for (Instruction &I : *RightBB) {
-        if (isa<PHINode>(&I) || I.isTerminator() ||
-            isa<DbgInfoIntrinsic>(&I) || I.isLifetimeStartOrEnd())
-          continue;
-        Seg.BranchRightInsts.push_back(&I);
-        Plan.Steps.push_back({B2BStep::BRANCH_R, nullptr, &I, false});
-      }
-      if (!Seg.BranchLeftInsts.empty() && !Seg.BranchRightInsts.empty()) {
-        Plan.Cost.NumBranch2Way = 1;
-        Plan.Segments.push_back(std::move(Seg));
-      } else if (!Seg.BranchLeftInsts.empty() ||
-                 !Seg.BranchRightInsts.empty()) {
-        Plan.Cost.NumBranch1Way = 1;
-        Plan.Segments.push_back(std::move(Seg));
-      }
-    }
-    return Plan;
-  }
-
-  // 2) Admissible O(|L|+|R|) upper-bound prune for canonical diamonds:
-  //    If the provable upper bound on NetGain cannot be profitable, skip
-  //    DDG construction, Stage-1 instance building, and HiGHS/LagFlow ILP.
+  // Admissible O(|L|+|R|) upper-bound prune for canonical diamonds:
+  // If the provable upper bound on NetGain cannot be profitable, skip
+  // DDG construction, Stage-1 instance building, and HiGHS/LagFlow ILP.
   if (Plan.IsCanonicalDiamond && !AllowUnprofitablePlan) {
     double PairUB = estimateBlockPairNetGainUpperBound(
-        LeftBB, RightBB, PairC, /*IsCanonicalDiamond=*/true, Plan.MergeBB,
+        LeftBB, RightBB, /*IsCanonicalDiamond=*/true, Plan.MergeBB,
         OuterBrCredit);
     if (!CM.isProfitableGain(PairUB + 1e-7)) {
       Plan.Cost.IsCanonicalDiamond = false;
@@ -2328,7 +2264,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
             Cost.NumMerged++;
             if (St.SwapRightOperands)
               Cost.NumCommutativeSwaps++;
-            Cost.DivBenefit += PairC.NBoth * getPairBenefit(U, V);
+            Cost.DivBenefit += getPairBenefit(U, V);
 
             unsigned NumOps = U->getNumOperands();
             for (unsigned K = 0; K < NumOps; ++K) {
@@ -2872,8 +2808,6 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
 
   // Create initial shared block right before MergeBB
   BasicBlock *CurBB = BasicBlock::Create(Ctx, "b2b.shared", F, MergeBB);
-  if (Profile && Profile->hasProfile())
-    Profile->recordMergedBlock(CurBB, LeftBB, RightBB, Plan.Cost.NMergedCount);
 
   // Redirect DivergentBB unconditionally into CurBB (Cond remains valid in
   // DivergentBB and dominates all generated blocks!)
@@ -2992,14 +2926,6 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
           HasL ? BasicBlock::Create(Ctx, "b2b.then", F, JoinBB) : JoinBB;
       BasicBlock *ElseBB =
           HasR ? BasicBlock::Create(Ctx, "b2b.else", F, JoinBB) : JoinBB;
-      if (Profile && Profile->hasProfile()) {
-        Profile->recordMergedBlock(JoinBB, LeftBB, RightBB,
-                                   Plan.Cost.NMergedCount);
-        if (HasL)
-          Profile->copyBBProfile(ThenBB, LeftBB);
-        if (HasR)
-          Profile->copyBBProfile(ElseBB, RightBB);
-      }
 
       createCleanCondBranch(Cond, ThenBB, ElseBB, CurBB);
 
@@ -3272,28 +3198,6 @@ bool DDGB2BMelder::emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
           HasL ? BasicBlock::Create(Ctx, "mw.then", F, SegJoin) : SegJoin;
       BasicBlock *ElseBB =
           HasR ? BasicBlock::Create(Ctx, "mw.else", F, SegJoin) : SegJoin;
-      if (Profile && Profile->hasProfile()) {
-        Profile->recordMergedBlock(SegJoin, Plan.LeftBB, Plan.RightBB,
-                                   Plan.Cost.NMergedCount);
-        if (HasL)
-          Profile->copyBBProfile(ThenBB, Plan.LeftBB);
-        if (HasR)
-          Profile->copyBBProfile(ElseBB, Plan.RightBB);
-        double NL = Profile->getBBCount(Plan.LeftBB, 0.0);
-        double NR = Profile->getBBCount(Plan.RightBB, 0.0);
-        double NM = Plan.Cost.NMergedCount;
-        double Both = std::max(0.0, NL + NR - NM);
-        double OnlyL = std::max(0.0, NL - Both);
-        double OnlyR = std::max(0.0, NR - Both);
-        if (HasL && HasR)
-          Profile->setBranchProf(CurBB, OnlyL, OnlyR, Both);
-        else if (HasL)
-          Profile->setBranchProf(CurBB, OnlyL, std::max(0.0, NM - NL),
-                                 std::min(NL, std::max(0.0, NM - NL)));
-        else if (HasR)
-          Profile->setBranchProf(CurBB, std::max(0.0, NM - NR), OnlyR,
-                                 std::min(NR, std::max(0.0, NM - NR)));
-      }
 
       createCleanCondBranch(Cond, ThenBB, ElseBB, CurBB);
 
@@ -3622,8 +3526,7 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
                                                 PostDominatorTree &PDT,
                                                 LoopInfo &LI,
                                                 const TargetTransformInfo &TTI,
-                                                bool ForceMerging,
-                                                DARMProfileInfo *Profile) {
+                                                bool ForceMerging) {
   const DARMCostModel &CM = getDARMCostModel();
   if (!CM.EnablePureDiamondFlatten)
     return false;
@@ -3754,29 +3657,16 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
       if (TotalAfter > CM.PureFlatMaxBlockInsts)
         continue;
 
-      // U2b: Evaluate pure diamond/triangle flattening via unified dynamic
-      // wavefront execution counts in DARMCostModel::evaluate().
-      DARMPairCounts FlatC =
-          Profile ? Profile->getPairCounts(H, TBB, FBB, /*IsB2B=*/true)
-                  : DARMPairCounts::fromDefaultProb(getDARMDefaultDivProb());
+      // Evaluate pure diamond/triangle flattening in static mode (p = 1.0).
       DARMCostTerms FlatTerms;
       if (Shape == ShapeKind::Diamond) {
-        FlatTerms.EliminatedBranchCredit =
-            FlatC.outerBranchCost(CM.CostSplit1Way, CM.CostSplit2Way);
-        FlatTerms.SpecCost = std::max(0.0, FlatC.NMerged - FlatC.NL) * CostT +
-                             std::max(0.0, FlatC.NMerged - FlatC.NR) * CostF;
-      } else if (Shape == ShapeKind::TriangleT) {
-        FlatTerms.EliminatedBranchCredit = FlatC.NBr * CM.CostSplit1Way;
-        bool IsLadderSpine = FlattenedLadderBBs.count(TBB) != 0;
-        if (!IsLadderSpine)
-          FlatTerms.SpecCost = std::max(0.0, FlatC.NMerged - FlatC.NL) * CostT;
+        FlatTerms.EliminatedBranchCredit = CM.CostSplit2Way;
       } else {
-        FlatTerms.EliminatedBranchCredit = FlatC.NBr * CM.CostSplit1Way;
-        bool IsLadderSpine = FlattenedLadderBBs.count(FBB) != 0;
-        if (!IsLadderSpine)
-          FlatTerms.SpecCost = std::max(0.0, FlatC.NMerged - FlatC.NR) * CostF;
+        FlatTerms.EliminatedBranchCredit = CM.CostSplit1Way;
       }
-      FlatTerms.SelectCost = FlatC.NMerged * SelectCost;
+      FlatTerms.SelectCost = SelectCost;
+      (void)CostT;
+      (void)CostF;
 
       double NetGain = CM.evaluate(FlatTerms);
       if (!CM.isProfitableGain(NetGain))

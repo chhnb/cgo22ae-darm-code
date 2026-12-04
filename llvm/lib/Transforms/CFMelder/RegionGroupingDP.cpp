@@ -139,7 +139,7 @@ static bool sameMatchSig(const MatchSig &A, const MatchSig &B) {
 static double evalTwoWayAt(
     BasicBlock *BB, DominatorTree &TDT, PostDominatorTree &TPDT, LoopInfo &TLI,
     const TargetTransformInfo &TTI, GPUDivergenceAnalysis *TGPUDA,
-    AAResults *TAA, DARMProfileInfo *TProfile, bool ForceMerging,
+    AAResults *TAA, bool ForceMerging,
     bool SkipUniformBranch, bool IsSandbox, StringRef OrigFnName,
     bool &OutUseOpaqueTail, std::string &OutKind, MatchSig &OutRMSig,
     RegionGroupingDPStats &Stats,
@@ -159,7 +159,7 @@ static double evalTwoWayAt(
   if (!IsFullMW) {
     double G = 0.0;
     if (MultiWayMelder::evaluateOpaqueTailAt(BB, TDT, TLI, TTI, TGPUDA, TAA,
-                                             ForceMerging, TProfile, G,
+                                             ForceMerging, G,
                                              OrigFnName) &&
         G > 0.0) {
       GainOT = G;
@@ -191,7 +191,7 @@ static double evalTwoWayAt(
         if (IsSandbox)
           Stats.Reevals++;
         Stats.OpCalls++;
-        RegionMelder RM(MA, &TTI, TGPUDA, TAA, &TLI, TProfile);
+        RegionMelder RM(MA, &TTI, TGPUDA, TAA, &TLI);
         if (IsSandbox)
           RM.setSandboxDryRun(true, OrigFnName);
         for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
@@ -269,7 +269,7 @@ bool RegionGroupingDP::applyStep(
     Function &TargetF, const TreePlanStep &Step, BasicBlock *MappedBB,
     DominatorTree &TDT, PostDominatorTree &TPDT, LoopInfo &TLI,
     const TargetTransformInfo &TTI, GPUDivergenceAnalysis *TGPUDA,
-    AAResults *TAA, DARMProfileInfo *TProfile, bool ForceMerging,
+    AAResults *TAA, bool ForceMerging,
     bool SkipUniformBranch, bool NoSimplifyCFG, bool IsSandbox,
     StringRef OrigFnName) {
   if (!MappedBB || MappedBB->getParent() != &TargetF)
@@ -284,13 +284,13 @@ bool RegionGroupingDP::applyStep(
                                            /*AllowOverMaxArms=*/false)) {
       DidMerge = MultiWayMelder::applyIntervalGrouping(
           Pat, Step.Groups, TDT, TPDT, TLI, TTI, TGPUDA, TAA, ForceMerging,
-          TProfile, IsSandbox, OrigFnName);
+          IsSandbox, OrigFnName);
     }
     break;
   }
   case TreeStepKind::OpaqueTail: {
     DidMerge = MultiWayMelder::applyOpaqueTailAt(
-        MappedBB, TDT, TPDT, TLI, TTI, TGPUDA, TAA, ForceMerging, TProfile,
+        MappedBB, TDT, TPDT, TLI, TTI, TGPUDA, TAA, ForceMerging,
         IsSandbox, OrigFnName);
     break;
   }
@@ -298,7 +298,7 @@ bool RegionGroupingDP::applyStep(
     const auto *Replay =
         Step.GreedyReplayPairs.empty() ? nullptr : &Step.GreedyReplayPairs;
     DidMerge = MultiWayMelder::applyGreedyFallbackAt(
-        MappedBB, TDT, TPDT, TLI, TTI, TGPUDA, TAA, ForceMerging, TProfile,
+        MappedBB, TDT, TPDT, TLI, TTI, TGPUDA, TAA, ForceMerging,
         Replay, IsSandbox, OrigFnName);
     break;
   }
@@ -319,7 +319,7 @@ bool RegionGroupingDP::applyStep(
     for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
       if (!TryDDGB2B && !MA.isRegionMatchProfitable(I))
         continue;
-      RegionMelder RM(MA, &TTI, TGPUDA, TAA, &TLI, TProfile);
+      RegionMelder RM(MA, &TTI, TGPUDA, TAA, &TLI);
       if (IsSandbox)
         RM.setSandboxDryRun(true, OrigFnName);
       if (RM.merge(I)) {
@@ -347,16 +347,13 @@ bool RegionGroupingDP::applyStep(
 
 bool RegionGroupingDP::checkPlanFeasibleInSandbox(
     Function &F, ArrayRef<TreePlanStep> Plan, const TargetTransformInfo &TTI,
-    DARMProfileInfo *Profile, bool ForceMerging, bool SkipUniformBranch,
+    bool ForceMerging, bool SkipUniformBranch,
     bool NoSimplifyCFG, SpillChecker &SpillCheck, uint64_t *OutSpill) {
   if (!SpillCheck.isActive() || Plan.empty())
     return true;
 
   ValueToValueMapTy VMap;
   Function *TmpF = CloneFunction(&F, VMap);
-  DARMProfileInfo TmpProfile;
-  if (Profile && Profile->hasProfile())
-    TmpProfile = Profile->cloneViaVMap(VMap);
 
   DominatorTree TmpDT(*TmpF);
   PostDominatorTree TmpPDT(*TmpF);
@@ -386,8 +383,7 @@ bool RegionGroupingDP::checkPlanFeasibleInSandbox(
       TmpGPUDA = std::make_unique<GPUDivergenceAnalysis>(*TmpF, TmpDT, TmpPDT,
                                                          TmpLI, TTI);
     if (applyStep(*TmpF, *ES.second, BB, TmpDT, TmpPDT, TmpLI, TTI,
-                  TmpGPUDA.get(), &TmpAA,
-                  TmpProfile.hasProfile() ? &TmpProfile : nullptr, ForceMerging,
+                  TmpGPUDA.get(), &TmpAA, ForceMerging,
                   SkipUniformBranch, NoSimplifyCFG, /*IsSandbox=*/true,
                   F.getName())) {
       AnyApplied = true;
@@ -404,7 +400,7 @@ bool RegionGroupingDP::checkPlanFeasibleInSandbox(
 static RegionGroupingNodeResult selectFirstFeasibleCandidate(
     Function &F, SmallVectorImpl<RegionGroupingCandidate> &Cands,
     unsigned NumDirectChildren, const TargetTransformInfo &TTI,
-    DARMProfileInfo *Profile, bool ForceMerging, bool SkipUniformBranch,
+    bool ForceMerging, bool SkipUniformBranch,
     bool NoSimplifyCFG, SpillChecker *SpillCheck) {
   auto candPriority = [](char Ch) -> int {
     switch (Ch) {
@@ -453,7 +449,7 @@ static RegionGroupingNodeResult selectFirstFeasibleCandidate(
       Feasible = true;
     } else {
       Feasible = RegionGroupingDP::checkPlanFeasibleInSandbox(
-          F, Cand.Plan, TTI, Profile, ForceMerging, SkipUniformBranch,
+          F, Cand.Plan, TTI, ForceMerging, SkipUniformBranch,
           NoSimplifyCFG, *SpillCheck);
     }
     if (Feasible) {
@@ -477,7 +473,7 @@ static RegionGroupingNodeResult selectFirstFeasibleCandidate(
 RegionGroupingNodeResult RegionGroupingDP::solveNode(
     Function &F, BasicBlock *NodeBB, DominatorTree &DT, PostDominatorTree &PDT,
     LoopInfo &LI, const TargetTransformInfo &TTI, GPUDivergenceAnalysis *GPUDA,
-    AAResults *AA, DARMProfileInfo *Profile, bool ForceMerging,
+    AAResults *AA, bool ForceMerging,
     bool SkipUniformBranch, bool NoSimplifyCFG, bool EmitAudit,
     const DenseMap<BasicBlock *, double> &NodeDP,
     const DenseMap<BasicBlock *, SmallVector<TreePlanStep, 16>> &NodeBestPlan,
@@ -513,7 +509,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
       double GreedyGain = 0.0;
       SmallVector<std::pair<unsigned, unsigned>, 16> WinPairs;
       if (MultiWayMelder::evaluateGreedyFallbackAt(
-              NodeBB, DT, PDT, LI, TTI, GPUDA, AA, ForceMerging, Profile,
+              NodeBB, DT, PDT, LI, TTI, GPUDA, AA, ForceMerging,
               GreedyGain, &WinPairs, F.getName()) &&
           GreedyGain > 0.0 && !WinPairs.empty()) {
         HasFlatSol = true;
@@ -555,7 +551,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
       // Step 5.5: Additive per-interval sequential dispatch cost Disp[l][r].
       double OrigDisp = 0.0;
       SmallVector<SmallVector<double, 16>, 16> Disp;
-      MultiWayMelder::computeIntervalDispatchTable(MWPat, Profile, DL,
+      MultiWayMelder::computeIntervalDispatchTable(MWPat, DL,
                                                    OrigDisp, Disp);
 
       // Step 5.4: Group gain table g[i][j] (0 <= i <= j < N), trying both
@@ -581,9 +577,6 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
         LocalSandboxes++;
         ValueToValueMapTy VMap;
         Function *TmpF = CloneFunction(&F, VMap);
-        DARMProfileInfo TmpProfile;
-        if (Profile && Profile->hasProfile())
-          TmpProfile = Profile->cloneViaVMap(VMap);
 
         WeakTrackingVH TmpNodeVH = VMap[NodeBB];
         DominatorTree TmpDT(*TmpF);
@@ -616,7 +609,6 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
                   *TmpF, TmpDT, TmpPDT, TmpLI, TTI);
             applyStep(*TmpF, *CS.second, TmpBB, TmpDT, TmpPDT, TmpLI, TTI,
                       TmpGPUDA.get(), &TmpAA,
-                      TmpProfile.hasProfile() ? &TmpProfile : nullptr,
                       ForceMerging, SkipUniformBranch, NoSimplifyCFG,
                       /*IsSandbox=*/true, F.getName());
           }
@@ -637,7 +629,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
                 TmpPat.Arms.size() == N) {
               IntervalRowResult Row = MultiWayMelder::evaluateIntervalRowInSandbox(
                   TmpPat, StartI, TmpDT, TmpPDT, TmpLI, TTI, &TmpAA,
-                  TmpProfile.hasProfile() ? &TmpProfile : nullptr, F.getName());
+                  F.getName());
               Stats.OpCalls += Row.NumOpCalls;
               LocalOpCalls += Row.NumOpCalls;
               double CumInner = 0.0;
@@ -877,7 +869,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
     SwCands.push_back(std::move(SkipC));
 
     RegionGroupingNodeResult Res = selectFirstFeasibleCandidate(
-        F, SwCands, DirectChildren.size(), TTI, Profile, ForceMerging,
+        F, SwCands, DirectChildren.size(), TTI, ForceMerging,
         SkipUniformBranch, NoSimplifyCFG, SpillCheck);
     auto NodeT1 = std::chrono::steady_clock::now();
     Stats.TotalEvalMs +=
@@ -906,7 +898,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
   bool UseOT_B = false;
   std::string KindB;
   MatchSig SigB;
-  double ValB = evalTwoWayAt(NodeBB, DT, PDT, LI, TTI, GPUDA, AA, Profile,
+  double ValB = evalTwoWayAt(NodeBB, DT, PDT, LI, TTI, GPUDA, AA,
                              ForceMerging, SkipUniformBranch,
                              /*IsSandbox=*/false, F.getName(), UseOT_B, KindB,
                              SigB, Stats);
@@ -924,9 +916,6 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
     Stats.Sandboxes++;
     ValueToValueMapTy VMap;
     Function *TmpF = CloneFunction(&F, VMap);
-    DARMProfileInfo TmpProfile;
-    if (Profile && Profile->hasProfile())
-      TmpProfile = Profile->cloneViaVMap(VMap);
     DenseMap<const BasicBlock *, const BasicBlock *> InvBBMap;
     for (const BasicBlock &OrigBB : F) {
       auto It = VMap.find(&OrigBB);
@@ -962,8 +951,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
         TmpGPUDA = std::make_unique<GPUDivergenceAnalysis>(*TmpF, TmpDT, TmpPDT,
                                                            TmpLI, TTI);
       applyStep(*TmpF, *CS.second, TmpBB, TmpDT, TmpPDT, TmpLI, TTI,
-                TmpGPUDA.get(), &TmpAA,
-                TmpProfile.hasProfile() ? &TmpProfile : nullptr, ForceMerging,
+                TmpGPUDA.get(), &TmpAA, ForceMerging,
                 SkipUniformBranch, NoSimplifyCFG, /*IsSandbox=*/true,
                 F.getName());
     }
@@ -983,7 +971,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
         MatchSig SigC;
         PostGainC = evalTwoWayAt(
             TmpU, TmpDT, TmpPDT, TmpLI, TTI, TmpGPUDA.get(), &TmpAA,
-            TmpProfile.hasProfile() ? &TmpProfile : nullptr, ForceMerging,
+            ForceMerging,
             SkipUniformBranch, /*IsSandbox=*/true, F.getName(), UseOT_C, KindC,
             SigC, Stats, &InvBBMap, UseOT_B ? -1.0 : ValB,
             UseOT_B ? nullptr : &SigB, &KindB, &ReusedMatch);
@@ -1052,7 +1040,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
   double NestedBestBeforeSpill =
       std::max({ValA, ValB > 0.0 ? ValB : 0.0, ValC > 0.0 ? ValC : 0.0});
   RegionGroupingNodeResult FinalRes = selectFirstFeasibleCandidate(
-      F, AllCands, DirectChildren.size(), TTI, Profile, ForceMerging,
+      F, AllCands, DirectChildren.size(), TTI, ForceMerging,
       SkipUniformBranch, NoSimplifyCFG, SpillCheck);
   bool ChoseFlatMW = (FinalRes.ChoiceChar == 'm');
 
