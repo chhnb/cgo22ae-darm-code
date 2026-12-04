@@ -69,45 +69,52 @@ TAG_SPECS = {
         "fallback_paths": [Path("/tmp/opt_v42d")],
         "desc": "Measured gfx906 instruction-count ablation",
     },
+    "v43": {
+        "ref": "v4.3-final",
+        "with_highs": True,
+        "fallback_paths": [],
+        "desc": "Frozen v4.3 release (cycles + PGO + SpillChecker)",
+    },
 }
 
 CANON_FLAGS = ["-sroa", "-early-cse", "-newgvn", "-instcombine"]
 MAIN_FLAGS = ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp"]
 
-# Real kernel launch workgroup sizes (blockDim) for all 32 dev configs.
+# Per-kernel real launch workgroup sizes (blockDim) for all 32 dev configs,
+# verified from benchmark host launch statements (kernel=N,...).
 CONFIG_WG_SIZE = {
-    "athena_hlld": 256,
-    "cholla_exact": 256,
-    "cholla_hlld": 256,
-    "opencv_hsv_lab": 256,
-    "quantlib_ivol": 256,
-    "rsbench_faddeeva": 256,
-    "su2_ausm_up": 256,
-    "bit_bs32": 32,
-    "bit_bs64": 64,
-    "bit_bs128": 128,
-    "bit_bs256": 256,
-    "dct_bs4": 16,
-    "dct_bs8": 64,
-    "dct_bs16": 256,
-    "lud_bs8": 16,
-    "lud_bs16": 32,
-    "lud_bs32": 64,
-    "lud_bs64": 128,
-    "ms_bs32": 32,
-    "ms_bs64": 64,
-    "ms_bs128": 128,
-    "ms_bs256": 256,
-    "nqu_bs64": 64,
-    "nqu_bs96": 96,
-    "nqu_bs128": 128,
-    "nqu_bs256": 256,
-    "pcm_bs32": 32,
-    "pcm_bs64": 64,
-    "pcm_bs128": 128,
-    "pcm_bs256": 256,
-    "srad_bs16": 256,
-    "srad_bs32": 1024,
+    "athena_hlld": "athena_hlld_kernel=256",
+    "cholla_exact": "cholla_exact_kernel=256",
+    "cholla_hlld": "cholla_hlld_kernel=256",
+    "opencv_hsv_lab": "opencv_hsv_lab_kernel=256",
+    "quantlib_ivol": "quantlib_ivol_kernel=256",
+    "rsbench_faddeeva": "rsbench_faddeeva_kernel=256",
+    "su2_ausm_up": "su2_ausm_up_kernel=256",
+    "bit_bs32": "_ZL11bitonicSortPi=32",
+    "bit_bs64": "_ZL11bitonicSortPi=64",
+    "bit_bs128": "_ZL11bitonicSortPi=128",
+    "bit_bs256": "_ZL11bitonicSortPi=256",
+    "dct_bs4": "_Z27CUDAkernelQuantizationShortPsi=16",
+    "dct_bs8": "_Z27CUDAkernelQuantizationShortPsi=64",
+    "dct_bs16": "_Z27CUDAkernelQuantizationShortPsi=256",
+    "lud_bs8": "_Z12lud_diagonalPfii=8,_Z13lud_perimeterPfii=16,_Z12lud_internalPfii=64",
+    "lud_bs16": "_Z12lud_diagonalPfii=16,_Z13lud_perimeterPfii=32,_Z12lud_internalPfii=256",
+    "lud_bs32": "_Z12lud_diagonalPfii=32,_Z13lud_perimeterPfii=64,_Z12lud_internalPfii=1024",
+    "lud_bs64": "_Z12lud_diagonalPfii=64,_Z13lud_perimeterPfii=128,_Z12lud_internalPfii=1024",
+    "ms_bs32": "_Z13gpu_mergesortPlS_lllP4dim3S1_=32",
+    "ms_bs64": "_Z13gpu_mergesortPlS_lllP4dim3S1_=64",
+    "ms_bs128": "_Z13gpu_mergesortPlS_lllP4dim3S1_=128",
+    "ms_bs256": "_Z13gpu_mergesortPlS_lllP4dim3S1_=256",
+    "nqu_bs64": "_Z24solve_nqueen_cuda_kerneliiPjS_S_S_i=64",
+    "nqu_bs96": "_Z24solve_nqueen_cuda_kerneliiPjS_S_S_i=96",
+    "nqu_bs128": "_Z24solve_nqueen_cuda_kerneliiPjS_S_S_i=128",
+    "nqu_bs256": "_Z24solve_nqueen_cuda_kerneliiPjS_S_S_i=256",
+    "pcm_bs32": "_Z3pcmPi=32",
+    "pcm_bs64": "_Z3pcmPi=64",
+    "pcm_bs128": "_Z3pcmPi=128",
+    "pcm_bs256": "_Z3pcmPi=256",
+    "srad_bs16": "_Z11srad_cuda_1PfS_S_S_S_S_iif=256,_Z11srad_cuda_2PfS_S_S_S_S_iiff=256",
+    "srad_bs32": "_Z11srad_cuda_1PfS_S_S_S_S_iif=1024,_Z11srad_cuda_2PfS_S_S_S_S_iiff=1024",
 }
 
 
@@ -132,11 +139,11 @@ def cpu_jobs():
     return str(os.cpu_count() or 8)
 
 
-def ensure_current_v43(build_dir: Path, rebuild: bool = False):
+def ensure_current_v5(build_dir: Path, rebuild: bool = False):
     opt_bin = build_dir / "bin/opt"
     llc_bin = build_dir / "bin/llc"
     if rebuild or not opt_bin.exists() or not llc_bin.exists():
-        print(f"[build] Building current v4.3 (opt + llc) in {build_dir}...", flush=True)
+        print(f"[build] Building current HEAD v5 (opt + llc) in {build_dir}...", flush=True)
         if not (build_dir / "build.ninja").exists():
             run_cmd([
                 "cmake", "-S", REPO_ROOT / "llvm", "-B", build_dir, "-G", "Ninja",
@@ -256,20 +263,26 @@ def generate_all_irs(
         "v40_PGO_c":    ("v40c",      False, MAIN_FLAGS, True),
         "v42d_static":  ("v42d",      False, MAIN_FLAGS + spill_pin + ["-darm-audit-spill"], False),
         "v42d_PGO":     ("v42d",      False, MAIN_FLAGS + spill_pin + ["-darm-audit-spill"], True),
-        "v43_static":   ("v43",       False, MAIN_FLAGS + ["-darm-cost-mode=cycles", "-darm-audit-spill"], False),
-        "v43_PGO":      ("v43",       False, MAIN_FLAGS + ["-darm-cost-mode=cycles", "-darm-audit-spill"], True),
-        "v43_insts":    ("v43",       False, MAIN_FLAGS + ["-darm-cost-mode=insts", "-darm-audit-spill"], False),
-        "v43_lagflow":  ("v43",       False, MAIN_FLAGS + ["-darm-use-builtin-ilp=false", "-darm-audit-spill"], False),
-        "v43_greedy":   ("v43",       False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false", "-darm-audit-spill"], False),
-        "v43_tier_l1":  ("v43",       False, MAIN_FLAGS + ["-darm-global-load-tier=l1", "-darm-audit-spill"], False),
-        "v43_tier_hbm": ("v43",       False, MAIN_FLAGS + ["-darm-global-load-tier=hbm", "-darm-audit-spill"], False),
-        "v5_core":      ("v43",       False, MAIN_FLAGS, False),
+        "v43_static":   ("v43",       False, MAIN_FLAGS + spill_pin + ["-darm-cost-mode=cycles", "-darm-audit-spill"], False),
+        "v43_PGO":      ("v43",       False, MAIN_FLAGS + spill_pin + ["-darm-cost-mode=cycles", "-darm-audit-spill"], True),
+        "v43_insts":    ("v43",       False, MAIN_FLAGS + spill_pin + ["-darm-cost-mode=insts", "-darm-audit-spill"], False),
+        "v43_lagflow":  ("v43",       False, MAIN_FLAGS + spill_pin + ["-darm-use-builtin-ilp=false", "-darm-audit-spill"], False),
+        "v43_greedy":   ("v43",       False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false"] + spill_pin + ["-darm-audit-spill"], False),
+        "v43_tier_l1":  ("v43",       False, MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=l1", "-darm-audit-spill"], False),
+        "v43_tier_hbm": ("v43",       False, MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=hbm", "-darm-audit-spill"], False),
+        "v5_main":      ("v5",        False, MAIN_FLAGS + ["-darm-cost-mode=cycles", "-darm-audit-occ"], False),
+        "v5_insts":     ("v5",        False, MAIN_FLAGS + ["-darm-cost-mode=insts", "-darm-audit-occ"], False),
+        "v5_lagflow":   ("v5",        False, MAIN_FLAGS + ["-darm-use-builtin-ilp=false", "-darm-audit-occ"], False),
+        "v5_greedy":    ("v5",        False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false", "-darm-audit-occ"], False),
+        "v5_tier_l1":   ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=l1", "-darm-audit-occ"], False),
+        "v5_tier_hbm":  ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=hbm", "-darm-audit-occ"], False),
     }
 
     active_variants = selected_variants or [
         "DARM_orig_c", "v2_c", "v3_c", "v40_static_c", "v40_PGO_c",
         "v42d_static", "v42d_PGO", "v43_static", "v43_PGO",
         "v43_insts", "v43_lagflow", "v43_greedy",
+        "v5_main", "v5_insts", "v5_lagflow", "v5_greedy",
     ]
 
     def run_task(cid, vname):
@@ -279,7 +292,7 @@ def generate_all_irs(
         raw_ll, bc_ll = base_c_map[cid]
         in_ll = bc_ll if use_bc else raw_ll
         extra = ["-run-cfmelding-on-function=mergesort", "-simplifycfg"] if cid.startswith("ms_") else []
-        if vname == "v5_core" and cid in CONFIG_WG_SIZE:
+        if bkey == "v5" and cid in CONFIG_WG_SIZE:
             extra = extra + [f"-darm-wg-size={CONFIG_WG_SIZE[cid]}"]
         pgo_flags = []
         if need_pgo:
@@ -403,18 +416,18 @@ def main():
     args = ap.parse_args()
 
     if args.list_versions:
-        print("Paper reproduction versions (frozen git refs):")
+        print("Paper reproduction versions (frozen git refs + HEAD):")
         for k, s in TAG_SPECS.items():
             print(f"  {k:10s} -> {s['ref']:26s} (HiGHS={s['with_highs']}) : {s['desc']}")
-        print(f"  {'v43':10s} -> {'HEAD (release/v4.3-clean)':26s} (HiGHS=True)  : Main paper method (empirical cycles)")
+        print(f"  {'v5':10s} -> {'HEAD (exp/v5-core)':26s} (HiGHS=True)  : Simplified core method (cycles, production ROCm O_f)")
         return
 
     if not any([args.all, args.build_tags, args.unit, args.generate_ir, args.check_determinism]):
         ap.print_help()
         return
 
-    opt_v43, llc_v43 = ensure_current_v43(args.build_dir, rebuild=args.rebuild)
-    bins = {"v43": opt_v43}
+    opt_v5, llc_v5 = ensure_current_v5(args.build_dir, rebuild=args.rebuild)
+    bins = {"v5": opt_v5}
 
     if args.all or args.build_tags:
         want = args.tags or list(TAG_SPECS.keys())
@@ -432,7 +445,7 @@ def main():
                         break
 
     if args.all or args.unit:
-        run_unit_tests(opt_v43)
+        run_unit_tests(opt_v5)
 
     if args.all or args.generate_ir:
         if args.ir_dir is None:
@@ -440,11 +453,11 @@ def main():
         else:
             generate_all_irs(
                 args.ir_dir, args.prof_dir, args.out_dir, bins,
-                opt_v43, llc_v43, args.variants, args.jobs,
+                opt_v5, llc_v5, args.variants, args.jobs,
             )
 
     if args.all or args.check_determinism:
-        check_determinism(opt_v43, args.ir_dir or (REPO_ROOT / "test_b2b"))
+        check_determinism(opt_v5, args.ir_dir or (REPO_ROOT / "test_b2b"))
 
 
 if __name__ == "__main__":

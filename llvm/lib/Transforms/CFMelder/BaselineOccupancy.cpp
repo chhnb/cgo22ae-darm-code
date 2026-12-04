@@ -44,10 +44,11 @@ static cl::opt<std::string> OccTargetCPU(
     cl::desc("Target GPU architecture for baseline occupancy probe "
              "(default: from function target-cpu attribute or gfx906)"));
 
-static cl::opt<unsigned> OptWGSize(
-    "darm-wg-size", cl::init(0), cl::Hidden,
+static cl::opt<std::string> OptWGSize(
+    "darm-wg-size", cl::init(""), cl::Hidden,
     cl::desc("Kernel launch workgroup size (blockDim) when IR lacks exact "
-             "amdgpu-flat-work-group-size (min==max)"));
+             "amdgpu-flat-work-group-size (min==max): either a single integer "
+             "'N' or a comma-separated mapping 'kernel1=N1,kernel2=N2'"));
 
 bool BaselineOccupancy::isAuditEnabledByFlag() { return AuditOccupancy; }
 
@@ -141,8 +142,35 @@ unsigned resolveWorkgroupSize(const Function &F) {
     if (HasMin && HasMax && MinWG == MaxWG && MinWG > 0)
       return std::min(1024u, MinWG);
   }
-  if (OptWGSize > 0)
-    return std::min(1024u, static_cast<unsigned>(OptWGSize));
+  StringRef Spec = StringRef(OptWGSize).trim();
+  if (!Spec.empty()) {
+    unsigned UniformWG = 0;
+    if (!Spec.getAsInteger(10, UniformWG)) {
+      if (UniformWG == 0)
+        report_fatal_error("BaselineOccupancy: -darm-wg-size must be > 0");
+      return std::min(1024u, UniformWG);
+    }
+    SmallVector<StringRef, 8> Entries;
+    Spec.split(Entries, ',', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
+    for (StringRef Entry : Entries) {
+      auto KV = Entry.split('=');
+      if (KV.second.empty())
+        report_fatal_error(
+            "BaselineOccupancy: invalid -darm-wg-size entry '" + Entry +
+            "' (expected integer 'N' or 'kernel=N' pairs)");
+      unsigned WG = 0;
+      if (KV.second.trim().getAsInteger(10, WG) || WG == 0)
+        report_fatal_error(
+            "BaselineOccupancy: invalid workgroup size in -darm-wg-size "
+            "entry '" +
+            Entry + "'");
+      if (KV.first.trim() == F.getName())
+        return std::min(1024u, WG);
+    }
+    report_fatal_error(
+        "BaselineOccupancy: function '" + F.getName() +
+        "' not found in -darm-wg-size mapping '" + Spec + "'");
+  }
   report_fatal_error(
       "BaselineOccupancy: workgroup size is unknown for function '" +
       F.getName() +
@@ -321,6 +349,19 @@ BaselineOccupancyInfo BaselineOccupancy::measureForFunction(Function &F) {
                        F.getName() + "': " + ErrDetail);
   }
 
+  std::string LlcVersion = "unknown";
+  if (auto ErrBuf = MemoryBuffer::getFile(ErrPath)) {
+    SmallVector<StringRef, 16> Lines;
+    (*ErrBuf)->getBuffer().split(Lines, '\n');
+    for (StringRef Line : Lines) {
+      StringRef T = Line.trim();
+      if (T.consume_front("ROCM_LLC_VERSION=")) {
+        LlcVersion = std::string(T.trim());
+        break;
+      }
+    }
+  }
+
   auto BufOrErr = MemoryBuffer::getFile(AsmPath);
   Cleanup();
   if (!BufOrErr)
@@ -354,7 +395,8 @@ BaselineOccupancyInfo BaselineOccupancy::measureForFunction(Function &F) {
            << " wg=" << Info.WGSize
            << " occ=" << format("%.2f", Info.Occupancy)
            << " calls=1"
-           << " ms=" << format("%.2f", Info.TotalMs) << "\n";
+           << " ms=" << format("%.2f", Info.TotalMs)
+           << " llc_ver=\"" << LlcVersion << "\"\n";
   }
 
   return Info;
