@@ -380,7 +380,8 @@ def main():
         print("Paper reproduction versions (frozen git refs + HEAD):")
         for k, s in TAG_SPECS.items():
             print(f"  {k:10s} -> {s['ref']:26s} (HiGHS={s['with_highs']}) : {s['desc']}")
-        print(f"  {'v5':10s} -> {'HEAD (exp/v5-core)':26s} (HiGHS=True)  : Simplified core method (cycles, production ROCm O_f)")
+        print(f"  {'v5':10s} -> {'HEAD (exp/v5-core)':26s} (HiGHS=True)  : Simplified core method (cycles, fixed O=2.0)")
+        print(f"  {'v5_greedy':10s} -> {'repro/v5-greedy-sw (c16)':26s} (HiGHS=True)  : Frozen c16 branch preserving v5_greedy ablation & in-tree SW mode (DARM baseline still from e9bc054)")
         return
 
     if not any([args.all, args.build_tags, args.unit, args.generate_ir, args.check_determinism]):

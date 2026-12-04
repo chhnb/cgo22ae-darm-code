@@ -527,6 +527,10 @@ All six commits (`c13`–`c18`) preserve **100% byte-identical IR** to `c11` acr
 - **`c18` (SW-only files/code audit):**
   - Deleted `NeedlemanWunsch.h` (0 callers across the repo), `InstrMeldingProfitabilityModel`, `linearizeBb`, `-cfmelder-b2b-mode`, `-dump-seq-align-stats`, and all SW-only branches.
   - Retained `SmithWaterman.h` and `SeqAlignmentUtils.h` because `RegionAnalyzer::computeSARegionMatch` (`RegionAnalyzer.cpp:435`) uses `SmithWaterman<Region *>` for sub-region sequence alignment in R2R melding.
+- **Preserved reproduction branch (`repro/v5-greedy-sw` @ `30ec0d710` = `c16`):**
+  - The greedy ablation is reproduced via the `v5_greedy` variant on branch `repro/v5-greedy-sw` (pointing to `c16`, differing from `v5_main` only in search strategy: greedy vs `RegionGroupingDP`).
+  - The in-tree SW mode (`-cfmelder-b2b-mode=sw`) is also preserved on `repro/v5-greedy-sw` (frozen; no further commits on this branch).
+  - The paper's original DARM baseline (`DARM_orig_c`) continues to be built from frozen commit `e9bc054`.
 
 ### 5. Simplification Candidates Deferred (Would Change Behavior)
 
