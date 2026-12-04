@@ -234,20 +234,21 @@ def generate_all_irs(
         "v43_greedy":   ("v43",       False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false"] + spill_pin + ["-darm-audit-spill"], False),
         "v43_tier_l1":  ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=l1", "-darm-audit-spill"], False),
         "v43_tier_hbm": ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=hbm", "-darm-audit-spill"], False),
-        "v5_main":      ("v5",        False, MAIN_FLAGS, False),
-        "v5_insts":     ("v5",        False, MAIN_FLAGS + ["-darm-cost-mode=insts"], False),
-        "v5_lagflow":   ("v5",        False, MAIN_FLAGS + ["-darm-use-builtin-ilp=false"], False),
-        "v5_tier_l1":   ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=l1"], False),
-        "v5_tier_hbm":  ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=hbm"], False),
-        "v5_occ1":      ("v5",        False, MAIN_FLAGS + ["-darm-model-occupancy=1"], False),
-        "v5_occ4":      ("v5",        False, MAIN_FLAGS + ["-darm-model-occupancy=4"], False),
+        "v5_main":       ("v5",        False, MAIN_FLAGS, False),
+        "v5_insts":      ("v5",        False, MAIN_FLAGS + ["-darm-cost-mode=insts"], False),
+        "v5_lagflow":    ("v5",        False, MAIN_FLAGS + ["-darm-use-builtin-ilp=false"], False),
+        "v5_nomultiway": ("v5",        False, MAIN_FLAGS + ["-cfmelder-multiway-mode=off"], False),
+        "v5_tier_l1":    ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=l1"], False),
+        "v5_tier_hbm":   ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=hbm"], False),
+        "v5_occ1":       ("v5",        False, MAIN_FLAGS + ["-darm-model-occupancy=1"], False),
+        "v5_occ4":       ("v5",        False, MAIN_FLAGS + ["-darm-model-occupancy=4"], False),
     }
 
     active_variants = selected_variants or [
         "DARM_orig_c", "v2_c", "v3_c", "v40_static_c", "v40_PGO_c",
         "v42d_static", "v42d_PGO", "v43_static", "v43_PGO",
         "v43_insts", "v43_lagflow", "v43_greedy",
-        "v5_main", "v5_insts", "v5_lagflow",
+        "v5_main", "v5_insts", "v5_lagflow", "v5_nomultiway",
     ]
 
     def run_task(cid, vname):
