@@ -60,54 +60,6 @@ bool RegionComparator::compare() {
     return true;
   };
 
-  // Preserve exact original ordered DFS in SW mode
-  if (B2BMeldingMode != CFMelderB2BMode::DDG) {
-    DenseMap<BasicBlock *, int> LabelMapR1;
-    DenseMap<BasicBlock *, int> LabelMapR2;
-    SmallVector<BasicBlock *, 0> StackR1;
-    SmallVector<BasicBlock *, 0> StackR2;
-
-    StackR1.push_back(R1->getEntry());
-    StackR2.push_back(R2->getEntry());
-    while (!StackR1.empty()) {
-      BasicBlock *CurrBlockR1 = StackR1.pop_back_val();
-      BasicBlock *CurrBlockR2 = StackR2.pop_back_val();
-      if (!terminatorsCompatible(CurrBlockR1->getTerminator(),
-                                 CurrBlockR2->getTerminator()))
-        return false;
-      LabelMapR1.insert(
-          std::pair<BasicBlock *, int>(CurrBlockR1, LabelMapR1.size()));
-      LabelMapR2.insert(
-          std::pair<BasicBlock *, int>(CurrBlockR2, LabelMapR2.size()));
-      Mapping.insert(
-          std::pair<BasicBlock *, BasicBlock *>(CurrBlockR1, CurrBlockR2));
-
-      for (unsigned I = 0; I < CurrBlockR1->getTerminator()->getNumSuccessors();
-           I++) {
-        BasicBlock *SuccR1 = CurrBlockR1->getTerminator()->getSuccessor(I);
-        BasicBlock *SuccR2 = CurrBlockR2->getTerminator()->getSuccessor(I);
-        auto ItR1 = LabelMapR1.find(SuccR1);
-        auto ItR2 = LabelMapR2.find(SuccR2);
-
-        int SuccLabelR1 = (ItR1 != LabelMapR1.end()) ? ItR1->second : -1;
-        int SuccLabelR2 = (ItR2 != LabelMapR2.end()) ? ItR2->second : -1;
-        if (SuccLabelR1 != SuccLabelR2)
-          return false;
-        if ((SuccR1 == R1->getExit() && SuccR2 != R2->getExit()) ||
-            (SuccR1 != R1->getExit() && SuccR2 == R2->getExit()))
-          return false;
-
-        if (SuccR1 != R1->getExit() && SuccLabelR1 == -1 &&
-            SuccR2 != R1->getExit() && SuccLabelR2 == -1) {
-          StackR1.push_back(SuccR1);
-          StackR2.push_back(SuccR2);
-        }
-      }
-    }
-    AllIsos.push_back({Mapping, {}});
-    return true;
-  }
-
   // Count flippable 2-way conditional branches inside R1 (excluding exit) to
   // decide between exhaustive 2^k enumeration (k <= 6) and bounded search.
   for (BasicBlock *BB : R1->blocks()) {
@@ -643,11 +595,9 @@ RegionAnalyzer::findMostSimilarBb(BasicBlock *BB, BasicBlock *PathEntry,
   assert(Candidates.size() > 0 && "empty basicblock candidate list!");
   auto scoreCand = [&](BasicBlock *Cand) -> double {
     double S = Utils::computeBBSimilarty(BB, Cand);
-    // In DDG mode, prefer post-dominating B2R targets (zero region replication)
-    // when similarity already meets threshold and terminator arity matches
-    // (avoiding matching an unconditional BB with a branching region header).
-    if (B2BMeldingMode == CFMelderB2BMode::DDG && PathEntry &&
-        S >= SimilarityThreshold && PDT.dominates(Cand, PathEntry) &&
+    // Prefer post-dominating B2R targets (zero region replication) when
+    // similarity already meets threshold and terminator arity matches.
+    if (PathEntry && S >= SimilarityThreshold && PDT.dominates(Cand, PathEntry) &&
         Cand->getTerminator()->getNumSuccessors() ==
             BB->getTerminator()->getNumSuccessors())
       S += 0.05;
@@ -960,31 +910,23 @@ bool RegionAnalyzer::hasAnyProfitableMatch() {
 
     // }
 
-    // In DDG mode, profitability is decided solely by DARMCostModel::evaluate()
-    // > 0. SW mode retains SimilarityThreshold.
-    if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-      if (!B2RCandidates.empty()) {
-        BasicBlock *FixedBB =
-            B2RExpandingLeft ? BestBbMatch.first : BestBbMatch.second;
-        if (!FixedBB || FixedBB->size() <= 1)
-          return false;
-        for (BasicBlock *C : B2RCandidates)
-          if (C->size() > 1)
-            return true;
+    // Profitability is decided solely by DARMCostModel::evaluate() > 0.
+    if (!B2RCandidates.empty()) {
+      BasicBlock *FixedBB =
+          B2RExpandingLeft ? BestBbMatch.first : BestBbMatch.second;
+      if (!FixedBB || FixedBB->size() <= 1)
         return false;
-      }
-      return BestBbMatch.first && BestBbMatch.second &&
-             BestBbMatch.first->size() > 1 && BestBbMatch.second->size() > 1;
+      for (BasicBlock *C : B2RCandidates)
+        if (C->size() > 1)
+          return true;
+      return false;
     }
-    return BestBbMatchSimilarityScore >= SimilarityThreshold &&
-           (BestBbMatch.first->size() > 1 && BestBbMatch.second->size() > 1);
+    return BestBbMatch.first && BestBbMatch.second &&
+           BestBbMatch.first->size() > 1 && BestBbMatch.second->size() > 1;
   }
 
-  if (BestRegionMatch.size() > 0) {
-    if (B2BMeldingMode == CFMelderB2BMode::DDG)
-      return true;
-    return BestRegionMatch[0]->getSimilarityScore() >= SimilarityThreshold;
-  }
+  if (BestRegionMatch.size() > 0)
+    return true;
 
   return false;
 }
@@ -994,9 +936,7 @@ bool RegionAnalyzer::isRegionMatchProfitable(unsigned Index) {
   if (HasBbMatch) {
     return hasAnyProfitableMatch();
   }
-  if (B2BMeldingMode == CFMelderB2BMode::DDG)
-    return true;
-  return BestRegionMatch[Index]->getSimilarityScore() >= SimilarityThreshold;
+  return true;
 }
 
 void RegionAnalyzer::recomputeControlFlowAnalyses() {

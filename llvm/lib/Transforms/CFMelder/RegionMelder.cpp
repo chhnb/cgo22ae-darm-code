@@ -20,10 +20,6 @@ using namespace llvm;
 
 #define DEBUG_TYPE "cfmelder"
 
-static cl::opt<bool>
-    DumpSeqAlignStats("dump-seq-align-stats", cl::init(false), cl::Hidden,
-                      cl::desc("Dump information on sequence alignment"));
-
 static cl::opt<bool> AuditAlignmentEnum(
     "darm-audit-alignment", cl::init(false), cl::Hidden,
     cl::desc("Log exact B2R Match-block and R2R flip-orientation enumeration "
@@ -37,40 +33,20 @@ STATISTIC(InstrAlignTime, "Time spent in instruction alignment in microseconds")
 
 AlignedSeq<Value *> RegionMelder::getAlignmentOfBlocks(BasicBlock *LeftBb,
                                                        BasicBlock *RightBb) {
-  if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-    DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI, PassState);
-    if (SandboxDryRun)
-      Melder.setSilentDryRun(true, HashFnNameOverride);
-    B2BPlan Plan = Melder.planBlockPair(LeftBb, RightBb, MA.getDivergentBlock(),
-                                        MA.getDivergentCondition());
-    for (const auto &Seg : Plan.Segments) {
-      if (!Seg.IsBranch) {
-        for (const auto &St : Seg.SharedSteps) {
-          if (St.StepKind == B2BStep::MERGE && St.SwapRightOperands)
-            SwapRightOperandsMap[St.LeftI] = true;
-        }
+  DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI, PassState);
+  if (SandboxDryRun)
+    Melder.setSilentDryRun(true, HashFnNameOverride);
+  B2BPlan Plan = Melder.planBlockPair(LeftBb, RightBb, MA.getDivergentBlock(),
+                                      MA.getDivergentCondition());
+  for (const auto &Seg : Plan.Segments) {
+    if (!Seg.IsBranch) {
+      for (const auto &St : Seg.SharedSteps) {
+        if (St.StepKind == B2BStep::MERGE && St.SwapRightOperands)
+          SwapRightOperandsMap[St.LeftI] = true;
       }
     }
-    return Melder.toAlignedSeq(Plan);
   }
-
-  // do sequence aligment
-  SmallVector<Value *, 32> LSeq;
-  SmallVector<Value *, 32> RSeq;
-  linearizeBb(LeftBb, LSeq);
-  linearizeBb(RightBb, RSeq);
-  // AlignedSequence<Value *> AlignedSeq;
-
-  // NeedlemanWunschSA<SmallVectorImpl<Value *>> SA(ScoringSystem(-1, 2),
-  //                                                InstructionMatch::match);
-  // return SA.getAlignment(LSeq, RSeq);
-  InstrMeldingProfitabilityModel ScoringFunc;
-  auto SMSA =
-      SmithWaterman<Value *, SmallVectorImpl<Value *>, nullptr>(ScoringFunc);
-
-  auto Result = SMSA.compute(LSeq, RSeq);
-
-  return Result;
+  return Melder.toAlignedSeq(Plan);
 }
 
 void RegionMelder::computeRegionSeqAlignment(
@@ -100,22 +76,6 @@ void RegionMelder::computeRegionSeqAlignment(
     BasicBlock *LBB = *It;
     BasicBlock *RBB = BbMap[LBB];
     RegionInstrAlignement.concat(getAlignmentOfBlocks(LBB, RBB));
-  }
-  if (DumpSeqAlignStats) {
-    InstrMeldingProfitabilityModel ScoringFunc;
-    int SavedCycles = 0;
-    for (auto Entry : RegionInstrAlignement) {
-      Value *Left = Entry.getLeft();
-      Value *Right = Entry.getRight();
-      if (Left && Right) {
-        if (isa<BasicBlock>(Left))
-          continue;
-        SavedCycles += ScoringFunc(Left, Right);
-      } else {
-        SavedCycles -= ScoringFunc.gap(0);
-      }
-    }
-    INFO << "Number of cycles saved by alignment : " << SavedCycles << "\n";
   }
 }
 
@@ -182,8 +142,7 @@ void RegionMelder::cloneInstructions() {
           Instruction *RightI = dyn_cast<Instruction>(REntry);
 
           Instruction *NewI = cloneInstruction(LeftI, Builder);
-          if (B2BMeldingMode == CFMelderB2BMode::DDG)
-            DDGB2BMelder::finalizeMergedInst(NewI, LeftI, RightI);
+          DDGB2BMelder::finalizeMergedInst(NewI, LeftI, RightI);
 
           // update the maps
           MergedValuesToLeftValues[NewI] = LeftI;
@@ -215,14 +174,12 @@ void RegionMelder::cloneInstructions() {
         if (requireUnpredication(
                 LeftI->getParent(),
                 cast<BasicBlock>(ClonedRightParentIt->second))) {
-          if (B2BMeldingMode == CFMelderB2BMode::DDG &&
-              DDGHelper.shouldSpeculateUnmatched(LeftI)) {
+          if (DDGHelper.shouldSpeculateUnmatched(LeftI)) {
             DDGB2BMelder::sanitizeSpeculatedInst(NewI);
           } else {
             updateSplitRangeMap(true, NewI);
           }
-        } else if (B2BMeldingMode == CFMelderB2BMode::DDG &&
-                   ActiveReplicatedOrigBBs.count(LeftI->getParent()) &&
+        } else if (ActiveReplicatedOrigBBs.count(LeftI->getParent()) &&
                    !PredicatedRMWInsts.count(LeftI)) {
           // Guard any unsafe-to-speculate op (side effects, trapping div/rem,
           // loads, convergent calls) on a path reachable by ExpandedBlock
@@ -253,14 +210,12 @@ void RegionMelder::cloneInstructions() {
         if (requireUnpredication(
                 RightI->getParent(),
                 cast<BasicBlock>(ClonedLeftParentIt->second))) {
-          if (B2BMeldingMode == CFMelderB2BMode::DDG &&
-              DDGHelper.shouldSpeculateUnmatched(RightI)) {
+          if (DDGHelper.shouldSpeculateUnmatched(RightI)) {
             DDGB2BMelder::sanitizeSpeculatedInst(NewI);
           } else {
             updateSplitRangeMap(false, NewI);
           }
-        } else if (B2BMeldingMode == CFMelderB2BMode::DDG &&
-                   ActiveReplicatedOrigBBs.count(RightI->getParent()) &&
+        } else if (ActiveReplicatedOrigBBs.count(RightI->getParent()) &&
                    !PredicatedRMWInsts.count(RightI)) {
           if (DDGB2BMelder::isSafeToSpeculateUnconditionally(RightI))
             DDGB2BMelder::sanitizeSpeculatedInst(NewI);
@@ -353,13 +308,9 @@ void RegionMelder::fixOperends() {
           Value *MergedCond = LeftCond;
           if (LeftCond != RightCond) {
             IRBuilder<> Builder(MergedSw);
-            if (B2BMeldingMode == CFMelderB2BMode::DDG)
-              MergedCond = DDGB2BMelder::createCleanSelect(
-                  MA.getDivergentCondition(), LeftCond, RightCond, Builder,
-                  "r2r.sw.sel");
-            else
-              MergedCond = Builder.CreateSelect(MA.getDivergentCondition(),
-                                                LeftCond, RightCond);
+            MergedCond = DDGB2BMelder::createCleanSelect(
+                MA.getDivergentCondition(), LeftCond, RightCond, Builder,
+                "r2r.sw.sel");
           }
           MergedSw->setCondition(MergedCond);
         } else {
@@ -423,8 +374,7 @@ void RegionMelder::setOperendsForBr(BranchInst *LeftBr, BranchInst *RightBr,
       // P2: If RegionComparator matched this branch with flipped True/False
       // successors, invert RightCond before selecting so Right takes the
       // aligned successor edges.
-      if (B2BMeldingMode == CFMelderB2BMode::DDG &&
-          FlippedLeftBranches.count(LeftBr->getParent())) {
+      if (FlippedLeftBranches.count(LeftBr->getParent())) {
         Value *OrigRightCond = RightCond;
         if (DDGB2BMelder::stripNotCondition(RightCond)) {
           if (auto *OrigI = dyn_cast_or_null<Instruction>(OrigRightCond))
@@ -439,15 +389,11 @@ void RegionMelder::setOperendsForBr(BranchInst *LeftBr, BranchInst *RightBr,
       // create a select if left and right conditions are not same
       if (LeftCond != RightCond) {
         IRBuilder<> Builder(MergedBr);
-        if (B2BMeldingMode == CFMelderB2BMode::DDG)
-          MergedCond = DDGB2BMelder::createCleanSelect(
-              MA.getDivergentCondition(), LeftCond, RightCond, Builder,
-              "r2r.cond.sel");
-        else
-          MergedCond = Builder.CreateSelect(MA.getDivergentCondition(),
-                                            LeftCond, RightCond);
+        MergedCond = DDGB2BMelder::createCleanSelect(
+            MA.getDivergentCondition(), LeftCond, RightCond, Builder,
+            "r2r.cond.sel");
       }
-      if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+      {
         Value *OrigMergedCond = MergedCond;
         if (DDGB2BMelder::stripNotCondition(MergedCond)) {
           MergedBr->swapSuccessors();
@@ -497,24 +443,17 @@ void RegionMelder::splitExitTerminators(Instruction *LeftTerm,
   Builder.Insert(NewRightTerm);
 
   BasicBlock *MergedParent = MergedTerm->getParent();
-  BranchInst *NewBi = nullptr;
-  if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-    Value *SplitCond = MA.getDivergentCondition();
-    Value *OrigCond = SplitCond;
-    BasicBlock *TrueT = NewBbLeftBr;
-    BasicBlock *FalseT = NewBbRightBr;
-    if (DDGB2BMelder::stripNotCondition(SplitCond)) {
-      std::swap(TrueT, FalseT);
-      if (auto *OrigI = dyn_cast_or_null<Instruction>(OrigCond))
-        DeadUnwrappedConds.push_back(OrigI);
-    }
-    NewBi = DDGB2BMelder::createCleanCondBranch(SplitCond, TrueT, FalseT,
-                                                MergedParent);
-  } else {
-    Builder.SetInsertPoint(MergedParent);
-    NewBi = Builder.CreateCondBr(MA.getDivergentCondition(), NewBbLeftBr,
-                                 NewBbRightBr);
+  Value *SplitCond = MA.getDivergentCondition();
+  Value *OrigCond = SplitCond;
+  BasicBlock *TrueT = NewBbLeftBr;
+  BasicBlock *FalseT = NewBbRightBr;
+  if (DDGB2BMelder::stripNotCondition(SplitCond)) {
+    std::swap(TrueT, FalseT);
+    if (auto *OrigI = dyn_cast_or_null<Instruction>(OrigCond))
+      DeadUnwrappedConds.push_back(OrigI);
   }
+  BranchInst *NewBi = DDGB2BMelder::createCleanCondBranch(
+      SplitCond, TrueT, FalseT, MergedParent);
   MergedTerm->eraseFromParent();
 
   MergedValuesToLeftValues[NewBi] = LeftTerm;
@@ -537,8 +476,7 @@ void RegionMelder::splitExitTerminators(Instruction *LeftTerm,
 
 void RegionMelder::setOperends(Instruction *LeftI, Instruction *RightI,
                                Instruction *MergedI) {
-  bool SwapR = (B2BMeldingMode == CFMelderB2BMode::DDG && LeftI && RightI &&
-                MergedI->getNumOperands() == 2 &&
+  bool SwapR = (LeftI && RightI && MergedI->getNumOperands() == 2 &&
                 SwapRightOperandsMap.lookup(LeftI));
 
   for (unsigned I = 0; I < MergedI->getNumOperands(); I++) {
@@ -557,36 +495,28 @@ void RegionMelder::setOperends(Instruction *LeftI, Instruction *RightI,
     // if the operends are different add a select to pick the correct one
     Value *NewOp = LeftOp ? LeftOp : RightOp;
     if (LeftOp && RightOp && LeftOp != RightOp) {
-      if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-        Value *CanonCond = MA.getDivergentCondition();
-        Value *CanonL = LeftOp;
-        Value *CanonR = RightOp;
-        if (DDGB2BMelder::stripNotCondition(CanonCond))
-          std::swap(CanonL, CanonR);
-        RegionSelectKey Key{MergedI->getParent(),
-                            {CanonCond, {CanonL, CanonR}}};
-        auto It = SelectCache.find(Key);
-        if (It != SelectCache.end()) {
-          if (auto *CachedI = dyn_cast<Instruction>(It->second)) {
-            if (CachedI->getParent() == MergedI->getParent()) {
-              NewOp = CachedI;
-              MergedI->setOperand(I, NewOp);
-              continue;
-            }
+      Value *CanonCond = MA.getDivergentCondition();
+      Value *CanonL = LeftOp;
+      Value *CanonR = RightOp;
+      if (DDGB2BMelder::stripNotCondition(CanonCond))
+        std::swap(CanonL, CanonR);
+      RegionSelectKey Key{MergedI->getParent(), {CanonCond, {CanonL, CanonR}}};
+      auto It = SelectCache.find(Key);
+      if (It != SelectCache.end()) {
+        if (auto *CachedI = dyn_cast<Instruction>(It->second)) {
+          if (CachedI->getParent() == MergedI->getParent()) {
+            NewOp = CachedI;
+            MergedI->setOperand(I, NewOp);
+            continue;
           }
         }
-        IRBuilder<> SelB(MergedI);
-        NewOp = DDGB2BMelder::createCleanSelect(
-            CanonCond, CanonL, CanonR, SelB, "merged.select");
-        if (auto *SelI = dyn_cast<Instruction>(NewOp))
-          if (SelI->getParent() == MergedI->getParent())
-            SelectCache[Key] = NewOp;
-      } else {
-        SelectInst *Select =
-            SelectInst::Create(MA.getDivergentCondition(), LeftOp, RightOp,
-                               "merged.select", MergedI);
-        NewOp = dyn_cast<Value>(Select);
       }
+      IRBuilder<> SelB(MergedI);
+      NewOp = DDGB2BMelder::createCleanSelect(CanonCond, CanonL, CanonR, SelB,
+                                              "merged.select");
+      if (auto *SelI = dyn_cast<Instruction>(NewOp))
+        if (SelI->getParent() == MergedI->getParent())
+          SelectCache[Key] = NewOp;
     }
 
     // set the new operenf
@@ -765,8 +695,6 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
     *OutOuterCredit = 0.0;
   if (OutKind)
     *OutKind = "NONE";
-  if (B2BMeldingMode != CFMelderB2BMode::DDG)
-    return false;
   auto ExitBlocks = MA.getRegionMatchExitBlocks(Index);
   auto EntryBlocks = MA.getRegionMatchEntryBlocks(Index);
   const DARMCostModel &CM = getDARMCostModel();
@@ -1267,9 +1195,9 @@ bool RegionMelder::merge(unsigned Index) {
 
   bool RegionAlreadySimplified = false;
 
-  // Plan-then-Commit GPU NetGain gate for B2B, R2R, and B2R in DDG mode
+  // Plan-then-Commit GPU NetGain gate for B2B, R2R, and B2R
   // (reuses evaluateMergeGainImpl so dry-run & commit stay 100% consistent).
-  if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+  {
     auto ExitBlocks = MA.getRegionMatchExitBlocks(Index);
     auto EntryBlocks = MA.getRegionMatchEntryBlocks(Index);
     bool IsSingleBB = (!MA.hasB2RCandidates() && !MA.requireRegionReplication() &&
@@ -1360,10 +1288,9 @@ bool RegionMelder::merge(unsigned Index) {
     // Record which original blocks inside RToReplicate are actually reachable
     // by ExpandedBlock threads so cloneInstructions only guards side effects
     // in those blocks (sibling blocks stay un-guarded and zero-overhead!).
-    if (B2BMeldingMode == CFMelderB2BMode::DDG)
-      ActiveReplicatedOrigBBs =
-          RegionReplicator::computeExpandedReachableBlocks(RToReplicate,
-                                                           MatchedBlock);
+    ActiveReplicatedOrigBBs =
+        RegionReplicator::computeExpandedReachableBlocks(RToReplicate,
+                                                         MatchedBlock);
 
     // replicate the region
     RegionReplicator RR(MA, ExpandingLeft);
@@ -1404,11 +1331,6 @@ bool RegionMelder::merge(unsigned Index) {
         RegionToRegionMeldings++;
     }
     else{
-      if (B2BMeldingMode == CFMelderB2BMode::SW &&
-          (!isa<BranchInst>(EntryBlockL->getTerminator()) ||
-           !isa<BranchInst>(EntryBlockR->getTerminator()))) {
-        return false;
-      }
       BasicBlock* LeftUniqueSucc = EntryBlockL->getUniqueSuccessor();
       BasicBlock* RightUniqueSucc = EntryBlockR->getUniqueSuccessor();
       // if diamonf control-flow
@@ -1477,14 +1399,6 @@ bool RegionMelder::merge(unsigned Index) {
   return true;
 }
 
-void RegionMelder::linearizeBb(BasicBlock *BB,
-                               SmallVectorImpl<Value *> &LinearizedVals) {
-  LinearizedVals.push_back(BB);
-  for (Instruction &I : *BB) {
-    LinearizedVals.push_back(&I);
-  }
-}
-
 Instruction *RegionMelder::cloneInstruction(Instruction *OrigI,
                                             IRBuilder<> &Builder) {
   Instruction *NewI = OrigI->clone();
@@ -1511,7 +1425,7 @@ void RegionMelder::runUnpredicationPass() {
   //    branch side) so a single EXEC-mask guard covers the whole block.
   // 2) Emit directly adjacent opposite-side ranges as a single 2-way if-else
   //    instead of two sequential 1-way branches on the same condition.
-  if (B2BMeldingMode == CFMelderB2BMode::DDG && SplitRanges.size() > 1) {
+  if (SplitRanges.size() > 1) {
     auto isSameSideOnly = [&](Instruction *I, bool Dir) -> bool {
       if (isa<PHINode>(I) || I->isTerminator())
         return false;
@@ -1560,7 +1474,7 @@ void RegionMelder::runUnpredicationPass() {
 
     // Check if the next range is directly adjacent in the same BB on the
     // opposite side and has no data dependence on Range -> emit 1x 2-way split!
-    if (B2BMeldingMode == CFMelderB2BMode::DDG && Idx + 1 < SplitRanges.size()) {
+    if (Idx + 1 < SplitRanges.size()) {
       auto &NextR = SplitRanges[Idx + 1];
       if (NextR.splitToTrue() != Range.splitToTrue() &&
           NextR.getStart()->getParent() == BB &&
@@ -1599,7 +1513,7 @@ void RegionMelder::runUnpredicationPass() {
           BasicBlock *TrueT = Range.splitToTrue() ? Split1 : Split2;
           BasicBlock *FalseT = Range.splitToTrue() ? Split2 : Split1;
           Value *SplitCond = MA.getDivergentCondition();
-          if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+          {
             Value *OrigCond = SplitCond;
             if (DDGB2BMelder::stripNotCondition(SplitCond)) {
               std::swap(TrueT, FalseT);
@@ -1663,7 +1577,7 @@ void RegionMelder::runUnpredicationPass() {
       FalseTarget = SplitBb;
     }
     Value *SplitCond = MA.getDivergentCondition();
-    if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+    {
       Value *OrigCond = SplitCond;
       if (DDGB2BMelder::stripNotCondition(SplitCond)) {
         std::swap(TrueTarget, FalseTarget);

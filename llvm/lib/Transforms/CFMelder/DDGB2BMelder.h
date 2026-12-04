@@ -22,12 +22,6 @@
 
 namespace llvm {
 
-enum class CFMelderB2BMode {
-  SW,  // Original DARM Smith-Waterman sequence alignment
-  DDG  // DDG-based co-scheduling + GPU NetGain cost model + 3-state CodeGen
-};
-
-extern cl::opt<CFMelderB2BMode> B2BMeldingMode;
 extern cl::opt<bool> SkipUniformBranchInDDG;
 extern cl::opt<bool> DumpB2BPlan;
 

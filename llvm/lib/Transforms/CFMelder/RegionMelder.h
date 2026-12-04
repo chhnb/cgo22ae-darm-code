@@ -4,7 +4,6 @@
 #include "DDGB2BMelder.h"
 #include "RegionAnalyzer.h"
 #include "InstructionMatch.h"
-#include "SmithWaterman.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
@@ -14,30 +13,6 @@
 #include "llvm/TableGen/Record.h"
 
 namespace llvm {
-
-
-// simple scoring function for intruction alignment
-struct InstrMeldingProfitabilityModel : public ScoringFunction<Value *> {
-public:
-  int operator()(Value *V1, Value *V2) override {
-
-
-    if (!InstructionMatch::match(V1, V2))
-      return 0;
-
-    int SavedCycles = 0;
-    if (isa<Instruction>(V1)) {
-      Instruction *I1 = dyn_cast<Instruction>(V1);
-      SavedCycles = InstructionMatch::getInstructionCost(I1);
-    }
-    else if (isa<BasicBlock>(V1)) {
-      SavedCycles = 3;
-    }
-
-    return SavedCycles;
-  }
-  int gap(int K) override { return 2; }
-};
 
 class RegionMelder {
 private:
@@ -123,7 +98,6 @@ private:
   AlignedSeq<Value *> getAlignmentOfBlocks(BasicBlock *LeftBb,
                                            BasicBlock *RightBb);
   void computeRegionSeqAlignment(DenseMap<BasicBlock *, BasicBlock *> BbMap);
-  void linearizeBb(BasicBlock *BB, SmallVectorImpl<Value *> &LinearizedVals);
   void cloneInstructions();
   void fixOperends();
   void runPostMergeCleanup();

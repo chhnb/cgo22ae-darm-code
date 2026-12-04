@@ -238,15 +238,13 @@ RegionReplicator::computeExpandedReachableBlocks(Region *RToReplicate,
 
 void RegionReplicator::fullPredicateStores(
     Region *RToReplicate, BasicBlock *MatchedBlock) {
-  SmallPtrSet<BasicBlock *, 16> ActiveForExpanded;
-  if (B2BMeldingMode == CFMelderB2BMode::DDG)
-    ActiveForExpanded =
-        computeExpandedReachableBlocks(RToReplicate, MatchedBlock);
+  SmallPtrSet<BasicBlock *, 16> ActiveForExpanded =
+      computeExpandedReachableBlocks(RToReplicate, MatchedBlock);
 
   for(BasicBlock* BB : RToReplicate->blocks()) {
     if (BB == MatchedBlock) { continue;}
-    // In DDG mode, skip sibling blocks unreachable by ExpandedBlock threads!
-    if (B2BMeldingMode == CFMelderB2BMode::DDG && !ActiveForExpanded.count(BB))
+    // Skip sibling blocks unreachable by ExpandedBlock threads!
+    if (!ActiveForExpanded.count(BB))
       continue;
     SmallVector<StoreInst*, 32> Stores;
     for(Instruction & I : make_range(BB->begin(), BB->end())) {
@@ -258,10 +256,9 @@ void RegionReplicator::fullPredicateStores(
     IRBuilder<> Builder(BB);
     // process the stores
     for(StoreInst* SI : Stores) {
-      // In DDG mode, never emit unsound rr.redun.load on global/LDS/unverified
-      // stores; leave them for RegionMelder's safe conditional guard branch.
-      if (B2BMeldingMode == CFMelderB2BMode::DDG &&
-          !isSafeForPredicatedRMW(SI, MA.getDT(),
+      // Never emit unsound rr.redun.load on global/LDS/unverified stores;
+      // leave them for RegionMelder's safe conditional guard branch.
+      if (!isSafeForPredicatedRMW(SI, MA.getDT(),
                                   MA.getDivergentBlock()->getTerminator()))
         continue;
 
@@ -272,20 +269,13 @@ void RegionReplicator::fullPredicateStores(
       LoadInst* OldData = Builder.CreateLoad(Addr, "rr.redun.load");
       OldData->setAlignment(SI->getAlign());
       // add a select to pick the right value to store
-      Value* SelectI = nullptr;
-      if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-        SelectI = IsExpandingLeft
-                      ? DDGB2BMelder::createCleanSelect(
-                            MA.getDivergentCondition(), OldData, NewData,
-                            Builder, "rr.store.sel")
-                      : DDGB2BMelder::createCleanSelect(
-                            MA.getDivergentCondition(), NewData, OldData,
-                            Builder, "rr.store.sel");
-      } else if (IsExpandingLeft) {
-        SelectI = SelectInst::Create(MA.getDivergentCondition(), OldData, NewData, "rr.store.sel", SI);
-      } else {
-        SelectI = SelectInst::Create(MA.getDivergentCondition(), NewData, OldData, "rr.store.sel", SI);
-      }
+      Value *SelectI = IsExpandingLeft
+                           ? DDGB2BMelder::createCleanSelect(
+                                 MA.getDivergentCondition(), OldData, NewData,
+                                 Builder, "rr.store.sel")
+                           : DDGB2BMelder::createCleanSelect(
+                                 MA.getDivergentCondition(), NewData, OldData,
+                                 Builder, "rr.store.sel");
       // give right value to store
       SI->setOperand(0, SelectI);
       SI->setOperand(1, Addr);

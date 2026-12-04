@@ -181,7 +181,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   }
 
   bool Changed = false, LocalChange = false;
-  if (EnablePreCanonicalize && B2BMeldingMode == CFMelderB2BMode::DDG) {
+  if (EnablePreCanonicalize) {
     if (canonicalizeBeforeCFMelder(F)) {
       Changed = true;
       DT.recalculate(F);
@@ -218,8 +218,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // if (RunCFMeldingOnlyOnFunction.size() > 0 && !F.getName().contains(RunCFMeldingOnlyOnFunction))
   //   return false;
 
-  if (B2BMeldingMode == CFMelderB2BMode::DDG &&
-      getDARMCostModel().Mode == DARMCostMode::Cycles) {
+  if (getDARMCostModel().Mode == DARMCostMode::Cycles) {
     StringRef TargetCPU = "gfx906";
     if (F.hasFnAttribute("target-cpu"))
       TargetCPU = F.getFnAttribute("target-cpu").getValueAsString();
@@ -260,12 +259,11 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     LocalChange = false;
 
     std::unique_ptr<GPUDivergenceAnalysis> GPUDA;
-    if (B2BMeldingMode == CFMelderB2BMode::DDG && TTI.hasBranchDivergence()) {
+    if (TTI.hasBranchDivergence()) {
       GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
     }
 
-    SmallVector<BasicBlock *, 64> WorkBBs;
-    if (B2BMeldingMode == CFMelderB2BMode::DDG) {
+    {
       //===----------------------------------------------------------------===//
       // Principled 3-Option Bottom-Up Tree DP over the SESE Nesting Forest
       //
@@ -486,82 +484,6 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       if (LocalChange) {
         Changed |= LocalChange;
         continue;
-      }
-    } else {
-      for (auto &BBRef : F)
-        WorkBBs.push_back(&BBRef);
-    }
-
-    for (BasicBlock *BBPtr : WorkBBs) {
-      BasicBlock &BB = *BBPtr;
-      if (RejectedBBs.count(&BB))
-        continue;
-
-      // check if this BB is the enrty to a diamond shaped control-flow
-      if (Utils::isValidMergeLocation(BB, PDT)) {
-        // In DDG mode, skip branches proven uniform by GPUDivergenceAnalysis
-        if (B2BMeldingMode == CFMelderB2BMode::DDG && SkipUniformBranchInDDG &&
-            GPUDA && !ForceMerging &&
-            !GPUDA->isDivergent(*BB.getTerminator())) {
-          INFO << "DDG-B2B skipping uniform branch at BB ";
-          BB.printAsOperand(errs(), false);
-          errs() << "\n";
-          RejectedBBs.insert(&BB);
-          continue;
-        }
-
-        INFO << "Valid merge location found at BB ";
-        BB.printAsOperand(errs(), false);
-        errs() << "\n";
-
-        RegionAnalyzer MA(&BB, DT, PDT);
-        MA.computeRegionMatch();
-
-        // In DDG mode, allow single-BB pairs to be gated by DDG NetGain model
-        // directly instead of DARM's coarse opcode-frequency heuristic.
-        bool TryDDGB2B =
-            (B2BMeldingMode == CFMelderB2BMode::DDG &&
-             MA.regionMatchSize() == 1 && !MA.hasB2RCandidates() &&
-             !MA.requireRegionReplication() &&
-             !MA.getRegionMatchExitBlocks(0).first &&
-             !MA.getRegionMatchExitBlocks(0).second);
-
-        if (MA.hasAnyProfitableMatch() || TryDDGB2B) {
-          INFO << "Melding candidate found\n";
-
-          for (unsigned I = 0; I < MA.regionMatchSize(); I++) {
-            // skip unprofitable melding (unless DDG B2B will evaluate NetGain)
-            if (!TryDDGB2B && !MA.isRegionMatchProfitable(I))
-              continue;
-            RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI, &PassState);
-            if (RM.merge(I)) {
-              LocalChange = true;
-              MA.recomputeControlFlowAnalyses();
-              // Recompute LI/GPUDA and re-run RegionAnalyzer on the updated CFG
-              // before attempting any further merges.
-              break;
-            }
-          }
-          if (LocalChange) {
-            if(!NoSimplifyCFGAfterMelding){
-              INFO << "Running CFG simplification\n";
-              if(Utils::simplifyFunction(F, TTI)) {
-                DT.recalculate(F);
-                PDT.recalculate(F);
-              }
-            }
-            if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-              LI.releaseMemory();
-              LI.analyze(DT);
-            }
-            // Clear rejected set so blocks affected by this CFG change can be
-            // re-evaluated and erased BB pointers cannot alias reused memory.
-            RejectedBBs.clear();
-            break;
-          } else {
-            RejectedBBs.insert(&BB);
-          }
-        }
       }
     }
     Changed |= LocalChange;

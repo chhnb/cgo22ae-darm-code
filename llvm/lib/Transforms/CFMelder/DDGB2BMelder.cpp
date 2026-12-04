@@ -31,15 +31,6 @@ using namespace llvm;
 
 namespace llvm {
 
-cl::opt<CFMelderB2BMode> B2BMeldingMode(
-    "cfmelder-b2b-mode", cl::init(CFMelderB2BMode::DDG), cl::Hidden,
-    cl::desc("Select B2B melding algorithm (ddg = default DDG co-scheduling + "
-             "GPU NetGain + 3-state CodeGen, sw = original Smith-Waterman)"),
-    cl::values(clEnumValN(CFMelderB2BMode::SW, "sw",
-                          "Original DARM Smith-Waterman B2B melding"),
-               clEnumValN(CFMelderB2BMode::DDG, "ddg",
-                          "DDG co-scheduling + GPU NetGain + 3-state CodeGen")));
-
 cl::opt<bool> SkipUniformBranchInDDG(
     "darm-skip-uniform-branch", cl::init(true), cl::Hidden,
     cl::desc("Skip branches proven uniform by GPUDivergenceAnalysis in DDG mode"));
