@@ -2,6 +2,8 @@
 
 **Base Commit:** `release/v4.3-clean` (`f870ecbf3`)  
 **Branch:** `exp/v5-core`  
+> **Naming Note:** All `v5_core` data in Round 1 and Round 2 below corresponds to commit `c3` (`3e3fbe7bf`). Starting from `c6`, the variant name `v5_core` was removed from `scripts/reproduce_paper.py` and replaced by `v5_main` (alongside `v5_insts`, `v5_lagflow`, `v5_greedy`, `v5_tier_l1`, `v5_tier_hbm`).
+
 **Commits:**
 - `c1` (`4ddc09adc`): Remove dead occupancy-protection & unused VGPR-estimate code (`-347` net LOC; 32/32 static byte-identical to `release/v4.3-clean`)
 - `c2` (`cf2b85385`): Remove PGO (`DARMProfile.{h,cpp}` and all profile plumbing; keep static `p = 1.0` semantics; `-1,594` net LOC; 32/32 static byte-identical to `c1`)
@@ -254,3 +256,112 @@ Direct head-to-head:
 2. **`nqu_bs64` regression eliminated (`0.9400x → 1.0275x`, `+9.19%` vs both `v43_static` and `v5_core`):** Passing the real launch workgroup size (`-darm-wg-size=64`) corrected the LDS-limited baseline occupancy from bogus `6.00` (at default `wg=256`) to true `1.50`, unlocking the hot empty-branch flatten and turning the sole `v43_static` regression into a `[FASTER]` win.
 3. **`srad_bs32` (`0.9886x [NOISE]` vs `Base_c`, `0.9877x [SLOWER]` vs `v43_static`):** Passing real `wg=1024` raised `O_f` from `2.00/3.00` to `8.00/8.53` (true ROCm occupancy), shifting one merge decision (`23V/28S → 21V/36S`, `0B` spill); runtime remains statistically `[NOISE]` vs `Base_c`.
 4. **Zero regressions vs `Base_c`:** `v5_c4` achieves **22 FASTER / 10 NOISE / 0 SLOWER** across all 32 configs, with higher 32-config (**1.1182x** vs `1.1156x`) and 14-kernel (**1.0981x** vs `1.0969x`) geomeans than `v43_static`, while removing PGO and all spill-feasibility constraints.
+
+
+---
+
+## Round 3 (`c6`–`c9`): Reproducibility, Defaults, Pure-Diamond Flattening & Loop Termination
+
+### 1. Commits & Codebase Size
+
+| Commit | SHA | Summary | Unit / Verify / Determinism |
+|---|---|---|---|
+| `c6` | `936434002` | `v43` built from tag `v4.3-final` in isolated git worktree; add `v5_main`/`v5_insts`/`v5_lagflow`/`v5_greedy`/`v5_tier_l1`/`v5_tier_hbm` (removing `v5_core`); per-kernel `-darm-wg-size=k1=N1,k2=N2`; strict `scripts/rocm_compile_asm.sh` (no SSH fallback, strict `__ocml_*`/`__ockl_*` `.bc` check, `llc --version` check + `llc_ver` in `-darm-audit-occ`). | 78/78 PASS, 32/32 verify, Determinism PASS |
+| `c7` | `8f1396abb` | Set defaults to paper main method: `-cfmelder-b2b-mode=ddg`, `-darm-region-tree-dp=true` (`=sw` must be explicit); simplify `MAIN_FLAGS = ["-cfmelder"]`. | 78/78 PASS (+ explicit `=sw` check), 32/32 verify, **32/32 byte-identical to `c6`**, Determinism PASS |
+| `c8` | `48417c16f` | Compete explicit all-speculative (empty-matching) candidate inside `DDGB2BMelder::planBlockPair` under `CM.evaluate()`; remove `flattenDivergentPureDiamonds` post-pass and dead `PureFlat*` fields (`-398` net LOC). | 78/78 PASS, 32/32 verify, 31/32 byte-identical to `c7` (only `quantlib_ivol` changed), Determinism PASS |
+| `c9` | `2dc2a5fa4` | Replace silent cascade-cap `break` with `report_fatal_error` + termination proof comment; remove no-op `TreeDPRetry`. | 78/78 PASS, 32/32 verify, **32/32 byte-identical to `c8`**, Determinism PASS |
+
+At `c9`, `llvm/lib/Transforms/CFMelder/` stands at **27 files, 20,536 LOC, 39 `cl::opt`** (down from 23,519 LOC / 49 `cl::opt` at `release/v4.3-clean`, **-2,983 LOC**).
+
+---
+
+### 2. `c6` Details: Clean-Clone Reproduction, Per-Kernel `blockDim`, Strict ROCm Pipeline, and `c6` vs `c5` Diff
+
+#### Clean-Clone `reproduce_paper.sh --all`
+Verified on a fresh `git clone --branch exp/v5-core` (`/tmp/c6_clean_clone`):
+- `v43` built cleanly from tag `v4.3-final` in an isolated git worktree (`[build] Built v43 (v4.3-final) -> .../opt_v43`).
+- `78/78 PASS` unit tests (+ non-`gfx906` `cycles` fatal-error guard).
+- All `v5` variants completed **32/32 OK + `opt -verify` PASS (0 fail/timeout)**:
+  - `v5_main`: `32/32` (`wall=433.43s`, `llc=41.33s`)
+  - `v5_insts`: `32/32` (`wall=404.33s`, `llc=85.12s`)
+  - `v5_lagflow`: `32/32` (`wall=175.99s`, `llc=21.91s`)
+  - `v5_greedy`: `32/32` (`wall=394.74s`, `llc=21.36s`)
+  - *(Note: historical `v2`/`v42d`/`v43` binaries experienced 1–2 timeouts on `pcm_bs128`/`lud_bs32` under the 180s per-task limit during 8-way parallel contention; all other configs passed.)*
+- Determinism check: `PASS (5x sequential + 5x 8-way parallel on 8 IRs, 100% byte-identical)`.
+
+#### Strict `scripts/rocm_compile_asm.sh` Checks
+- Verified error exit when ROCm is absent (prints `Set ROCM_PATH or ROCM_LLVM_BIN`).
+- Verified error exit when `DARM_ROCM_EXPECTED_LLVM_VERSION` mismatches `llc --version`.
+- Verified error exit when input IR references `@__ocml_*` and `ocml.bc` is missing.
+- All 42 kernels emit `llc_ver="AMD LLVM version 18.0.0git"` in `-darm-audit-occ`.
+
+#### Per-Kernel Real `blockDim` Mapping (All 32 Configs / 42 Kernels)
+
+| Benchmark / Configs | Kernel Name (`F.getName()`) | `blockDim` | Source Launch Location |
+|---|---|---:|---|
+| 7 OSS (`athena_hlld`, `cholla_exact`, `cholla_hlld`, `opencv_hsv_lab`, `quantlib_ivol`, `rsbench_faddeeva`, `su2_ausm_up`) | `<name>_kernel` | `256` | `benchmarks_oss/runner_oss.cpp:84,226-241` (`block = 256`) |
+| `bit_bs{32,64,128,256}` | `_ZL11bitonicSortPi` | `32, 64, 128, 256` | `benchmarks/BIT/bitonic_sort.cpp:69` (`<<<GRID_SIZE, BLOCK_SIZE, ...>>>`) |
+| `dct_bs{4,8,16}` | `_Z27CUDAkernelQuantizationShortPsi` | `16, 64, 256` | `benchmarks/DCT/dctq.cpp:127,130` (`dim3 block(BLOCK_SIZE, BLOCK_SIZE)`) |
+| `lud_bs{8,16,32,64}` | `_Z12lud_diagonalPfii` | `8, 16, 32, 64` | `benchmarks/LUD/lud_kernel.hip.cpp:214,219` / `cuda/cusrc/lud_kernel.cu:200` (`dim3(BLOCK_SIZE)`) |
+| `lud_bs{8,16,32,64}` | `_Z13lud_perimeterPfii` | `16, 32, 64, 128` | `benchmarks/LUD/lud_kernel.hip.cpp:215` (`dim3(BLOCK_SIZE*2)`) |
+| `lud_bs{8,16,32,64}` | `_Z12lud_internalPfii` | `64, 256, 1024, 1024*` | `benchmarks/LUD/lud_kernel.hip.cpp:206,217` (`dim3(BLOCK_SIZE, BLOCK_SIZE)`; *`bs64` `64*64=4096` clamped to AMDGPU max 1024; kernel is commented out in `lud_kernel.hip.cpp:217`) |
+| `ms_bs{32,64,128,256}` | `_Z13gpu_mergesortPlS_lllP4dim3S1_` | `32, 64, 128, 256` | `benchmarks/MS/mergesort.cpp:26,88` (`dim3 threadsPerBlock(BLOCK_SIZE)`) |
+| `nqu_bs{64,96,128,256}` | `_Z24solve_nqueen_cuda_kerneliiPjS_S_S_i` | `64, 96, 128, 256` | `benchmarks/NQU/nqueen.hip.cpp:493,532,598,636` (`dim3(THREAD_NUM)`) |
+| `pcm_bs{32,64,128,256}` | `_Z3pcmPi` | `32, 64, 128, 256` | `benchmarks/PCM/pcm.hip.cpp:160` (`dim3(N)`) |
+| `srad_bs{16,32}` | `_Z11srad_cuda_1PfS_S_S_S_S_iif`, `_Z11srad_cuda_2PfS_S_S_S_S_iiff` | `256, 1024` | `benchmarks/SRAD/srad.hip.cpp:214,225-227` (`dim3 dimBlock(BLOCK_SIZE, BLOCK_SIZE)`) |
+
+#### `c6` vs `c5` Differences & $O_f$ Changes
+Only the 4 `lud_bs*` configs changed per-kernel WG (`lud_diagonal` and `lud_internal`; `lud_perimeter` kept `16/32/64/128`):
+
+| Config | Kernel | `c5` `(wg, O_f)` → `c6` `(wg, O_f)` | IR Byte-Identical to `c5`? |
+|---|---|---|---|
+| `lud_bs8` | `lud_diagonal` / `lud_internal` | `(16, 2.00) → (8, 2.00)` / `(16, 2.00) → (64, 2.00)` | **NO** *(see note below)* |
+| `lud_bs16` | `lud_diagonal` / `lud_internal` | `(32, 2.00) → (16, 2.00)` / `(32, 2.00) → (256, 8.00)` | **YES** |
+| `lud_bs32` | `lud_diagonal` / `lud_internal` | `(64, 2.00) → (32, 2.00)` / `(64, 2.00) → (1024, 8.53)` | **YES** |
+| `lud_bs64` | `lud_diagonal` / `lud_internal` | `(128, 2.00) → (64, 1.00)` / `(128, 1.00) → (1024, 2.00)` | **YES** |
+| Other 28 configs | all | unchanged | **28/28 YES** |
+
+> **Honest note on `lud_bs8`:** `lud_bs8`'s `lud_perimeter` had identical `(wg=16, O_f=2.00)` in `c5` and `c6`, yet its emitted IR differed because HiGHS MIP on `lud_perimeter` hits its wall-clock `time_limit` (`FullILPSolver.cpp:562`), yielding a slightly different incumbent matching under different CPU loads. On GPU, `lud_bs8` is statistically `[NOISE]` vs `v43_static` (`1.0030x` in `c6`, `1.0037x` in `c8`).
+
+---
+
+### 3. `c8` Analysis: Pure-Diamond Flattening vs DP (`planBlockPair`)
+
+- **Question:** Can `planBlockPair` produce the same all-speculative plan (empty matching + all-speculative ops + MergeBB selects) as `flattenDivergentPureDiamonds`, and do they use the same `CM.evaluate()`?
+  - **Same `CM.evaluate()`:** **Yes** — both construct `DARMCostTerms` (`EliminatedBranchCredit = CostSplit2Way` for diamonds, `SelectCost = sum(CM.getSelectCost(...))`) and evaluate via `CM.evaluate()` / `CM.isProfitableGain()`.
+  - **Plan-space coverage:** For 2-way canonical diamonds with `NL == 0 && NR == 0` or `S1Inst.Cands.empty()`, `planBlockPair` already produced an all-speculative empty-matching plan. When `S1Inst.Cands` was non-empty, `planBlockPair` did not explicitly compete the empty-matching all-speculative plan against the ILP/LagFlow matching. In `c8`, we added an explicit all-speculative (`EmptyMatch`) candidate inside `planBlockPair` whenever `Plan.IsCanonicalDiamond` and every instruction in `DDGL`/`DDGR` passes `canSafelySpeculate()`, competing directly under `CM.evaluate()`.
+  - **Post-pass trigger audit on `c6` (32 configs):** `flattenDivergentPureDiamonds` triggered **3 times total**, all inside **`quantlib_ivol`** on residual blocks created after outer merging (`%merged.branch.split42 -> %if.end164` 1-way triangle `NetGain=1.70`, `%merged.branch.split43 -> %if.end164` 1-way triangle `NetGain=1.70`, and exposed 2-way diamond `%merged.bb39 -> %if.end164` `NetGain=3.70`).
+  - **After removing `flattenDivergentPureDiamonds` (`c8`):** **31/32 configs are 100% byte-identical to `c7`**; **only `quantlib_ivol`** changed, and on GPU `quantlib_ivol` remains **`1.2167x [FASTER]`** vs `Base_c` (`0.9990x [NOISE]` vs `v43_static`).
+
+---
+
+### 4. `c9` Analysis: Main Loop Termination & `TreeDPRetry`
+
+- **`AUDIT_CASCADE` across all 32 configs (42 kernels):** `hit_cap = 0` on **42/42 kernels**; `iters` ranged from `1` to `4` (max `4` on `cholla_exact` and `quantlib_ivol`, vs `cap >= 256`).
+  - Changed the cap-hit handler in `CFMelder.cpp` from silent `WARNING + break` to `report_fatal_error`, with an explicit termination argument in comments (each continuing iteration commits at least one profitable merge on a finite CFG; non-profitable candidates are monotonically added to `RejectedBBs`).
+- **`TreeDPRetry` audit across all 32 configs:** Triggered **19 times** across 17 configs (`athena_hlld`, `cholla_exact`, `cholla_hlld`, `lud_bs32`×2, `lud_bs64`×2, `ms_bs32/64/128/256`, `nqu_bs256`, `opencv_hsv_lab`, `pcm_bs32/64`, `quantlib_ivol`, `srad_bs16`, `srad_bs32`, `su2_ausm_up`). Every single trigger occurred on the **final** iteration when no root had a profitable merge (`TopGain <= 0`), adding a rejected BB and causing one no-op retry iteration that immediately exited.
+  - Removing `TreeDPRetry` produces **32/32 byte-identical IR to `c8`**, confirming it changed **0/32 outputs**.
+
+---
+
+### 5. Real GPU Evaluation (`z390`, `gfx906`, ROCm 6.3.4, 3-Way Same-Round Interleaved)
+
+Raw JSONs: `experiments/v5_core/z390_eval_c6_results.json` (post-`c6`) and `experiments/v5_core/z390_eval_c8_results.json` (post-`c8`). Each run interleaved `Base_c`, `v43_static`, and `v5_main` in the same rounds across all 32 configs.
+
+#### Overall Geomean & F/N/S vs `Base_c`
+
+| Evaluation | Variant | 32-Config Geomean | 14-Kernel Geomean | F / N / S (vs `Base_c`) | `v5_main` vs `v43_static` (32-cfg / 14-kern / F-N-S) |
+|---|---|---:|---:|---:|---|
+| **Post-`c6`** | `v43_static` | 1.1161x | 1.0979x | 21 / 9 / 2 | — |
+| **Post-`c6`** | **`v5_main` (`c6`)** | **1.1190x** | **1.0993x** | 21 / 9 / 2 | **1.0027x** / **1.0014x** / `1 / 30 / 1` |
+| **Post-`c8`** | `v43_static` | 1.1144x | 1.0960x | 20 / 9 / 3 | — |
+| **Post-`c8`** | **`v5_main` (`c8`/`c9`)** | **1.1174x** | **1.0975x** | **22 / 8 / 2** | **1.0027x** / **1.0013x** / `1 / 30 / 1` |
+
+#### All Configs Whose Assembly Differs vs `v43_static`
+
+| Config | Post-`c6` (`v5_main` vs `Base_c` / vs `v43`) | Post-`c8` (`v5_main` vs `Base_c` / vs `v43`) | Cause |
+|---|---|---|---|
+| `nqu_bs64` | **1.0304x (F)** / **1.0975x (F)** | **1.0302x (F)** / **1.0971x (F)** | Real `wg=64` fixes `O_f: 6.00 → 1.50` |
+| `lud_bs8` | 1.0253x (N) / 1.0030x (N) | 1.0107x (F) / 1.0037x (N) | HiGHS MIP `time_limit` incumbent variance |
+| `srad_bs32` | 0.9841x (S) / 0.9905x (S) | 0.9855x (S) / 0.9897x (S) | Real `wg=1024` raises `O_f: 2.00/3.00 → 8.00/8.53` |
+| `quantlib_ivol` | 1.2181x (F) / 1.0000x (N) *(identical)* | **1.2167x (F)** / **0.9990x (N)** | Removed `flattenDivergentPureDiamonds` (3 residual triggers) |
