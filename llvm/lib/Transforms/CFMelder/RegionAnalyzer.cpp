@@ -14,11 +14,6 @@
 
 using namespace llvm;
 
-static cl::opt<double> SimilarityThreshold(
-    "cf-merging-similarity-threshold", cl::init(0.2), cl::Hidden,
-    cl::desc(
-        "Minimum similarity required to merge two basicblocks or two regions"));
-
 static cl::opt<bool> PerformGreedyRegionMatch(
     "use-greedy-region-match", cl::init(false), cl::Hidden,
     cl::desc("Enable greedy region match in control-flow melding"));
@@ -592,21 +587,12 @@ void RegionAnalyzer::computeRegionMatch() {
 BasicBlock *
 RegionAnalyzer::findMostSimilarBb(BasicBlock *BB, BasicBlock *PathEntry,
                                   SmallVectorImpl<BasicBlock *> &Candidates) {
+  (void)PathEntry;
   assert(Candidates.size() > 0 && "empty basicblock candidate list!");
-  auto scoreCand = [&](BasicBlock *Cand) -> double {
-    double S = Utils::computeBBSimilarty(BB, Cand);
-    // Prefer post-dominating B2R targets (zero region replication) when
-    // similarity already meets threshold and terminator arity matches.
-    if (PathEntry && S >= SimilarityThreshold && PDT.dominates(Cand, PathEntry) &&
-        Cand->getTerminator()->getNumSuccessors() ==
-            BB->getTerminator()->getNumSuccessors())
-      S += 0.05;
-    return S;
-  };
   BasicBlock *MostSimilar = Candidates[0];
-  double BestScore = scoreCand(MostSimilar);
+  double BestScore = Utils::computeBBSimilarty(BB, MostSimilar);
   for (BasicBlock *Candidate : Candidates) {
-    double Score = scoreCand(Candidate);
+    double Score = Utils::computeBBSimilarty(BB, Candidate);
     if (Score > BestScore) {
       MostSimilar = Candidate;
       BestScore = Score;
