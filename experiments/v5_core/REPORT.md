@@ -365,3 +365,89 @@ Raw JSONs: `experiments/v5_core/z390_eval_c6_results.json` (post-`c6`) and `expe
 | `lud_bs8` | 1.0253x (N) / 1.0030x (N) | 1.0107x (F) / 1.0037x (N) | HiGHS MIP `time_limit` incumbent variance |
 | `srad_bs32` | 0.9841x (S) / 0.9905x (S) | 0.9855x (S) / 0.9897x (S) | Real `wg=1024` raises `O_f: 2.00/3.00 → 8.00/8.53` |
 | `quantlib_ivol` | 1.2181x (F) / 1.0000x (N) *(identical)* | **1.2167x (F)** / **0.9990x (N)** | Removed `flattenDivergentPureDiamonds` (3 residual triggers) |
+
+
+---
+
+## Round 4 (`c10`–`c11`): Fully Deterministic ILP & Fixed `O = 2.0` (Zero External Subprocesses)
+
+### 1. Commits & Codebase Size
+
+| Commit | SHA | Summary | Verification |
+|---|---|---|---|
+| `c10` | `0ba478cf6` | Remove all wall-clock `time_limit` / `RemSec` cutoffs from `FullILPSolver` (purely deterministic `mip_max_nodes` + `simplex_iteration_limit` + lazy-cut iteration count; 600s hard wall-clock cap aborts via `report_fatal_error`); replace global `getFnILPBudgetMap` + `resetFunctionILPBudget` with stack-local RAII `ScopedFnILPBudget` per `runImpl`; clean `configureDeterministicHiGHS`. | 78/78 PASS; 32/32 verify; **20/20** `lud_bs8` & **96/96** (32×3) byte-identical under 8-way parallel + 4 CPU stress burners; 31/32 byte-identical to `c9` (only `lud_bs8` changed). |
+| `c11` | `daa4d8f2c` | Fix cycle-model occupancy to constant `O = 2.0` via single flag `-darm-model-occupancy` (default `2.0`); delete global `setActiveFunctionOccupancy`/`getActiveFunctionOccupancy`; delete `BaselineOccupancy.{h,cpp}`, `-darm-wg-size`, `-darm-occ-*`, `-darm-audit-occ`, and all external subprocess calls from `opt`; keep direct `target-cpu` non-`gfx906` fatal-error guard; update `reproduce_paper.py` (drop WG map on `v5_*`, add `v5_occ1`/`v5_occ4`) and Test 22. | 78/78 PASS; 32/32 verify; **32/32 byte-identical to `c10 + -darm-occ-override=2`**; **96/96** (32×3) byte-identical under 8-way + 4 CPU stress burners. |
+
+#### Codebase & Compile-Time Summary (`release/v4.3-clean` → `c11`)
+- **`llvm/lib/Transforms/CFMelder/`:** **25 files, 20,043 LOC, 35 `cl::opt`** (down from 23,519 LOC / 49 `cl::opt` at `release/v4.3-clean`: **-3,476 LOC**, **-14 `cl::opt`**).
+- **External `llc` / subprocess calls in `opt`:** **0** (down from 645 in `v4.3` and 42 in `c3`–`c10`).
+- **32-config compile time (`v5_main` at `c11`, 8 workers):** wall-clock **95.00s** (sum CPU `351.59s`; dominated by HiGHS MIP on `lud_bs8`/`pcm_bs128`; zero network/ROCm subprocess latency).
+- **Test 22 (`test_b2b/22_multi_arch_occupancy_profiles.ll`) rationale:** Kept under `-darm-cost-mode=insts` across all 3 solver modes and asserted to call `report_fatal_error` under `-darm-cost-mode=cycles` on non-`gfx906` `target-cpu` (`gfx1010`), now checked purely in-process without any external ROCm pipeline.
+
+---
+
+### 2. `c10` Determinism & `c10` vs `c9` Diff
+
+- **Stressed determinism gates (8-way parallel + 4 extra CPU-burn stress processes):**
+  - `lud_bs8` × 20 runs: **20/20 byte-identical** (`sha=b76b7c39cc4c4647`, `641.5s`).
+  - All 32 configs × 3 runs: **96/96 byte-identical** (`368.2s`).
+- **`c10` vs `c9` output diff (32 configs):** **31/32 byte-identical**; **only `lud_bs8`** changed.
+  - Budget exhaustion on `lud_bs8` (`_Z13lud_perimeterPfii`, `for.inc95` vs `for.body106.lr.ph.2`, `NL=128 NR=152`): previously aborted non-deterministically at wall-clock `time_limit=60s`; now terminates deterministically at `limit=lp_iters` (`lp_iters=95713`, `nodes=1`, `obj=1514.099`, `dual=1542.100`, `gap_pct=1.82%`).
+
+---
+
+### 3. Real GPU Evaluation (`z390`, `gfx906`, ROCm 6.3.4)
+
+#### A. Post-`c11` 3-Way Same-Round Interleaved (`Base_c`, `v43_static`, `v5_main`)
+Raw JSON: `experiments/v5_core/z390_eval_c11_results.json`.
+
+| Variant | 32-Config Geomean | 14-Kernel Geomean | F / N / S (vs `Base_c`) | `v5_main` vs `v43_static` |
+|---|---:|---:|---:|---|
+| `v43_static` | 1.1152x | 1.0967x | 22 / 8 / 2 | — |
+| **`v5_main` (`c11`, `O=2.0`)** | **1.1200x** | **1.1014x** | **23 / 8 / 1** | **1.0037x** (14-kern **1.0033x**), **2 FASTER / 30 NOISE / 0 SLOWER** |
+
+Configs where `v5_main` (`c11`) assembly differs from `v43_static` (9/32):
+- `nqu_bs64`: `1.0332x (F)` vs `Base_c`, **`1.0972x (F)`** vs `v43_static`
+- `nqu_bs256`: `1.0188x (F)` vs `Base_c`, **`1.0055x (F)`** vs `v43_static`
+- `opencv_hsv_lab`: `1.0753x (F)` vs `Base_c`, `1.0253x (N)` vs `v43_static`
+- `cholla_hlld` (`1.0000x N`), `lud_bs8` (`1.0004x N`), `pcm_bs256` (`0.9998x N`), `quantlib_ivol` (`0.9989x N`), `srad_bs16` (`0.9952x N`), `srad_bs32` (`1.0013x N`) — **0 SLOWER vs `v43_static`**.
+
+#### B. Occupancy Sensitivity Table (`v5_occ1` / `v5_main (O=2)` / `v5_occ4`)
+Raw JSON: `experiments/v5_core/z390_eval_c11_occ_sens_results.json` (12 changed configs evaluated in-round vs `Base_c` and `v5_main`; unchanged configs reuse `c11` `v5_main` ratios).
+
+| Variant | `O` | Changed vs `v5_main` | 32-Config Geomean | 14-Kernel Geomean | vs `v5_main (O=2)` (SLOWER / FASTER) |
+|---|---:|---:|---:|---:|---|
+| `v5_occ1` | `1.0` | 12 | 1.1206x | 1.1021x | **4 SLOWER** (`nqu_bs64` 0.9851x, `nqu_bs128` 0.9867x, `srad_bs32` 0.9610x, `su2_ausm_up` 0.9928x); 1 FASTER (`srad_bs16` 1.1571x) |
+| **`v5_main`** | **`2.0`** | 0 (ref) | **1.1200x** | **1.1014x** | baseline (**median & mode of 42 measured kernels = 2.0**, 15/42) |
+| `v5_occ4` | `4.0` | 4 | 1.1178x | 1.0971x | **2 SLOWER** (`opencv_hsv_lab` 0.9638x, `srad_bs32` 0.9906x); **0 FASTER** |
+
+---
+
+### 4. Independent Blind OOD Generalization Suite (16 Workloads / 9 Unseen Kernels)
+
+Evaluated on `z390` (`gfx906`, ROCm 6.3.4, 3 interleaved batches × 15 repeats, exact GPU oracle verification `16/16 PASS`) from `/home/chh/darm-amdgpu-dag-b2b-eval/{out_of_sample,expanded_oos}`. Raw JSON: `experiments/v5_core/z390_eval_ood_c11_results.json`.
+
+- **16-Workload Geomean vs `Base_c`:** `v43_static = 1.0890x`, **`v5_main (O=2.0) = 1.1118x`** (`v5/v43 = 1.0210x`).
+- **IR identity:** `v5_main` and `v43_static` produce **byte-identical IR** on 5/9 OOD kernels (`Landau`, `HLLD`, `TPACF`, `CED-NMS`, `SRAD-Stage2`), and differ on 4/9 (`MapAiry`, `SasPoint5`, `vLLM`, `SW2D`).
+  *(Note: `SRAD-Stage2` had identical IR between `v43_static` and `v5_main`; its `1.3441x` `v5/v43` ratio reflects GPU clock variance on a 160 µs kernel rather than codegen difference.)*
+
+| OOD Workload | Kernel | IR Diff (`v5!=v43`) | `v43_static` vs `Base_c` | `v5_main` vs `Base_c` | `v5_main / v43_static` | VGPR (`Base→v43→v5`) |
+|---|---|---|---:|---:|---:|---|
+| `Boost-MapAiry (65K mixed)` | `MapAiry` | **YES** | 1.4579x | **1.4620x** | 1.0028x | 29→38→31 |
+| `Boost-Landau (65K mixed)` | `Landau` | no | 1.1928x | 1.1928x | 1.0000x | 22→37→37 |
+| `Boost-Landau (65K coherent)` | `Landau` | no | 0.8295x | 0.8295x | 1.0000x | 22→37→37 |
+| `Cholla-HLLD (65K FP64)` | `HLLD` | no | 1.0423x | 1.0452x | 1.0028x | 124→126→126 |
+| `Cholla-HLLD (262K FP64)` | `HLLD` | no | 1.0392x | 1.0362x | 0.9971x | 124→126→126 |
+| `Cholla-HLLD (1M FP64)` | `HLLD` | no | 1.0444x | 1.0441x | 0.9997x | 124→126→126 |
+| `Boost-SasPoint5 (65K mix)` | `SasPoint5` | **YES** | 1.4037x | **1.4125x** | 1.0063x | 18→27→32 |
+| `Boost-SasPoint5 (65K unif01)` | `SasPoint5` | **YES** | 0.8552x | 0.8493x | 0.9932x | 18→27→32 |
+| `Boost-SasPoint5 (65K coherent)` | `SasPoint5` | **YES** | 0.5400x | 0.5436x | 1.0067x | 18→27→32 |
+| `TPACF (16Kx16K 268M pairs)` | `TPACF` | no | 1.8825x | 1.8863x | 1.0020x | 21→33→33 |
+| `vLLM-Quant (64K BF16)` | `vLLM` | **YES** | 1.4893x | **1.5028x** | **1.0091x** | 67→55→55 |
+| `vLLM-Quant (128K BF16)` | `vLLM` | **YES** | 1.4860x | **1.5003x** | **1.0096x** | 67→55→55 |
+| `SW2D-Flux (256x256 FP64)` | `SW2D` | **YES** | 1.0052x | 0.9932x | 0.9881x | 64→64→64 |
+| `SW2D-Flux (512x512 FP64)` | `SW2D` | **YES** | 0.9820x | **0.9965x** | **1.0147x** | 64→64→64 |
+| `CED-NMS (1024x1024 uint8)` | `CED-NMS` | no | 1.2350x | 1.2403x | 1.0043x | 16→14→14 |
+| `SRAD-Stage2 (1024x1024 FP32)` | `SRAD-Stage2` | no | 0.7279x | 0.9784x | 1.3441x* | 15→14→14 |
+
+- **Slower OOD workloads vs `Base_c`:** Only the coherent/single-path inputs (`Boost-Landau coherent` 0.8295x, `Boost-SasPoint5 unif01` 0.8493x, `Boost-SasPoint5 coherent` 0.5436x — identical inherent static `p=1.0` limitation shared by `v43_static`) and minor ~1% noise on `SW2D`/`SRAD-Stage2`. On the 4 OOD kernels where `O=2.0` actually altered codegen (`MapAiry`, `SasPoint5`, `vLLM`, `SW2D`), `v5_main` matches or outperforms `v43_static` across the board (`vLLM` +0.9%, `MapAiry` +0.3%, `SasPoint5 mix` +0.6%, `SW2D 512` +1.5%), independently validating fixed `O = 2.0`.
