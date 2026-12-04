@@ -33,7 +33,7 @@ STATISTIC(InstrAlignTime, "Time spent in instruction alignment in microseconds")
 
 AlignedSeq<Value *> RegionMelder::getAlignmentOfBlocks(BasicBlock *LeftBb,
                                                        BasicBlock *RightBb) {
-  DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI, PassState);
+  DDGB2BMelder Melder(GPUDA, AA, PassState);
   if (SandboxDryRun)
     Melder.setSilentDryRun(true, HashFnNameOverride);
   B2BPlan Plan = Melder.planBlockPair(LeftBb, RightBb, MA.getDivergentBlock(),
@@ -154,7 +154,7 @@ void RegionMelder::cloneInstructions() {
         }
       }
     } else {
-      DDGB2BMelder DDGHelper(TTI, GPUDA, AA, nullptr, nullptr, PassState);
+      DDGB2BMelder DDGHelper(GPUDA, AA, PassState);
       if (LEntry != nullptr && !isa<PHINode>(LEntry)) {
         Instruction *LeftI = dyn_cast<Instruction>(LEntry);
         Instruction *NewI = cloneInstruction(LeftI, Builder);
@@ -712,7 +712,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
     return false;
   }
 
-  DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI, PassState);
+  DDGB2BMelder Melder(GPUDA, AA, PassState);
   if (SilentDryRun)
     Melder.setSilentDryRun(true, HashFnNameOverride);
 
@@ -1212,7 +1212,7 @@ bool RegionMelder::merge(unsigned Index) {
       EntryBlockL = EntryBlocks.first;
       EntryBlockR = EntryBlocks.second;
       if (B2BPlanOut.IsCanonicalDiamond) {
-        DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI, PassState);
+        DDGB2BMelder Melder(GPUDA, AA, PassState);
             if (SandboxDryRun)
           Melder.setSilentDryRun(true, HashFnNameOverride);
         INFO << "DDG-B2B committing canonical diamond merge (NetGain="

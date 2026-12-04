@@ -118,10 +118,7 @@ struct DDGPassState {
 /// DDG-based Basic-Block-to-Basic-Block melder tailored for AMDGPU / ROCm.
 class DDGB2BMelder {
 public:
-  DDGB2BMelder(const TargetTransformInfo *TTI,
-               const GPUDivergenceAnalysis *GPUDA, AAResults *AA,
-               const DominatorTree *DT = nullptr,
-               const LoopInfo *LI = nullptr,
+  DDGB2BMelder(const GPUDivergenceAnalysis *GPUDA, AAResults *AA,
                DDGPassState *PassState = nullptr);
 
   /// Strict GPU-safe instruction compatibility check (GEP struct indices,
@@ -267,11 +264,8 @@ public:
   bool canSafelySpeculate(const Instruction *I) const;
 
 private:
-  const TargetTransformInfo *TTI;
   const GPUDivergenceAnalysis *GPUDA;
   AAResults *AA;
-  const DominatorTree *DT;
-  const LoopInfo *LI;
   DDGPassState *PassState = nullptr;
   bool SilentDryRun = false;
   std::string HashFnNameOverride;

@@ -2229,8 +2229,7 @@ static bool meldMultiWayPattern(
     AAResults TmpAA(TmpTLI);
     TmpAA.addAAResult(TmpBAA);
 
-    DDGB2BMelder TmpMelder(&TTI, nullptr, &TmpAA, &TmpDT, &TmpLI,
-                           Melder.getPassState());
+    DDGB2BMelder TmpMelder(nullptr, &TmpAA, Melder.getPassState());
     StringRef HashFn = OrigFnName.empty() ? F->getName() : OrigFnName;
     TmpMelder.setSilentDryRun(true, HashFn);
 
@@ -2815,7 +2814,7 @@ static bool mergeClusterPairUnified(
 
   // Fast path: Block ⊕ Block via DDGB2BMelder (zero DT/PDT recompute).
   if (Cur.RegionBlocks.size() == 1 && Next.RegionBlocks.size() == 1) {
-    DDGB2BMelder Melder(&TTI, nullptr, AA, &DT, &LI, PassState);
+    DDGB2BMelder Melder(nullptr, AA, PassState);
     if (IsSandbox)
       Melder.setSilentDryRun(true, HashFn);
 
@@ -3570,7 +3569,7 @@ bool MultiWayMelder::evaluateOpaqueTailAt(
   OutGain = 0.0;
   if (MultiWayMode == MultiWayOrderMode::Off || !BB)
     return false;
-  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI, PassState);
+  DDGB2BMelder Melder(GPUDA, AA, PassState);
   StringRef HashFn =
       OrigFnName.empty() ? BB->getParent()->getName() : OrigFnName;
   Melder.setSilentDryRun(true, HashFn);
@@ -3589,7 +3588,7 @@ bool MultiWayMelder::applyOpaqueTailAt(
   if (MultiWayMode == MultiWayOrderMode::Off || !BB)
     return false;
   Function &F = *BB->getParent();
-  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI, PassState);
+  DDGB2BMelder Melder(GPUDA, AA, PassState);
   StringRef HashFn = OrigFnName.empty() ? F.getName() : OrigFnName;
   if (IsSandbox)
     Melder.setSilentDryRun(true, HashFn);
@@ -3620,7 +3619,7 @@ bool MultiWayMelder::evaluateGreedyFallbackAt(
   if (MultiWayMode == MultiWayOrderMode::Off || !BB)
     return false;
 
-  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI, PassState);
+  DDGB2BMelder Melder(GPUDA, AA, PassState);
   StringRef HashFn = OrigFnName.empty() ? BB->getParent()->getName() : OrigFnName;
   Melder.setSilentDryRun(true, HashFn);
 
@@ -3652,7 +3651,7 @@ bool MultiWayMelder::applyGreedyFallbackAt(
     return false;
   Function &F = *BB->getParent();
 
-  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI, PassState);
+  DDGB2BMelder Melder(GPUDA, AA, PassState);
   StringRef HashFn = OrigFnName.empty() ? F.getName() : OrigFnName;
   if (IsSandbox)
     Melder.setSilentDryRun(true, HashFn);
