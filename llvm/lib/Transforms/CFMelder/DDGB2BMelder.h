@@ -267,6 +267,10 @@ public:
   }
 
   DDGPassState *getPassState() const { return PassState; }
+  const SmallPtrSetImpl<const BasicBlock *> &getFreshDivergentBBs() const {
+    return FreshDivergentBBs;
+  }
+  bool canSafelySpeculate(const Instruction *I) const;
 
 private:
   const TargetTransformInfo *TTI;
@@ -278,8 +282,6 @@ private:
   bool SilentDryRun = false;
   std::string HashFnNameOverride;
   SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;
-
-  bool canSafelySpeculate(const Instruction *I) const;
 };
 
 } // namespace llvm
