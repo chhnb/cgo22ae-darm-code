@@ -74,6 +74,42 @@ TAG_SPECS = {
 CANON_FLAGS = ["-sroa", "-early-cse", "-newgvn", "-instcombine"]
 MAIN_FLAGS = ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp"]
 
+# Real kernel launch workgroup sizes (blockDim) for all 32 dev configs.
+CONFIG_WG_SIZE = {
+    "athena_hlld": 256,
+    "cholla_exact": 256,
+    "cholla_hlld": 256,
+    "opencv_hsv_lab": 256,
+    "quantlib_ivol": 256,
+    "rsbench_faddeeva": 256,
+    "su2_ausm_up": 256,
+    "bit_bs32": 32,
+    "bit_bs64": 64,
+    "bit_bs128": 128,
+    "bit_bs256": 256,
+    "dct_bs4": 16,
+    "dct_bs8": 64,
+    "dct_bs16": 256,
+    "lud_bs8": 16,
+    "lud_bs16": 32,
+    "lud_bs32": 64,
+    "lud_bs64": 128,
+    "ms_bs32": 32,
+    "ms_bs64": 64,
+    "ms_bs128": 128,
+    "ms_bs256": 256,
+    "nqu_bs64": 64,
+    "nqu_bs96": 96,
+    "nqu_bs128": 128,
+    "nqu_bs256": 256,
+    "pcm_bs32": 32,
+    "pcm_bs64": 64,
+    "pcm_bs128": 128,
+    "pcm_bs256": 256,
+    "srad_bs16": 256,
+    "srad_bs32": 1024,
+}
+
 
 def run_cmd(cmd, cwd=None, timeout=600, check=True):
     p = subprocess.run(
@@ -157,17 +193,25 @@ def run_unit_tests(opt_v43: Path):
     lls = sorted((REPO_ROOT / "test_b2b").glob("*.ll"))
     assert lls, "No test_b2b/*.ll files found"
     modes = [
-        ("builtin-ILP", ["-cfmelder", "-cfmelder-b2b-mode=ddg"]),
-        ("builtin-ILP+TreeDP", ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp"]),
-        ("LagFlow", ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-use-builtin-ilp=false"]),
+        ("builtin-ILP", ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-wg-size=256"]),
+        ("builtin-ILP+TreeDP", ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp", "-darm-wg-size=256"]),
+        ("LagFlow", ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-use-builtin-ilp=false", "-darm-wg-size=256"]),
     ]
     passed = 0
     total = len(lls) * len(modes)
     for ll in lls:
+        is_multi_arch = (ll.name == "22_multi_arch_occupancy_profiles.ll")
         for mname, flags in modes:
-            run_cmd([opt_v43] + flags + ["-verify", ll, "-disable-output"], timeout=120)
+            extra = ["-darm-cost-mode=insts"] if is_multi_arch else []
+            run_cmd([opt_v43] + flags + extra + ["-verify", ll, "-disable-output"], timeout=120)
             passed += 1
-    print(f"[unit] {passed}/{total} PASS ({len(lls)} tests x 3 modes)", flush=True)
+        if is_multi_arch:
+            p = run_cmd([opt_v43, "-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-wg-size=256",
+                         "-darm-cost-mode=cycles", ll, "-disable-output"], timeout=120, check=False)
+            assert p.returncode != 0 and "only calibrated for gfx906" in p.stderr, (
+                f"Expected non-gfx906 fatal error in cycles mode on {ll.name}, got rc={p.returncode}\n{p.stderr[-400:]}"
+            )
+    print(f"[unit] {passed}/{total} PASS ({len(lls)} tests x 3 modes + non-gfx906 guard check)", flush=True)
 
 
 def generate_all_irs(
@@ -235,6 +279,8 @@ def generate_all_irs(
         raw_ll, bc_ll = base_c_map[cid]
         in_ll = bc_ll if use_bc else raw_ll
         extra = ["-run-cfmelding-on-function=mergesort", "-simplifycfg"] if cid.startswith("ms_") else []
+        if vname == "v5_core" and cid in CONFIG_WG_SIZE:
+            extra = extra + [f"-darm-wg-size={CONFIG_WG_SIZE[cid]}"]
         pgo_flags = []
         if need_pgo:
             pf = prof_dir / f"{cid}.prof.json"
@@ -313,6 +359,8 @@ def check_determinism(opt_v43: Path, ir_dir: Path):
     def run_hash(ll: Path):
         cid = ll.name[:-len(".Base.ll")] if ll.name.endswith(".Base.ll") else ll.stem
         ex = ["-run-cfmelding-on-function=mergesort", "-simplifycfg"] if cid.startswith("ms_") else []
+        wg = CONFIG_WG_SIZE.get(cid, 256)
+        ex = ex + [f"-darm-wg-size={wg}"]
         with tempfile.NamedTemporaryFile(suffix=".ll", delete=False) as tf:
             out = tf.name
         try:

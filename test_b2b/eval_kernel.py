@@ -241,20 +241,16 @@ def eval_single_kernel(input_path, out_dir, mcpu="gfx906", extra_clang_flags=Non
         else:
             run_cmd([opt12, "-verify", "-S", base_input_ll, "-o", after_ll])
 
-        # Post-melding O3 cleanup + AMDGPU backend lowering
-        run_cmd([be_opt, "-O3", "-S", after_ll, "-o", o3_ll])
-        llc_common = [be_llc, o3_ll, "-O3", "-mtriple=amdgcn-amd-amdhsa", f"-mcpu={mcpu}"]
-        if has_rocm and mcpu.startswith("gfx9"):
-            llc_common.append("-mattr=-xnack")
-        run_cmd(llc_common + ["-filetype=asm", "-o", asm_s])
-
-        isa = parse_isa_metrics(open(asm_s).read(), mcpu=mcpu)
-
-        if be_lld and os.path.exists(be_lld):
-            run_cmd(llc_common + ["-filetype=obj", "-o", obj_o])
-            run_cmd([be_lld, "-shared", obj_o, "-o", hsaco])
+        # Post-melding ROCm 6.3.4 production lowering via shared pipeline script
+        pipeline_script = os.path.join(REPO_ROOT, "scripts", "rocm_compile_asm.sh")
+        pipe_cmd = [pipeline_script, after_ll, asm_s, "--mcpu", mcpu, "--o3-out", o3_ll]
+        if has_rocm and be_lld and os.path.exists(be_lld):
+            pipe_cmd += ["--obj-out", obj_o, "--hsaco-out", hsaco]
         else:
             hsaco = None
+        run_cmd(pipe_cmd)
+
+        isa = parse_isa_metrics(open(asm_s).read(), mcpu=mcpu)
 
         results[mname] = {
             "stats": stats,

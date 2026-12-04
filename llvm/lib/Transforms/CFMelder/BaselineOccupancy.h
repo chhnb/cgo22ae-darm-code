@@ -6,8 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Measures pre-merge baseline AMDGPU VGPR/SGPR/LDS usage via an isolated
-// single-function opt -O3 + llc -O3 compilation to compute effective gfx906
+// Measures pre-merge baseline AMDGPU VGPR/SGPR/LDS/scratch usage via the shared
+// ROCm 6.3.4 production pipeline (scripts/rocm_compile_asm.sh: llvm-link
+// device-libs -> opt -O3 -> llc -O3 -mattr=-xnack) to compute effective gfx906
 // baseline occupancy O_f in [1.0, 8.5333] waves/SIMD for DARMCostModel.
 //
 //===----------------------------------------------------------------------===//
@@ -16,6 +17,7 @@
 #define LLVM_TRANSFORMS_CFMELDER_BASELINEOCCUPANCY_H
 
 #include "llvm/IR/Function.h"
+#include <cstdint>
 
 namespace llvm {
 
@@ -23,7 +25,8 @@ struct BaselineOccupancyInfo {
   unsigned NumVGPRs = 0;
   unsigned NumSGPRs = 0;
   unsigned StaticLDSBytes = 0;
-  unsigned WGSize = 256;
+  uint64_t ScratchBytes = 0;
+  unsigned WGSize = 0;
   bool HasBarrier = false;
   double Occupancy = 0.0; // Effective waves/SIMD on gfx906 ([1.0, 8.5333])
   double TotalMs = 0.0;
@@ -31,8 +34,9 @@ struct BaselineOccupancyInfo {
 
 class BaselineOccupancy {
 public:
-  /// Measure baseline VGPR/SGPR/LDS via opt -O3 + llc -O3 and compute gfx906
-  /// occupancy O_f. Calls report_fatal_error on measurement failure.
+  /// Measure baseline VGPR/SGPR/LDS/scratch via the shared ROCm 6.3.4 pipeline
+  /// and compute gfx906 occupancy O_f. Calls report_fatal_error on failure,
+  /// unknown workgroup size, or non-gfx906 target under -darm-cost-mode=cycles.
   static BaselineOccupancyInfo measureForFunction(Function &F);
 
   /// Compute effective gfx906 occupancy (waves/SIMD in [1.0, 8.5333]) from

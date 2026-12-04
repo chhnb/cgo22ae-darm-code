@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "BaselineOccupancy.h"
+#include "DARMCostModel.h"
 #include "llvm/ADT/Optional.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -24,6 +25,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <string>
 
 using namespace llvm;
@@ -32,20 +34,20 @@ static cl::opt<bool> AuditSpillCheck(
     "darm-audit-spill", cl::init(false), cl::Hidden,
     cl::desc("Emit baseline occupancy probe audit line to stderr"));
 
-static cl::opt<std::string> OccLlcPath(
-    "darm-occ-llc", cl::init(""), cl::Hidden,
-    cl::desc("Path to llc binary for baseline occupancy measurement "
-             "(auto-detected next to opt if empty)"));
-
-static cl::opt<std::string> OccOptPath(
-    "darm-occ-opt", cl::init(""), cl::Hidden,
-    cl::desc("Path to opt binary for pre-llc -O3 in baseline occupancy "
-             "measurement (auto-detected next to current opt if empty)"));
+static cl::opt<std::string> OccPipelineScript(
+    "darm-occ-pipeline", cl::init(""), cl::Hidden,
+    cl::desc("Path to shared ROCm lowering script (default: auto-detected "
+             "scripts/rocm_compile_asm.sh relative to opt)"));
 
 static cl::opt<std::string> OccTargetCPU(
     "darm-occ-mcpu", cl::init(""), cl::Hidden,
-    cl::desc("Target GPU architecture for baseline occupancy llc "
-             "(default: from function attribute or gfx906)"));
+    cl::desc("Target GPU architecture for baseline occupancy probe "
+             "(default: from function target-cpu attribute or gfx906)"));
+
+static cl::opt<unsigned> OptWGSize(
+    "darm-wg-size", cl::init(0), cl::Hidden,
+    cl::desc("Kernel launch workgroup size (blockDim) when IR lacks exact "
+             "amdgpu-flat-work-group-size (min==max)"));
 
 bool BaselineOccupancy::isAuditEnabledByFlag() { return AuditSpillCheck; }
 
@@ -55,76 +57,80 @@ struct LlcAsmMetrics {
   unsigned NumVGPRs = 0;
   unsigned NumSGPRs = 0;
   unsigned StaticLDSBytes = 0;
+  uint64_t ScratchBytes = 0;
 };
 
-std::string findSiblingTool(StringRef Name) {
+std::string findPipelineScript() {
+  if (!OccPipelineScript.empty())
+    return OccPipelineScript;
+  if (const char *Env = std::getenv("DARM_ROCM_PIPELINE"))
+    if (*Env)
+      return Env;
+
   static int Anchor = 0;
   std::string Self = sys::fs::getMainExecutable("opt", (void *)&Anchor);
   if (!Self.empty()) {
+    // Walk up from <repo>/build/bin/opt to <repo>/scripts/rocm_compile_asm.sh.
     SmallString<256> Dir(Self);
-    sys::path::remove_filename(Dir);
-    sys::path::append(Dir, Name);
-    if (sys::fs::can_execute(Dir))
-      return std::string(Dir.str());
+    sys::path::remove_filename(Dir); // bin
+    for (unsigned Up = 0; Up < 4; ++Up) {
+      SmallString<256> Cand(Dir);
+      sys::path::append(Cand, "scripts", "rocm_compile_asm.sh");
+      if (sys::fs::can_execute(Cand))
+        return std::string(Cand.str());
+      sys::path::remove_filename(Dir);
+    }
   }
-  if (auto Found = sys::findProgramByName(Name))
-    return *Found;
   return "";
 }
 
-Optional<LlcAsmMetrics> parseMetricsFromAsm(StringRef Asm) {
-  bool Found = false;
+/// Parse ONLY the target kernel's `.amdhsa_kernel <FnName>` descriptor block.
+Optional<LlcAsmMetrics> parseKernelMetricsFromAsm(StringRef Asm,
+                                                  StringRef FnName) {
+  bool InTarget = false;
+  bool FoundBlock = false;
+  bool FoundVGPR = false;
   LlcAsmMetrics M;
 
   SmallVector<StringRef, 0> Lines;
   Asm.split(Lines, '\n');
   for (StringRef Line : Lines) {
     StringRef Trimmed = Line.trim();
-    uint64_t Val = 0;
-    if (Trimmed.consume_front(".amdhsa_private_segment_fixed_size") ||
-        Trimmed.contains("ScratchSize:")) {
-      Found = true;
-    } else if (Trimmed.consume_front(".amdhsa_next_free_vgpr")) {
-      Trimmed = Trimmed.trim();
-      if (!Trimmed.getAsInteger(10, Val)) {
-        M.NumVGPRs = std::max<unsigned>(M.NumVGPRs, static_cast<unsigned>(Val));
-        Found = true;
+    if (!InTarget) {
+      if (Trimmed.consume_front(".amdhsa_kernel")) {
+        if (Trimmed.trim() == FnName) {
+          InTarget = true;
+          FoundBlock = true;
+        }
       }
-    } else if (Trimmed.contains("NumVgprs:")) {
-      size_t Pos = Trimmed.find("NumVgprs:");
-      StringRef Rest = Trimmed.substr(Pos + 9).trim();
-      if (!Rest.getAsInteger(10, Val)) {
-        M.NumVGPRs = std::max<unsigned>(M.NumVGPRs, static_cast<unsigned>(Val));
-        Found = true;
+      continue;
+    }
+    if (Trimmed.startswith(".end_amdhsa_kernel"))
+      break;
+
+    uint64_t Val = 0;
+    if (Trimmed.consume_front(".amdhsa_next_free_vgpr")) {
+      if (!Trimmed.trim().getAsInteger(10, Val)) {
+        M.NumVGPRs = static_cast<unsigned>(Val);
+        FoundVGPR = true;
       }
     } else if (Trimmed.consume_front(".amdhsa_next_free_sgpr")) {
-      Trimmed = Trimmed.trim();
-      if (!Trimmed.getAsInteger(10, Val))
-        M.NumSGPRs = std::max<unsigned>(M.NumSGPRs, static_cast<unsigned>(Val));
-    } else if (Trimmed.contains("NumSgprs:")) {
-      size_t Pos = Trimmed.find("NumSgprs:");
-      StringRef Rest = Trimmed.substr(Pos + 9).trim();
-      if (!Rest.getAsInteger(10, Val))
-        M.NumSGPRs = std::max<unsigned>(M.NumSGPRs, static_cast<unsigned>(Val));
+      if (!Trimmed.trim().getAsInteger(10, Val))
+        M.NumSGPRs = static_cast<unsigned>(Val);
     } else if (Trimmed.consume_front(".amdhsa_group_segment_fixed_size")) {
-      Trimmed = Trimmed.trim();
-      if (!Trimmed.getAsInteger(10, Val))
-        M.StaticLDSBytes =
-            std::max<unsigned>(M.StaticLDSBytes, static_cast<unsigned>(Val));
-    } else if (Trimmed.contains("LDSSize:")) {
-      size_t Pos = Trimmed.find("LDSSize:");
-      StringRef Rest = Trimmed.substr(Pos + 8).trim();
-      if (!Rest.getAsInteger(10, Val))
-        M.StaticLDSBytes =
-            std::max<unsigned>(M.StaticLDSBytes, static_cast<unsigned>(Val));
+      if (!Trimmed.trim().getAsInteger(10, Val))
+        M.StaticLDSBytes = static_cast<unsigned>(Val);
+    } else if (Trimmed.consume_front(".amdhsa_private_segment_fixed_size")) {
+      if (!Trimmed.trim().getAsInteger(10, Val))
+        M.ScratchBytes = Val;
     }
   }
-  if (!Found)
+  if (!FoundBlock || !FoundVGPR)
     return None;
   return M;
 }
 
-unsigned parseWorkgroupSize(const Function &F) {
+unsigned resolveWorkgroupSize(const Function &F) {
   if (F.hasFnAttribute("amdgpu-flat-work-group-size")) {
     StringRef S =
         F.getFnAttribute("amdgpu-flat-work-group-size").getValueAsString();
@@ -132,17 +138,16 @@ unsigned parseWorkgroupSize(const Function &F) {
     unsigned MinWG = 0, MaxWG = 0;
     bool HasMin = !Pair.first.trim().getAsInteger(10, MinWG);
     bool HasMax = !Pair.second.trim().getAsInteger(10, MaxWG);
-    if (HasMin && HasMax) {
-      if (MinWG == MaxWG && MinWG > 0)
-        return std::min(1024u, MinWG);
-      if (MaxWG > 0 && MaxWG < 256)
-        return MaxWG;
-      return 256u;
-    }
-    if (HasMax && MaxWG > 0)
-      return std::min(1024u, MaxWG);
+    if (HasMin && HasMax && MinWG == MaxWG && MinWG > 0)
+      return std::min(1024u, MinWG);
   }
-  return 256u;
+  if (OptWGSize > 0)
+    return std::min(1024u, static_cast<unsigned>(OptWGSize));
+  report_fatal_error(
+      "BaselineOccupancy: workgroup size is unknown for function '" +
+      F.getName() +
+      "' (amdgpu-flat-work-group-size does not have min==max and "
+      "-darm-wg-size was not specified)");
 }
 
 bool functionHasBarrier(const Function &F) {
@@ -223,10 +228,6 @@ BaselineOccupancyInfo BaselineOccupancy::measureForFunction(Function &F) {
         "BaselineOccupancy::measureForFunction requires a defined AMDGPU "
         "function");
 
-  std::string TargetTriple = M->getTargetTriple();
-  if (TargetTriple.empty())
-    TargetTriple = "amdgcn-amd-amdhsa";
-
   std::string TargetCPU;
   if (!OccTargetCPU.empty()) {
     TargetCPU = OccTargetCPU;
@@ -236,13 +237,22 @@ BaselineOccupancyInfo BaselineOccupancy::measureForFunction(Function &F) {
     TargetCPU = "gfx906";
   }
 
-  std::string OptBin =
-      !OccOptPath.empty() ? std::string(OccOptPath) : findSiblingTool("opt");
-  std::string LlcBin =
-      !OccLlcPath.empty() ? std::string(OccLlcPath) : findSiblingTool("llc");
-  if (LlcBin.empty())
+  if (getDARMCostModel().Mode == DARMCostMode::Cycles &&
+      TargetCPU != "gfx906") {
     report_fatal_error(
-        "BaselineOccupancy: could not locate llc binary (set -darm-occ-llc)");
+        "BaselineOccupancy: cycle cost model (-darm-cost-mode=cycles) is only "
+        "calibrated for gfx906, got target-cpu='" +
+        TargetCPU + "' on function '" + F.getName() +
+        "' (use -darm-cost-mode=insts for non-gfx906 targets)");
+  }
+
+  unsigned WGSize = resolveWorkgroupSize(F);
+
+  std::string PipelineScript = findPipelineScript();
+  if (PipelineScript.empty())
+    report_fatal_error(
+        "BaselineOccupancy: could not locate shared ROCm pipeline script "
+        "scripts/rocm_compile_asm.sh (set -darm-occ-pipeline)");
 
   auto T0 = std::chrono::steady_clock::now();
 
@@ -274,7 +284,7 @@ BaselineOccupancyInfo BaselineOccupancy::measureForFunction(Function &F) {
     sys::path::append(P, Pat);
     return P;
   };
-  SmallString<160> InPath, O3Path, AsmPath, ErrPath;
+  SmallString<160> InPath, AsmPath, ErrPath;
   int InFD = -1;
   if (sys::fs::createTemporaryFile("darm_occ_in", "ll", InFD, InPath))
     report_fatal_error("BaselineOccupancy: failed to create temporary IR file");
@@ -282,8 +292,6 @@ BaselineOccupancyInfo BaselineOccupancy::measureForFunction(Function &F) {
     raw_fd_ostream OS(InFD, /*shouldClose=*/true);
     OS << IRBuf;
   }
-  sys::fs::createUniquePath(makeTempModel("darm_occ_o3-%%%%%%.bc"), O3Path,
-                            false);
   sys::fs::createUniquePath(makeTempModel("darm_occ_asm-%%%%%%.s"), AsmPath,
                             false);
   sys::fs::createUniquePath(makeTempModel("darm_occ_err-%%%%%%.log"), ErrPath,
@@ -291,54 +299,46 @@ BaselineOccupancyInfo BaselineOccupancy::measureForFunction(Function &F) {
 
   auto Cleanup = [&]() {
     sys::fs::remove(InPath);
-    sys::fs::remove(O3Path);
     sys::fs::remove(AsmPath);
     sys::fs::remove(ErrPath);
   };
 
   Optional<StringRef> Redirects[3] = {None, StringRef(ErrPath),
                                       StringRef(ErrPath)};
-  std::string CurInput = std::string(InPath.str());
-  std::string TripleArg = "-mtriple=" + TargetTriple;
-  std::string CpuArg = "-mcpu=" + TargetCPU;
-
-  if (!OptBin.empty()) {
-    SmallVector<StringRef, 10> OptArgs = {OptBin, "-O3", TripleArg, CpuArg,
-                                          CurInput, "-o", O3Path};
-    if (sys::ExecuteAndWait(OptBin, OptArgs, None, Redirects) == 0)
-      CurInput = std::string(O3Path.str());
-  }
-
-  SmallVector<StringRef, 10> LlcArgs = {LlcBin, TripleArg, CpuArg, "-O3",
-                                        CurInput, "-o", AsmPath};
-  int RC = sys::ExecuteAndWait(LlcBin, LlcArgs, None, Redirects);
+  SmallVector<StringRef, 8> Args = {PipelineScript, InPath, AsmPath, "--mcpu",
+                                    TargetCPU};
+  int RC = sys::ExecuteAndWait(PipelineScript, Args, None, Redirects);
   auto T1 = std::chrono::steady_clock::now();
   double TotalMs =
       std::chrono::duration<double, std::milli>(T1 - T0).count();
 
   if (RC != 0) {
+    std::string ErrDetail;
+    if (auto ErrBuf = MemoryBuffer::getFile(ErrPath))
+      ErrDetail = std::string((*ErrBuf)->getBuffer().take_back(512));
     Cleanup();
-    report_fatal_error("BaselineOccupancy: llc failed for function " +
-                       F.getName());
+    report_fatal_error("BaselineOccupancy: ROCm pipeline failed for function '" +
+                       F.getName() + "': " + ErrDetail);
   }
 
   auto BufOrErr = MemoryBuffer::getFile(AsmPath);
   Cleanup();
   if (!BufOrErr)
-    report_fatal_error("BaselineOccupancy: failed to read llc assembly for " +
+    report_fatal_error("BaselineOccupancy: failed to read assembly for " +
                        F.getName());
 
-  auto Parsed = parseMetricsFromAsm((*BufOrErr)->getBuffer());
+  auto Parsed = parseKernelMetricsFromAsm((*BufOrErr)->getBuffer(), F.getName());
   if (!Parsed.hasValue())
     report_fatal_error(
-        "BaselineOccupancy: failed to parse AMDGPU metrics from llc output for " +
-        F.getName());
+        "BaselineOccupancy: failed to parse .amdhsa_kernel block for '" +
+        F.getName() + "'");
 
   BaselineOccupancyInfo Info;
   Info.NumVGPRs = Parsed->NumVGPRs;
   Info.NumSGPRs = Parsed->NumSGPRs;
   Info.StaticLDSBytes = Parsed->StaticLDSBytes;
-  Info.WGSize = parseWorkgroupSize(F);
+  Info.ScratchBytes = Parsed->ScratchBytes;
+  Info.WGSize = WGSize;
   Info.HasBarrier = functionHasBarrier(F);
   Info.Occupancy = computeGFX906Occupancy(
       Info.NumVGPRs, Info.NumSGPRs, Info.StaticLDSBytes, Info.WGSize,
@@ -349,6 +349,7 @@ BaselineOccupancyInfo BaselineOccupancy::measureForFunction(Function &F) {
     errs() << "AUDIT_OCC fn=" << F.getName()
            << " vgpr=" << Info.NumVGPRs
            << " sgpr=" << Info.NumSGPRs
+           << " scratch=" << Info.ScratchBytes
            << " lds=" << Info.StaticLDSBytes
            << " wg=" << Info.WGSize
            << " occ=" << format("%.2f", Info.Occupancy)

@@ -1,9 +1,10 @@
-; Regression test 22 (updated for v5-core):
-; Baseline occupancy measurement (BaselineOccupancy::measureForFunction) across
-; two AMDGPU target CPUs supported by LLVM 12 llc (gfx906 and gfx1010).
-; Previously tested the removed GPUOccupancyProfile heuristic with gfx1100
-; (which silently fell back to O_f=4.0 in v4.3 because LLVM 12 llc predates
-; gfx1100; v5-core now calls report_fatal_error on llc failure).
+; Regression test 22 (updated for v5-core c4):
+; Verifies multi-target behavior:
+;   - Under -darm-cost-mode=insts, both gfx906 and gfx1010 lower and verify
+;     cleanly through the shared ROCm pipeline.
+;   - Under -darm-cost-mode=cycles (default), non-gfx906 targets (gfx1010)
+;     must trigger report_fatal_error because the cycle cost model is only
+;     calibrated for gfx906.
 
 target triple = "amdgcn-amd-amdhsa"
 
