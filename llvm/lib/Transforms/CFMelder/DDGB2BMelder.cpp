@@ -16,18 +16,13 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Format.h"
-#include "llvm/Support/JSON.h"
-#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#include <fstream>
 #include <functional>
-#include <iomanip>
 #include <limits>
 #include <map>
-#include <unistd.h>
 #include <vector>
 
 using namespace llvm;
@@ -61,11 +56,6 @@ static cl::opt<bool> AuditLagrangianCert(
     "darm-lag-audit", cl::init(false), cl::Hidden,
     cl::desc("Emit LAG_CERT primal/dual optimality gap certificates per block"));
 
-static cl::opt<std::string> ILPPlanDir(
-    "darm-ilp-plan", cl::init(""), cl::Hidden,
-    cl::desc("Directory of precomputed full ILP plan JSONs (<hash16>.json); "
-             "emit directly by ILP (u,v,o,g,h) without Stage-2 heuristic scheduling"));
-
 static cl::opt<bool> UseBuiltinILP(
     "darm-use-builtin-ilp", cl::init(true), cl::Hidden,
     cl::desc("Use built-in HiGHS C++ 2-way ILP solver on the main path "
@@ -98,10 +88,6 @@ static cl::opt<double> ILPTimeLimit(
 static cl::opt<unsigned> ILPMaxCands(
     "darm-ilp-max-cands", cl::init(25000), cl::Hidden,
     cl::desc("Max compatible pair count |P| for ILP (larger blocks fall back to LagFlow)"));
-
-static cl::opt<std::string> DumpStage1JSONDir(
-    "darm-dump-stage1-json-dir", cl::init(""), cl::Hidden,
-    cl::desc("Dump frozen Stage-1 JSON instances into this directory for offline cross-validation"));
 
 } // namespace llvm
 
@@ -481,10 +467,6 @@ unsigned DDGB2BMelder::estimateWavesPerSIMD(int VGPRs, const Function *F) {
   return std::min(P.MaxWavesPerSIMD, std::max(1u, P.RegsPerSIMD / Alloc));
 }
 
-unsigned DDGB2BMelder::estimateAMDGPUWavesPerSIMD(int VGPRs) {
-  return estimateWavesPerSIMD(VGPRs, nullptr);
-}
-
 int DDGB2BMelder::estimateLiveAcrossVGPR(BasicBlock *DivergentBB,
                                          BasicBlock *LeftBB,
                                          BasicBlock *RightBB,
@@ -818,16 +800,13 @@ bool DDGB2BMelder::isCanonicalDiamond(BasicBlock *DivergentBB,
 double DDGB2BMelder::getInstructionBenefit(const Instruction *I) const {
   if (!I || isa<PHINode>(I) || I->isTerminator())
     return 0.0;
-  const Module *M = I->getModule();
-  const DataLayout &DL = M->getDataLayout();
-  const bool IsNVPTX = Triple(M->getTargetTriple()).isNVPTX();
-  return getDARMCostModel().getInstructionWeight(I, DL, IsNVPTX);
+  const DataLayout &DL = I->getModule()->getDataLayout();
+  return getDARMCostModel().getInstructionWeight(I, DL);
 }
 
 double DDGB2BMelder::getCostSelectUnit() { return getDARMCostModel().CostSelectUnit; }
 double DDGB2BMelder::getCostSplit1Way() { return getDARMCostModel().CostSplit1Way; }
 double DDGB2BMelder::getCostSplit2Way() { return getDARMCostModel().CostSplit2Way; }
-double DDGB2BMelder::getCostSpecFactor() { return 0.0; }
 double DDGB2BMelder::getMinNetGainThreshold() { return getDARMCostModel().MinNetGainThreshold; }
 
 bool DDGB2BMelder::isSafeToSpeculateUnconditionally(const Instruction *I) {
@@ -1159,8 +1138,6 @@ double DDGB2BMelder::estimateBlockPairNetGainUpperBound(
   double MinExitSel = 0.0;
   if (IsCanonicalDiamond && MergeBB) {
     const DataLayout &DL = LeftBB->getModule()->getDataLayout();
-    const bool IsNVPTX =
-        Triple(LeftBB->getModule()->getTargetTriple()).isNVPTX();
     DenseSet<std::pair<const Value *, const Value *>> SeenUnm;
     for (PHINode &PN : MergeBB->phis()) {
       int IdxL = PN.getBasicBlockIndex(LeftBB);
@@ -1176,7 +1153,7 @@ double DDGB2BMelder::estimateBlockPairNetGainUpperBound(
       bool InL = (IL && IL->getParent() == LeftBB);
       bool InR = (IR && IR->getParent() == RightBB);
       if (!InL && !InR && SeenUnm.insert({VL, VR}).second)
-        MinExitSel += NM * CM.getSelectCost(VL, VR, DL, IsNVPTX);
+        MinExitSel += NM * CM.getSelectCost(VL, VR, DL);
     }
   }
 
@@ -1307,8 +1284,6 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     Plan.Cost.IsCanonicalDiamond = Plan.IsCanonicalDiamond;
     Plan.Cost.NMergedCount = NMerged;
     Plan.Cost.OuterBranchCredit = OuterBrCredit;
-    const bool IsNVPTX0 =
-        Triple(LeftBB->getModule()->getTargetTriple()).isNVPTX();
     if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
       DenseSet<std::pair<const Value *, const Value *>> SeenSel;
       for (PHINode &PN : Plan.MergeBB->phis()) {
@@ -1320,7 +1295,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           if (VL != VR && !isa<UndefValue>(VL) && !isa<UndefValue>(VR) &&
               SeenSel.insert({VL, VR}).second) {
             Plan.Cost.NumSelects++;
-            Plan.Cost.SelectCost += NMerged * CM.getSelectCost(VL, VR, DL, IsNVPTX0);
+            Plan.Cost.SelectCost += NMerged * CM.getSelectCost(VL, VR, DL);
           }
         }
       }
@@ -1364,9 +1339,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     }
   }
 
-  // Stage 1: Global B2B Matching — External Exact MILP (offline oracle),
-  //          Dual-Flow (Alignment + Directed Dinic s-t Min-Cut), or
-  //          Acyclic-QAP (Frank-Wolfe / Exact B&B Oracle).
+  // Stage 1: Global B2B Matching — Built-in HiGHS Exact 2-Way ILP (primary)
+  //          with automatic or flag-selected LagFlow fallback.
   struct DirectILPPlan {
     bool Valid = false;
     std::string HashHex;
@@ -1382,17 +1356,13 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   };
   DirectILPPlan DirectPlan;
 
-  const bool IsNVPTXTarget =
-      Triple(LeftBB->getModule()->getTargetTriple()).isNVPTX();
   auto getSigma = [&](const Value *A, const Value *B) -> double {
-    return CM.getSelectCost(A, B, DL, IsNVPTXTarget);
+    return CM.getSelectCost(A, B, DL);
   };
   darm_qap::Stage1MatchResult QAPRes;
-  bool UsedExternalILP = false;
 
   if (NL > 0 && NR > 0) {
-    // Build the single canonical Stage1Instance shared across ILP plan loading,
-    // JSON cross-validation dump, and LagFlow.
+    // Build the single canonical Stage1Instance shared across ILP and LagFlow.
     unsigned CompatPairCount = 0;
     darm_stage1::Stage1Instance S1Inst = darm_qap::buildStage1Instance(
         LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
@@ -1432,180 +1402,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       }
     }
 
-    if (!S1Inst.Cands.empty() && CompatPairCount <= ILPMaxCands) {
-      // Optional offline ILP plan directory (<hash16>.json) for exact replay
-      // and cross-validation against the Python oracle.
-      if (!ILPPlanDir.empty()) {
-        std::string HashHex = darm_stage1::computeStage1StructuralHash(
-            S1Inst, Plan.IsCanonicalDiamond, HashFnNameOverride);
-        std::string PlanPath = ILPPlanDir.getValue() + "/" + HashHex + ".json";
-        if (auto BufOrErr = MemoryBuffer::getFile(PlanPath)) {
-          if (auto ValOrErr = json::parse(BufOrErr.get()->getBuffer())) {
-            if (auto *Obj = ValOrErr->getAsObject()) {
-              auto *PairsArr = Obj->getArray("pairs");
-              auto *GLArr = Obj->getArray("g_L");
-              auto *GRArr = Obj->getArray("g_R");
-              auto *HLArr = Obj->getArray("h_L");
-              auto *HRArr = Obj->getArray("h_R");
-              if (PairsArr && GLArr && GRArr && HLArr && HRArr &&
-                  GLArr->size() == NL && GRArr->size() == NR &&
-                  HLArr->size() == NL && HRArr->size() == NR) {
-                DirectPlan.Valid = true;
-                DirectPlan.HashHex = HashHex;
-                if (auto S = Obj->getString("status"))
-                  DirectPlan.Status = S->str();
-                if (auto V = Obj->getNumber("obj_full"))
-                  DirectPlan.ObjFull = *V;
-                if (auto HV = Obj->getInteger("H"))
-                  DirectPlan.PlanH = static_cast<unsigned>(*HV);
-                if (auto *SKArr = Obj->getArray("seg_kinds")) {
-                  for (const auto &SK : *SKArr)
-                    if (auto S = SK.getAsString())
-                      DirectPlan.PlanSegKinds.push_back(S->str());
-                }
-                for (const auto &PE : *PairsArr) {
-                  if (auto *PO = PE.getAsObject()) {
-                    auto U = PO->getInteger("u");
-                    auto V = PO->getInteger("v");
-                    auto O = PO->getInteger("o");
-                    if (U && V) {
-                      unsigned UU = static_cast<unsigned>(*U);
-                      unsigned VV = static_cast<unsigned>(*V);
-                      QAPRes.Matching.push_back({UU, VV});
-                      DirectPlan.PairSwap[{UU, VV}] = (O && *O == 1);
-                    }
-                  }
-                }
-                DirectPlan.GL.reserve(NL);
-                for (const auto &E : *GLArr)
-                  DirectPlan.GL.push_back(
-                      static_cast<uint8_t>(E.getAsInteger().getValueOr(0)));
-                DirectPlan.GR.reserve(NR);
-                for (const auto &E : *GRArr)
-                  DirectPlan.GR.push_back(
-                      static_cast<uint8_t>(E.getAsInteger().getValueOr(0)));
-                DirectPlan.HL.reserve(NL);
-                for (const auto &E : *HLArr)
-                  DirectPlan.HL.push_back(
-                      static_cast<unsigned>(E.getAsInteger().getValueOr(0)));
-                DirectPlan.HR.reserve(NR);
-                for (const auto &E : *HRArr)
-                  DirectPlan.HR.push_back(
-                      static_cast<unsigned>(E.getAsInteger().getValueOr(0)));
-
-                // Compute exact Stage-1 ExitConst & UnmodeledExitSel constants
-                // for B3 NetGain reconciliation
-                for (const auto &S : S1Inst.Selects)
-                  if (S.IsExit)
-                    DirectPlan.ExitConst += S.Sigma;
-                if (Plan.IsCanonicalDiamond && Plan.MergeBB) {
-                  DenseSet<std::pair<const Value *, const Value *>> SeenUnm;
-                  for (PHINode &PN : Plan.MergeBB->phis()) {
-                    int IdxL = PN.getBasicBlockIndex(LeftBB);
-                    int IdxR = PN.getBasicBlockIndex(RightBB);
-                    if (IdxL < 0 || IdxR < 0)
-                      continue;
-                    Value *VL = PN.getIncomingValue(IdxL);
-                    Value *VR = PN.getIncomingValue(IdxR);
-                    if (VL == VR || isa<UndefValue>(VL) || isa<UndefValue>(VR))
-                      continue;
-                    auto *IL = dyn_cast<Instruction>(VL);
-                    auto *IR = dyn_cast<Instruction>(VR);
-                    bool InSeed =
-                        (IL && IR && IL->getParent() == LeftBB &&
-                         IR->getParent() == RightBB &&
-                         MergePhiSeedSet.count(
-                             {DDGL.InstToIdx[IL], DDGR.InstToIdx[IR]}));
-                    if (!InSeed && SeenUnm.insert({VL, VR}).second)
-                      DirectPlan.UnmodeledExitSel += getSigma(VL, VR);
-                  }
-                }
-
-                QAPRes.QAPObjective = DirectPlan.ObjFull;
-                QAPRes.AcyclicComponents = QAPRes.Matching.size();
-                UsedExternalILP = true;
-              }
-            }
-          }
-        }
-      }
-
-      // Optional frozen Stage-1 JSON dump (full IEEE-754 precision via
-      // setprecision(17) so offline tools match opt bit-for-bit).
-      if (!DirectPlan.Valid && !SilentDryRun && !DumpStage1JSONDir.empty()) {
-        static unsigned ILPCallSeq = 0;
-        unsigned Seq = ++ILPCallSeq;
-        std::string InPath = DumpStage1JSONDir.getValue() + "/blk_" +
-                             std::to_string(getpid()) + "_" +
-                             std::to_string(Seq) + ".json";
-        std::ofstream JF(InPath);
-        JF << std::setprecision(17);
-        JF << "{\"fn\":\"" << S1Inst.Fn << "\",\"L\":\"" << S1Inst.L
-           << "\",\"R\":\"" << S1Inst.R << "\",\"NL\":" << S1Inst.NL
-           << ",\"NR\":" << S1Inst.NR << ",\"isCanonicalDiamond\":"
-           << (Plan.IsCanonicalDiamond ? "true" : "false")
-           << ",\"costSplit1Way\":" << CM.CostSplit1Way
-           << ",\"costSplit2Way\":" << CM.CostSplit2Way
-           << ",\"maxBranchSplits\":" << CM.MaxBranchSplitsPerBlock
-           << ",\"nonSpecL\":[";
-        for (unsigned U = 0; U < S1Inst.NL; ++U) {
-          if (U > 0)
-            JF << ",";
-          JF << static_cast<unsigned>(S1Inst.NonSpecL[U]);
-        }
-        JF << "],\"nonSpecR\":[";
-        for (unsigned V = 0; V < S1Inst.NR; ++V) {
-          if (V > 0)
-            JF << ",";
-          JF << static_cast<unsigned>(S1Inst.NonSpecR[V]);
-        }
-        JF << "],\"edgesL\":[";
-        for (size_t I = 0; I < S1Inst.EdgesL.size(); ++I) {
-          if (I > 0)
-            JF << ",";
-          JF << "[" << S1Inst.EdgesL[I].first << "," << S1Inst.EdgesL[I].second
-             << "]";
-        }
-        JF << "],\"edgesR\":[";
-        for (size_t I = 0; I < S1Inst.EdgesR.size(); ++I) {
-          if (I > 0)
-            JF << ",";
-          JF << "[" << S1Inst.EdgesR[I].first << "," << S1Inst.EdgesR[I].second
-             << "]";
-        }
-        JF << "],\"cands\":[";
-        for (size_t I = 0; I < S1Inst.Cands.size(); ++I) {
-          if (I > 0)
-            JF << ",";
-          JF << "{\"u\":" << S1Inst.Cands[I].U
-             << ",\"v\":" << S1Inst.Cands[I].V
-             << ",\"o\":" << S1Inst.Cands[I].O
-             << ",\"b\":" << S1Inst.Cands[I].B << ",\"reqs\":[";
-          for (size_t R = 0; R < S1Inst.Cands[I].Reqs.size(); ++R) {
-            if (R > 0)
-              JF << ",";
-            JF << S1Inst.Cands[I].Reqs[R];
-          }
-          JF << "]}";
-        }
-        JF << "],\"selects\":[";
-        for (size_t I = 0; I < S1Inst.Selects.size(); ++I) {
-          if (I > 0)
-            JF << ",";
-          JF << "{\"sigma\":" << S1Inst.Selects[I].Sigma << ",\"prod\":";
-          if (S1Inst.Selects[I].ProdU >= 0)
-            JF << "[" << S1Inst.Selects[I].ProdU << ","
-               << S1Inst.Selects[I].ProdV << "]";
-          else
-            JF << "null";
-          JF << ",\"is_exit\":"
-             << (S1Inst.Selects[I].IsExit ? "true" : "false") << "}";
-        }
-        JF << "]}\n";
-      }
-    }
-
-    if (!UsedExternalILP && !S1Inst.Cands.empty() && UseBuiltinILP &&
+    if (!S1Inst.Cands.empty() && UseBuiltinILP &&
         darm_stage1::isBuiltinHiGHSAvailable()) {
       std::string HashHex = darm_stage1::computeStage1StructuralHash(
           S1Inst, Plan.IsCanonicalDiamond, HashFnNameOverride);
@@ -1720,14 +1517,13 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         DirectPlan.UnmodeledExitSel = 0.0;
         QAPRes.QAPObjective = DirectPlan.ObjFull;
         QAPRes.AcyclicComponents = QAPRes.Matching.size();
-        UsedExternalILP = true;
       } else if (ILPRes.Valid && ILPRes.FallbackLag) {
         for (const auto &P : ILPRes.Pairs)
           QAPRes.Matching.push_back({P.first, P.second});
         QAPRes.QAPObjective = ILPRes.ObjFull;
         QAPRes.AcyclicComponents = QAPRes.Matching.size();
       }
-    } else if (!UsedExternalILP && !S1Inst.Cands.empty()) {
+    } else if (!S1Inst.Cands.empty()) {
       darm_qap::LagrangianFlowConfig LagCfg;
       LagCfg.CostSelectUnit = CM.CostSelectUnit;
       LagCfg.SpecAlpha = 0.0;
@@ -3060,7 +2856,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
     if (AuditOut) {
       raw_string_ostream OS(*AuditOut);
       OS << "AUDIT_DDG fn=" << LeftBB->getParent()->getName()
-         << " algo=" << (UsedExternalILP ? "ilp-exact" : "lag-flow")
+         << " algo=" << (DirectPlan.Valid ? "ilp-exact" : "lag-flow")
          << " L=" << LeftBB->getName() << " R=" << RightBB->getName()
          << " NL=" << NL << " NR=" << NR
          << " merged=" << Plan.Cost.NumMerged
@@ -3988,7 +3784,7 @@ static void runLocalPureCSE(BasicBlock *BB) {
 
 static bool isPureFlattenableSideBB(BasicBlock *SideBB, BasicBlock *ExpectedPred,
                                     BasicBlock *JoinBB, const DARMCostModel &CM,
-                                    const DataLayout &DL, bool IsNVPTX,
+                                    const DataLayout &DL,
                                     unsigned &OutInsts, double &OutCost) {
   OutInsts = 0;
   OutCost = 0.0;
@@ -4035,7 +3831,7 @@ static bool isPureFlattenableSideBB(BasicBlock *SideBB, BasicBlock *ExpectedPred
     }
 
     ++OutInsts;
-    OutCost += CM.getInstructionWeight(&I, DL, IsNVPTX);
+    OutCost += CM.getInstructionWeight(&I, DL);
   }
 
   return true;
@@ -4067,7 +3863,6 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
     return false;
 
   const DataLayout &DL = F.getParent()->getDataLayout();
-  const bool IsNVPTX = Triple(F.getParent()->getTargetTriple()).isNVPTX();
   bool AnyChanged = false;
   SmallPtrSet<BasicBlock *, 16> FlattenedLadderBBs;
 
@@ -4120,9 +3915,9 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
           TTerm->getSuccessor(0) == FTerm->getSuccessor(0)) {
         BasicBlock *CandJoin = TTerm->getSuccessor(0);
         if (CandJoin != H && CandJoin != TBB && CandJoin != FBB &&
-            isPureFlattenableSideBB(TBB, H, CandJoin, CM, DL, IsNVPTX, InstsT,
+            isPureFlattenableSideBB(TBB, H, CandJoin, CM, DL, InstsT,
                                     CostT) &&
-            isPureFlattenableSideBB(FBB, H, CandJoin, CM, DL, IsNVPTX, InstsF,
+            isPureFlattenableSideBB(FBB, H, CandJoin, CM, DL, InstsF,
                                     CostF)) {
           Shape = ShapeKind::Diamond;
           JoinBB = CandJoin;
@@ -4132,7 +3927,7 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
       // Check Triangle-T: H -> TBB -> JoinBB (= FBB)
       if (Shape == ShapeKind::None && TTerm && TTerm->isUnconditional() &&
           TTerm->getSuccessor(0) == FBB &&
-          isPureFlattenableSideBB(TBB, H, FBB, CM, DL, IsNVPTX, InstsT,
+          isPureFlattenableSideBB(TBB, H, FBB, CM, DL, InstsT,
                                   CostT)) {
         Shape = ShapeKind::TriangleT;
         JoinBB = FBB;
@@ -4141,7 +3936,7 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
       // Check Triangle-F: H -> FBB -> JoinBB (= TBB)
       if (Shape == ShapeKind::None && FTerm && FTerm->isUnconditional() &&
           FTerm->getSuccessor(0) == TBB &&
-          isPureFlattenableSideBB(FBB, H, TBB, CM, DL, IsNVPTX, InstsF,
+          isPureFlattenableSideBB(FBB, H, TBB, CM, DL, InstsF,
                                   CostF)) {
         Shape = ShapeKind::TriangleF;
         JoinBB = TBB;
@@ -4182,7 +3977,7 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
             break;
           }
           ++NumSelects;
-          SelectCost += CM.getSelectCost(VT, VF, DL, IsNVPTX);
+          SelectCost += CM.getSelectCost(VT, VF, DL);
         }
       }
       if (IllegalPHI || NumSelects > CM.PureFlatMaxSelects)

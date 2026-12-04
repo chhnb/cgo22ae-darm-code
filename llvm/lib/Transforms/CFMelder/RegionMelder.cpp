@@ -20,27 +20,9 @@ using namespace llvm;
 
 #define DEBUG_TYPE "cfmelder"
 
-static cl::opt<bool> DisableMelding(
-    "disable-melding", cl::init(false), cl::Hidden,
-    cl::desc("Disables melding step, runs region simplification if required"));
-
-static cl::opt<bool> EnableFullPredication(
-    "enable-full-predication", cl::init(false), cl::Hidden,
-    cl::desc("Enable full predication for merged blocks"));
-
 static cl::opt<bool>
     DumpSeqAlignStats("dump-seq-align-stats", cl::init(false), cl::Hidden,
                       cl::desc("Dump information on sequence alignment"));
-
-static cl::opt<bool> CoalesceRegionSplitsInDDG(
-    "darm-coalesce-region-splits", cl::init(true), cl::Hidden,
-    cl::desc("Coalesce same-side and adjacent 2-way predication splits in "
-             "RegionMelder when running in DDG mode"));
-
-static cl::opt<bool> EnableRegionNetGainGate(
-    "darm-enable-region-netgain", cl::init(true), cl::Hidden,
-    cl::desc("Gate R2R and B2R merges with GPU Plan-then-Commit RegionNetGain "
-             "in DDG mode"));
 
 static cl::opt<bool> AuditAlignmentEnum(
     "darm-audit-alignment", cl::init(false), cl::Hidden,
@@ -400,9 +382,6 @@ void RegionMelder::fixOperends() {
         assert(!isa<BranchInst>(L) && "unmatched branch found!");
         if (isa<PHINode>(L)) {
           fixPhiNode(dyn_cast<PHINode>(L));
-        } else if (isa<StoreInst>(L) && EnableFullPredication) {
-          StoreInst *MergedSi = dyn_cast<StoreInst>(OrigToMergedValues[L]);
-          setOprendsForNonMatchingStore(MergedSi, true);
         } else {
           assert(!isa<BasicBlock>(L) &&
                  "non matching value can not be a basicblock");
@@ -417,9 +396,6 @@ void RegionMelder::fixOperends() {
         assert(!isa<BranchInst>(R) && "unmatched branch found!");
         if (isa<PHINode>(R)) {
           fixPhiNode(dyn_cast<PHINode>(R));
-        } else if (isa<StoreInst>(R) && EnableFullPredication) {
-          StoreInst *MergedSi = dyn_cast<StoreInst>(OrigToMergedValues[R]);
-          setOprendsForNonMatchingStore(MergedSi, false);
         } else {
           assert(!isa<BasicBlock>(R) &&
                  "non matching value can not be a basicblock");
@@ -575,46 +551,6 @@ void RegionMelder::splitExitTerminators(Instruction *LeftTerm,
     if (SeenRightSuccs.insert(SuccBb).second)
       SuccBb->replacePhiUsesWith(RightTerm->getParent(), NewBbRightBr);
   }
-}
-
-void RegionMelder::setOprendsForNonMatchingStore(StoreInst *SI, bool IsLeft) {
-  // non matching store instructions causes invalid memory write in
-  // L or R path. To avoid this we have to add a redundant load that reads the
-  // curent value of the address. and depending on the path we pick the correct
-  // to value to write. i.e. current value in the non-matching path or intended
-  // value in the matching path
-  Value *Addr = SI->getPointerOperand();
-  Value *Val = SI->getValueOperand();
-
-  // find the merged operends
-  if (OrigToMergedValues.find(Addr) != OrigToMergedValues.end())
-    Addr = OrigToMergedValues[Addr];
-  if (OrigToMergedValues.find(Val) != OrigToMergedValues.end())
-    Val = OrigToMergedValues[Val];
-
-  // create a load for the addr (gets current value)
-  IRBuilder<> Builder(SI);
-  Builder.SetInsertPoint(SI);
-  LoadInst *RedunLoad = Builder.CreateLoad(Addr, "redun.load");
-  // create a switch to pick the right value
-  Value *ValueL = nullptr, *ValueR = nullptr;
-  if (IsLeft) {
-    ValueL = Val;
-    ValueR = RedunLoad;
-  } else {
-    ValueL = RedunLoad;
-    ValueR = Val;
-  }
-  Value *ValToStore =
-      (B2BMeldingMode == CFMelderB2BMode::DDG)
-          ? DDGB2BMelder::createCleanSelect(MA.getDivergentCondition(), ValueL,
-                                            ValueR, Builder, "r2r.store.sel")
-          : Builder.CreateSelect(MA.getDivergentCondition(), ValueL, ValueR);
-
-  // set the value
-  SI->setOperand(0, ValToStore);
-  // set the addr
-  SI->setOperand(1, Addr);
 }
 
 void RegionMelder::setOperends(Instruction *LeftI, Instruction *RightI,
@@ -854,7 +790,6 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
   const DARMCostModel &CM = getDARMCostModel();
   Function *ParentFn = MA.getParentFunction();
   const DataLayout &DL = ParentFn->getParent()->getDataLayout();
-  const bool IsNVPTX = Triple(ParentFn->getParent()->getTargetTriple()).isNVPTX();
   // Soundness guard: DivergentBB must dominate both matched entry blocks so
   // MA.getDivergentCondition() dominates UnifyBB and the merged region.
   // (For B2R with multiple candidates, dominance is checked per candidate below.)
@@ -938,8 +873,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
 
   // 2) Region-to-Region (R2R) with exact flip-orientation enumeration & unified
   //    DARMCostModel::evaluate() priced by per-pair dynamic wavefront counts
-  if (EnableRegionNetGainGate && !MA.requireRegionReplication() &&
-      ExitBlocks.first && ExitBlocks.second) {
+  if (!MA.requireRegionReplication() && ExitBlocks.first && ExitBlocks.second) {
     const auto &CandIsos = MA.getCandidateIsomorphisms(Index);
     SmallVector<RegionIsomorphism, 2> FallbackVec;
     const SmallVectorImpl<RegionIsomorphism> *IsoList = &CandIsos;
@@ -1053,7 +987,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
               (LCI && LCI->getParent() == BL && RCI && RCI->getParent() == BR);
           double BrSel = 0.0, BrFlip = 0.0;
           CM.addR2RBranchCondCost(LCond, RCond, IsFlipped, CanCondsMerge, DL,
-                                  IsNVPTX, BrSel, BrFlip);
+                                  BrSel, BrFlip);
           MinBrCost = PairC.NMerged * (BrSel + BrFlip);
           // Merging aligned internal conditional branches eliminates one
           // branch execution on the PairC.NBoth wavefronts where both sides
@@ -1123,7 +1057,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
           double BrSel = 0.0, BrFlip = 0.0;
           bool IsFlipped = Iso.FlippedLeftBranches.count(BL) > 0;
           CM.addR2RBranchCondCost(LCond, RCond, IsFlipped, CondsMerged, DL,
-                                  IsNVPTX, BrSel, BrFlip);
+                                  BrSel, BrFlip);
           R2RTerms.SelectCost += PairC.NMerged * BrSel;
           R2RTerms.FlipXorCost += PairC.NMerged * BrFlip;
           R2RTerms.EliminatedBranchCredit += PI.InternalBrCredit;
@@ -1190,8 +1124,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
   // 3) BB-to-Region (B2R) with exact Match-block enumeration, per-match-block
   //    dynamic wavefront counts (using MatchBB's counts, NOT outer branch),
   //    and unified DARMCostModel::evaluate()
-  if (EnableRegionNetGainGate &&
-      (MA.requireRegionReplication() || MA.hasB2RCandidates())) {
+  if (MA.requireRegionReplication() || MA.hasB2RCandidates()) {
     BasicBlock *LeftPathEntry =
         MA.getDivergentBlock()->getTerminator()->getSuccessor(0);
     BasicBlock *RightPathEntry =
@@ -1284,8 +1217,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
           if (auto *BI = dyn_cast<BranchInst>(BB->getTerminator()))
             if (BI->isConditional())
               RepSelectCost +=
-                  BBExec * CM.getSelectCost(BI->getCondition(), ConstTrue, DL,
-                                            IsNVPTX);
+                  BBExec * CM.getSelectCost(BI->getCondition(), ConstTrue, DL);
           bool HasGuardedSideEffect = false;
           for (Instruction &I : *BB) {
             if (I.isTerminator() || isa<PHINode>(&I))
@@ -1294,11 +1226,10 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
               if (RegionReplicator::isSafeForPredicatedRMW(SI, MA.getDT(),
                                                            DivTerm)) {
                 RepSelectCost +=
-                    BBExec * CM.getSafeRMWSelectCost(SI->getValueOperand(), DL,
-                                                     IsNVPTX);
+                    BBExec * CM.getSafeRMWSelectCost(SI->getValueOperand(), DL);
                 RepGuardCost +=
                     BBExec * CM.getSafeRMWLoadCost(
-                                 SI->getValueOperand()->getType(), DL, IsNVPTX);
+                                 SI->getValueOperand()->getType(), DL);
               } else {
                 HasGuardedSideEffect = true;
               }
@@ -1441,39 +1372,30 @@ bool RegionMelder::merge(unsigned Index) {
     auto EntryBlocks = MA.getRegionMatchEntryBlocks(Index);
     bool IsSingleBB = (!MA.hasB2RCandidates() && !MA.requireRegionReplication() &&
                        !ExitBlocks.first && !ExitBlocks.second);
-    if (IsSingleBB || EnableRegionNetGainGate) {
-      double Gain = 0.0;
-      B2BPlan B2BPlanOut;
-      if (!evaluateMergeGainImpl(Index, Gain, /*SilentDryRun=*/SandboxDryRun,
-                                 IsSingleBB ? &B2BPlanOut : nullptr))
-        return false;
+    double Gain = 0.0;
+    B2BPlan B2BPlanOut;
+    if (!evaluateMergeGainImpl(Index, Gain, /*SilentDryRun=*/SandboxDryRun,
+                               IsSingleBB ? &B2BPlanOut : nullptr))
+      return false;
 
-      if (IsSingleBB) {
-        EntryBlockL = EntryBlocks.first;
-        EntryBlockR = EntryBlocks.second;
-        if (B2BPlanOut.IsCanonicalDiamond && !DisableMelding) {
-          DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
-          Melder.setProfile(Profile);
-          if (SandboxDryRun)
-            Melder.setSilentDryRun(true, HashFnNameOverride);
-          INFO << "DDG-B2B committing canonical diamond merge (NetGain="
-               << B2BPlanOut.Cost.getNetGain() << ")\n";
-          if (Melder.emitCanonicalDiamond(B2BPlanOut)) {
-            if (!SandboxDryRun) {
-              BBToBBMeldings++;
-              NumMeldings++;
-            }
-            return true;
+    if (IsSingleBB) {
+      EntryBlockL = EntryBlocks.first;
+      EntryBlockR = EntryBlocks.second;
+      if (B2BPlanOut.IsCanonicalDiamond) {
+        DDGB2BMelder Melder(TTI, GPUDA, AA, MA.getDT(), LI);
+        Melder.setProfile(Profile);
+        if (SandboxDryRun)
+          Melder.setSilentDryRun(true, HashFnNameOverride);
+        INFO << "DDG-B2B committing canonical diamond merge (NetGain="
+             << B2BPlanOut.Cost.getNetGain() << ")\n";
+        if (Melder.emitCanonicalDiamond(B2BPlanOut)) {
+          if (!SandboxDryRun) {
+            BBToBBMeldings++;
+            NumMeldings++;
           }
+          return true;
         }
       }
-    } else if (!MA.getDT()->dominates(MA.getDivergentBlock(),
-                                      EntryBlocks.first) ||
-               !MA.getDT()->dominates(MA.getDivergentBlock(),
-                                      EntryBlocks.second)) {
-      INFO << "DDG-CFMelder skipped: DivergentBB does not dominate both "
-              "matched entry blocks\n";
-      return false;
     }
   }
 
@@ -1619,62 +1541,38 @@ bool RegionMelder::merge(unsigned Index) {
   // run pre merge passes
   runPreMergePasses(RegionAlreadySimplified);
 
-  if (!DisableMelding) {
-
-    // parentFunc->print(errs());
-
-    // compute alignment
+  // compute alignment
 #if ENABLE_TIMING == 1
-    auto T1 = std::chrono::high_resolution_clock::now();
+  auto T1 = std::chrono::high_resolution_clock::now();
 #endif
-    computeRegionSeqAlignment(CurrMapping);
+  computeRegionSeqAlignment(CurrMapping);
 #if ENABLE_TIMING == 1
-    auto T2 = std::chrono::high_resolution_clock::now();
-    auto micros = std::chrono::duration_cast<std::chrono::microseconds>(T2-T1).count();
-    InstrAlignTime += (unsigned int)(micros);
+  auto T2 = std::chrono::high_resolution_clock::now();
+  auto micros = std::chrono::duration_cast<std::chrono::microseconds>(T2-T1).count();
+  InstrAlignTime += (unsigned int)(micros);
 #endif
-    // for(auto& Entry : RegionInstrAlignement) {
-    //   if(Entry.getLeft())
-    //     Entry.getLeft()->print(errs());
-    //   else
-    //     errs() << "_";
-    //   errs() << ":";
-    //   if(Entry.getRight())
-    //     Entry.getRight()->print(errs());
-    //   else
-    //     errs() << "_";
-    //   errs() << "\n";
-    // }
-    // while(true);
 
-    // merge
-    cloneInstructions();
-    fixOperends();
-    runPostMergeCleanup();
-    // parentFunc->print(errs());
-    runPostOptimizations();
+  // merge
+  cloneInstructions();
+  fixOperends();
+  runPostMergeCleanup();
+  runPostOptimizations();
+  runUnpredicationPass();
 
-    if (!EnableFullPredication)
-      runUnpredicationPass();
-
-    // Erase any unwrapped `xor i1 %c, true` conditions that became dead AFTER
-    // RAUW, original-block cleanup, and unpredication.
-    SmallPtrSet<Instruction *, 8> SeenDead;
-    for (WeakTrackingVH &VH : DeadUnwrappedConds) {
-      if (auto *DeadI =
-              dyn_cast_or_null<Instruction>(static_cast<Value *>(VH))) {
-        if (SeenDead.insert(DeadI).second && DeadI->getParent() &&
-            DeadI->use_empty())
-          DeadI->eraseFromParent();
-      }
+  // Erase any unwrapped `xor i1 %c, true` conditions that became dead AFTER
+  // RAUW, original-block cleanup, and unpredication.
+  SmallPtrSet<Instruction *, 8> SeenDead;
+  for (WeakTrackingVH &VH : DeadUnwrappedConds) {
+    if (auto *DeadI =
+            dyn_cast_or_null<Instruction>(static_cast<Value *>(VH))) {
+      if (SeenDead.insert(DeadI).second && DeadI->getParent() &&
+          DeadI->use_empty())
+        DeadI->eraseFromParent();
     }
-    DeadUnwrappedConds.clear();
   }
+  DeadUnwrappedConds.clear();
   if (!SandboxDryRun)
     NumMeldings++;
-  // verify the function
-  // assert(!verifyFunction(*MA.getParentFunction()) &&
-  //        "function verification failed!");
   return true;
 }
 
@@ -1712,8 +1610,7 @@ void RegionMelder::runUnpredicationPass() {
   //    branch side) so a single EXEC-mask guard covers the whole block.
   // 2) Emit directly adjacent opposite-side ranges as a single 2-way if-else
   //    instead of two sequential 1-way branches on the same condition.
-  if (B2BMeldingMode == CFMelderB2BMode::DDG && CoalesceRegionSplitsInDDG &&
-      SplitRanges.size() > 1) {
+  if (B2BMeldingMode == CFMelderB2BMode::DDG && SplitRanges.size() > 1) {
     auto isSameSideOnly = [&](Instruction *I, bool Dir) -> bool {
       if (isa<PHINode>(I) || I->isTerminator())
         return false;
@@ -1762,8 +1659,7 @@ void RegionMelder::runUnpredicationPass() {
 
     // Check if the next range is directly adjacent in the same BB on the
     // opposite side and has no data dependence on Range -> emit 1x 2-way split!
-    if (B2BMeldingMode == CFMelderB2BMode::DDG && CoalesceRegionSplitsInDDG &&
-        Idx + 1 < SplitRanges.size()) {
+    if (B2BMeldingMode == CFMelderB2BMode::DDG && Idx + 1 < SplitRanges.size()) {
       auto &NextR = SplitRanges[Idx + 1];
       if (NextR.splitToTrue() != Range.splitToTrue() &&
           NextR.getStart()->getParent() == BB &&

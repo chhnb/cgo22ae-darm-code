@@ -47,9 +47,6 @@ namespace llvm {
 ///         blind (returns 1) vs real 2-5 (`v_mov_b32` materializations)
 ///       * Float vectors: `<2xf32>` TTI=1 vs real 2; `<4xf32>` TTI=1 vs real 4;
 ///         `<2xf64>` TTI=2 vs real 4 (only `<2xi32>`/`<4xi32>` match).
-///
-/// NVPTX values preserve the pre-U1a legacy heuristic and are explicitly
-/// marked UNMEASURED on NVPTX hardware.
 struct SelectSigmaTable {
   // i1 select costs (measured identical outside and inside divergent branches):
   //   - I1VarVar = 5.0 when feeding br/select (2x v_cndmask(0,1) + v_cndmask +
@@ -78,23 +75,7 @@ struct SelectSigmaTable {
   double PerNonInline32bConstWord = 1.0;
   double PtrVarConstExtra = 1.0;
 
-  // True only for the unmeasured NVPTX legacy fallback.
-  bool UseLegacyNVPTX = false;
-
   static SelectSigmaTable forGFX906() { return SelectSigmaTable{}; }
-
-  // NVPTX: legacy values, unmeasured on hardware.
-  static SelectSigmaTable forNVPTXLegacy() {
-    SelectSigmaTable T;
-    T.I1VarVar = 0.5;
-    T.I1VarConst = 0.5;
-    T.I1ConstConst = 0.5;
-    T.PerDiffering32bWord = 1.0;
-    T.PerNonInline32bConstWord = 0.0;
-    T.PtrVarConstExtra = 0.0;
-    T.UseLegacyNVPTX = true;
-    return T;
-  }
 };
 
 /// Per-target empirical instruction weight table W (machine instruction count
@@ -119,9 +100,6 @@ struct SelectSigmaTable {
 ///   - Context folding: constant-offset GEPs feeding only load/store/atomic
 ///     pointer operands fold to 0; fneg/fabs feeding only FP arithmetic/compare
 ///     instructions supporting AMDGPU source modifiers fold to 0.
-///
-/// NVPTX values preserve the pre-v4.1 heuristic and are explicitly marked
-/// UNMEASURED on NVPTX hardware.
 struct InstWeightTable {
   // Load / store (non-scratch per <=128-bit op; scratch per 32-bit word)
   double MemOpGlobalFlatLDSConst = 1.0;
@@ -209,16 +187,7 @@ struct InstWeightTable {
   double GenericIntrinsic = 1.0;
   double GenericCall = 10.0;
 
-  bool UseLegacyNVPTX = false;
-
   static InstWeightTable forGFX906() { return InstWeightTable{}; }
-
-  // NVPTX: unmeasured legacy fallback.
-  static InstWeightTable forNVPTXLegacy() {
-    InstWeightTable T;
-    T.UseLegacyNVPTX = true;
-    return T;
-  }
 };
 
 /// Unified IR-level cost terms shared across all three optimization layers
@@ -310,36 +279,30 @@ struct DARMCostModel {
   }
 
   /// Empirical scratch-load cost for B2R predicated RMW (`rr.redun.load`).
-  double getSafeRMWLoadCost(Type *ValTy, const DataLayout &DL,
-                            bool IsNVPTX = false) const;
+  double getSafeRMWLoadCost(Type *ValTy, const DataLayout &DL) const;
 
   /// Empirical select cost for B2R predicated RMW (`rr.store.sel`:
   /// select i1 %div, T %old_var, T %new_val).
-  double getSafeRMWSelectCost(const Value *NewVal, const DataLayout &DL,
-                              bool IsNVPTX = false) const;
+  double getSafeRMWSelectCost(const Value *NewVal, const DataLayout &DL) const;
 
   /// Empirical cost of `r2r.cond.sel` and `r2r.flip.cond` emitted by
   /// `RegionMelder::setOperendsForBr` for an internal conditional branch.
   /// Adds select cost to OutSelectCost and non-foldable xor cost to OutFlipXorCost.
   void addR2RBranchCondCost(const Value *LeftCond, const Value *RightCond,
                             bool IsFlipped, bool CondsMerged,
-                            const DataLayout &DL, bool IsNVPTX,
-                            double &OutSelectCost,
+                            const DataLayout &DL, double &OutSelectCost,
                             double &OutFlipXorCost) const;
 
   /// Single canonical select cost sigma(A, B) shared by ILP (Stage-1),
-  /// Stage-2 breakdown, Region layer, and B3 audit. Uses the empirically
-  /// derived gfx906 table on AMDGPU and the unmeasured legacy fallback on NVPTX.
-  double getSelectCost(const Value *A, const Value *B, const DataLayout &DL,
-                       bool IsNVPTX = false) const;
+  /// Stage-2 breakdown, Region layer, and B3 audit (empirically derived gfx906 table).
+  double getSelectCost(const Value *A, const Value *B,
+                       const DataLayout &DL) const;
 
   /// Single canonical instruction weight W(I) shared by Stage-1 ILP, Stage-2
   /// B2B, pure-diamond flattening, MultiWay hoisting, and upper-bound pruning.
-  /// Measured in gfx906 machine instruction counts via
-  /// `experiments/w_microbench/measure_gfx906_w.py` (unmeasured legacy fallback
-  /// on NVPTX).
-  double getInstructionWeight(const Instruction *I, const DataLayout &DL,
-                              bool IsNVPTX = false) const;
+  /// Measured on gfx906 via `experiments/cycle_microbench/` (cycles mode) and
+  /// `experiments/w_microbench/measure_gfx906_w.py` (insts mode).
+  double getInstructionWeight(const Instruction *I, const DataLayout &DL) const;
 
   /// Helper: returns true iff 32-bit word W can be encoded directly as an
   /// AMDGPU inline constant operand in v_cndmask_b32 (int [-16, 64] or IEEE-754

@@ -144,9 +144,6 @@ public:
   /// for a given per-thread vector register count.
   static unsigned estimateWavesPerSIMD(int VGPRs, const Function *F = nullptr);
 
-  /// Legacy alias for estimateWavesPerSIMD(VGPRs, nullptr) (GCN/gfx906 default).
-  static unsigned estimateAMDGPUWavesPerSIMD(int VGPRs);
-
   /// Estimate divergent 32-bit VGPR slots live across DivergentBB (defined
   /// dominating DivergentBB and still needed after or inside the merge).
   static int estimateLiveAcrossVGPR(BasicBlock *DivergentBB, BasicBlock *LeftBB,
@@ -192,7 +189,6 @@ public:
   static double getCostSelectUnit();
   static double getCostSplit1Way();
   static double getCostSplit2Way();
-  static double getCostSpecFactor();
   static double getMinNetGainThreshold();
 
   /// Intersect IR flags, alignments, tail-call kinds, and metadata safely

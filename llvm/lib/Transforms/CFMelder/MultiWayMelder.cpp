@@ -35,30 +35,20 @@ namespace llvm {
 cl::opt<MultiWayOrderMode> MultiWayMode(
     "cfmelder-multiway-mode",
     cl::init(MultiWayOrderMode::Auto),
-    cl::desc("Multi-way (N>=3) branch melding order strategy in DDG mode"),
+    cl::desc("Multi-way (N>=3) branch melding strategy in DDG mode"),
     cl::values(
         clEnumValN(MultiWayOrderMode::Off, "off",
                    "Disable multi-way melding (2-way CFMelder only)"),
-        clEnumValN(MultiWayOrderMode::Chain, "chain",
-                   "Bottom-up sequential right-to-left chain merge"),
-        clEnumValN(MultiWayOrderMode::Balanced, "balanced",
-                   "Level-by-level balanced binary tree merge"),
         clEnumValN(MultiWayOrderMode::Auto, "auto",
-                   "Cost-guided round-by-round Max-Weight Matching + Early Stop")));
+                   "Unified interval DP (n <= limit) with greedy fallback")));
 
-static cl::opt<unsigned> MultiWayMaxArms(
-    "darm-multiway-max-arms", cl::init(32), cl::Hidden,
-    cl::desc("Maximum number of arms in a single multi-way branch pattern"));
+static constexpr unsigned kMultiWayMaxArms = 32;
+static constexpr unsigned kMultiWayMaxRegionArmBlocks = 8;
 
 static cl::opt<unsigned> IntervalDPMaxArms(
     "darm-interval-dp-max-arms", cl::init(16), cl::Hidden,
     cl::desc("Maximum arm count n for exact RegionGroupingDP interval DP "
              "(n > limit falls back to greedy trajectory search)"));
-
-static cl::opt<unsigned> MultiWayMaxRegionArmBlocks(
-    "darm-multiway-max-region-arm-blocks", cl::init(8), cl::Hidden,
-    cl::desc("Maximum basic blocks in an acyclic SESE region arm for "
-             "isomorphic multi-way merging"));
 
 namespace {
 
@@ -174,7 +164,7 @@ static bool extractValidArmRegion(BasicBlock *Cand, BasicBlock *ExpectedPred,
     }
   }
 
-  unsigned MaxBlocks = MultiWayMaxRegionArmBlocks.getValue();
+  unsigned MaxBlocks = kMultiWayMaxRegionArmBlocks;
   if (MaxBlocks < 2)
     return false;
 
@@ -587,7 +577,7 @@ static bool recognizeLadder(BasicBlock *EntryBB, PostDominatorTree &PDT,
     return NBI && NBI->isConditional();
   };
 
-  while (CurBB && Out.Arms.size() < MultiWayMaxArms) {
+  while (CurBB && Out.Arms.size() < kMultiWayMaxArms) {
     if (!SeenDispatch.insert(CurBB).second)
       return false;
     auto *CurBI = dyn_cast<BranchInst>(CurBB->getTerminator());
@@ -681,7 +671,7 @@ static bool recognizeLadder(BasicBlock *EntryBB, PostDominatorTree &PDT,
     }
   }
 
-  if (Out.Arms.size() < 3 || Out.Arms.size() > MultiWayMaxArms)
+  if (Out.Arms.size() < 3 || Out.Arms.size() > kMultiWayMaxArms)
     return false;
   Out.ExceededMaxArms = (Out.Arms.size() > IntervalDPMaxArms);
 
@@ -778,7 +768,7 @@ static bool recognizeSwitch(BasicBlock *EntryBB, PostDominatorTree &PDT,
     return false;
   Out.Arms[DefIdx].IsSwitchDefault = true;
 
-  if (Out.Arms.size() < 3 || Out.Arms.size() > MultiWayMaxArms)
+  if (Out.Arms.size() < 3 || Out.Arms.size() > kMultiWayMaxArms)
     return false;
   Out.ExceededMaxArms = (Out.Arms.size() > IntervalDPMaxArms);
   // Step 5.1: Canonical arm order for switch: non-default arms sorted by
@@ -911,8 +901,6 @@ static bool meldMultiWayPattern(
   }
 
   const DARMCostModel &CM = getDARMCostModel();
-  const bool IsNVPTX =
-      F->getParent() && Triple(F->getParent()->getTargetTriple()).isNVPTX();
   const bool HasProf = (Profile && Profile->hasProfile());
   const double DefaultP = getDARMDefaultDivProb();
   const double EntryWaves =
@@ -1410,9 +1398,6 @@ static bool meldMultiWayPattern(
     double ExtraSelectCost = 0.0;
 
     const DARMCostModel &CM = getDARMCostModel();
-    const bool IsNVPTX =
-        F->getParent() &&
-        Triple(F->getParent()->getTargetTriple()).isNVPTX();
     for (unsigned K = 0; K < M; ++K) {
       BasicBlock *BA = BlocksA[K];
       BasicBlock *BB = RP.MatchedB[K];
@@ -1443,7 +1428,7 @@ static bool meldMultiWayPattern(
         Value *CB = TermB->getCondition();
         double BrSel = 0.0, BrFlip = 0.0;
         CM.addR2RBranchCondCost(CA, CB, RP.FlipB[K],
-                                MergedPairs.count({CA, CB}) != 0, DL, IsNVPTX,
+                                MergedPairs.count({CA, CB}) != 0, DL,
                                 BrSel, BrFlip);
         ExtraSelectCost += NM * (BrSel + BrFlip);
       }
@@ -1466,7 +1451,7 @@ static bool meldMultiWayPattern(
             Value *VB = PN.getIncomingValue(IdxB);
             if (VA != VB && !MergedPairs.count({VA, VB})) {
               ExtraSelectCost +=
-                  NM * CM.getSelectCost(VA, VB, DL, IsNVPTX);
+                  NM * CM.getSelectCost(VA, VB, DL);
             }
           }
         }
@@ -1493,118 +1478,6 @@ static bool meldMultiWayPattern(
     RP.Valid = (RP.NetGain >= DDGB2BMelder::getMinNetGainThreshold());
     return RP;
   };
-
-  auto isPairProfitablePreCheck = [&](unsigned I, unsigned J) -> bool {
-    unsigned SizeI = Pat.Arms[I].RegionBlocks.size();
-    unsigned SizeJ = Pat.Arms[J].RegionBlocks.size();
-
-    if (SizeI >= 2 || SizeJ >= 2) {
-      if (SizeI != SizeJ)
-        return false;
-      RegionMergePlan RP = planRegionArmPair(Pat.Arms[I].RegionBlocks,
-                                             Pat.Arms[J].RegionBlocks,
-                                             dummyCond);
-      return RP.Valid;
-    }
-
-    if (Pat.Arms[I].LeafBB && Pat.Arms[J].LeafBB) {
-      B2BPlan P = Melder.planBlockPair(Pat.Arms[I].LeafBB, Pat.Arms[J].LeafBB,
-                                       Pat.EntryBB, dummyCond, Pat.JoinBB);
-      return P.isProfitable();
-    }
-
-    // Two empty direct-to-Join edges have zero instructions to merge; turning a
-    // short-circuit boolean ladder into eager MultiWay stubs + selects adds
-    // dispatch/select overhead without merging any divergent computation.
-    if (!Pat.Arms[I].LeafBB && !Pat.Arms[J].LeafBB)
-      return false;
-
-    // At least one arm is a direct edge to JoinBB (would become an empty stub).
-    BasicBlock *NonEmpty =
-        Pat.Arms[I].LeafBB ? Pat.Arms[I].LeafBB : Pat.Arms[J].LeafBB;
-    BasicBlock *PredI = Pat.Arms[I].LeafBB ? Pat.Arms[I].LeafBB
-                                           : Pat.Arms[I].ParentDispatchBB;
-    BasicBlock *PredJ = Pat.Arms[J].LeafBB ? Pat.Arms[J].LeafBB
-                                           : Pat.Arms[J].ParentDispatchBB;
-    SmallPtrSet<const Value *, 8> NonEmptyUsed;
-    if (NonEmpty) {
-      for (const Instruction &Inst : *NonEmpty)
-        for (const Use &Op : Inst.operands())
-          NonEmptyUsed.insert(Op.get());
-    }
-    SmallPtrSet<const Value *, 8> SeenExtraLive;
-    int ExtraStubVGPR = 0;
-    double PhiSelCost = 0.0;
-    for (PHINode &PN : Pat.JoinBB->phis()) {
-      if (PN.getType()->isTokenTy())
-        return false;
-      int IdxI = PN.getBasicBlockIndex(PredI);
-      int IdxJ = PN.getBasicBlockIndex(PredJ);
-      if (IdxI >= 0 && IdxJ >= 0 &&
-          PN.getIncomingValue(IdxI) != PN.getIncomingValue(IdxJ)) {
-        int Slots = std::max(1, DDGB2BMelder::getVGPRSlots(PN.getType(), DL));
-        PhiSelCost += DDGB2BMelder::getCostSelectUnit() * Slots;
-        int IdxStub = Pat.Arms[I].LeafBB ? IdxJ : IdxI;
-        const Value *VStub = PN.getIncomingValue(IdxStub);
-        if (VStub && !isa<Constant>(VStub) && !NonEmptyUsed.count(VStub) &&
-            (!GPUDA || !GPUDA->isUniform(*VStub)) &&
-            SeenExtraLive.insert(VStub).second) {
-          ExtraStubVGPR += DDGB2BMelder::getVGPRSlots(VStub->getType(), DL);
-        }
-      }
-    }
-
-    if (!ForceMerging && ExtraStubVGPR > 0) {
-      if (DDGB2BMelder::shouldProtectColdPathOccupancy(
-              Pat.EntryBB, ExtraStubVGPR, 0, &DT, &LI, GPUDA, CachedHotPeak))
-        return false;
-      int LiveIn = DDGB2BMelder::estimateLiveAcrossVGPR(
-          Pat.EntryBB, NonEmpty, nullptr, &DT, GPUDA, &LI);
-      int TotalNew = LiveIn + (ExtraStubVGPR * 3 + 3) / 4;
-      if (DDGB2BMelder::estimateWavesPerSIMD(TotalNew, F) <
-          DDGB2BMelder::estimateWavesPerSIMD(LiveIn, F))
-        return false;
-    }
-
-    if (NonEmpty) {
-      unsigned PureCount = 0;
-      for (Instruction &Inst : *NonEmpty) {
-        if (Inst.isTerminator())
-          continue;
-        if (!Melder.shouldSpeculateUnmatched(&Inst))
-          return false;
-        ++PureCount;
-      }
-      if (PureCount > 6)
-        return false;
-    }
-    // Eliminating 1 divergent 2-way split saves CostSplit2Way; require NetGain
-    // to clear MinNetGainThreshold (alpha_spec = 0).
-    return (DDGB2BMelder::getCostSplit2Way() - PhiSelCost) >=
-           DDGB2BMelder::getMinNetGainThreshold();
-  };
-
-  auto hasAnyProfitablePair = [&]() -> bool {
-    if (Mode == MultiWayOrderMode::Chain)
-      return N >= 2 && isPairProfitablePreCheck(N - 2, N - 1);
-    if (Mode == MultiWayOrderMode::Balanced) {
-      for (unsigned I = 0; I + 1 < N; I += 2) {
-        if (isPairProfitablePreCheck(I, I + 1))
-          return true;
-      }
-      return false;
-    }
-    for (unsigned I = 0; I < N; ++I) {
-      for (unsigned J = I + 1; J < N; ++J) {
-        if (isPairProfitablePreCheck(I, J))
-          return true;
-      }
-    }
-    return false;
-  };
-
-  if (Mode != MultiWayOrderMode::Auto && !hasAnyProfitablePair())
-    return false;
 
   if (!SandboxMode && !SilentLog) {
     INFO << "MultiWayMelder: transforming " << (Pat.IsSwitch ? "switch" : "ladder")
@@ -2165,87 +2038,7 @@ static bool meldMultiWayPattern(
 
   unsigned TotalMerges = 0;
 
-  if (Mode == MultiWayOrderMode::Chain) {
-    // Bottom-up sequential right-to-left chain: (N-2, N-1) -> ... -> (0, 1..N-1)
-    while (Clusters.size() >= 2) {
-      unsigned RIdx = Clusters.size() - 1;
-      unsigned LIdx = Clusters.size() - 2;
-      bool BothSingle =
-          Clusters[LIdx].isSingleBB() && Clusters[RIdx].isSingleBB();
-      bool BothRegion = Clusters[LIdx].isMultiBlockRegion() &&
-                        Clusters[RIdx].isMultiBlockRegion();
-      if (!BothSingle && !BothRegion)
-        break;
-      bool SwapAB = false;
-      Value *Cond = getMergeCondition(Clusters[LIdx], Clusters[RIdx], SwapAB);
-      Cluster &LeftC = SwapAB ? Clusters[RIdx] : Clusters[LIdx];
-      Cluster &RightC = SwapAB ? Clusters[LIdx] : Clusters[RIdx];
-      Cluster Merged;
-      if (BothSingle) {
-        B2BPlan Plan = Melder.planBlockPair(LeftC.EntryBB, RightC.EntryBB,
-                                            Pat.EntryBB, Cond, Pat.JoinBB);
-        if (!Plan.isProfitable() ||
-            !commitClusterMerge(LeftC, RightC, Plan, Cond, Merged))
-          break;
-      } else {
-        RegionMergePlan RP = planRegionArmPair(LeftC.RegionBlocks,
-                                               RightC.RegionBlocks, Cond);
-        if (!RP.Valid ||
-            !commitRegionClusterMerge(LeftC, RightC, RP, Cond, Merged))
-          break;
-      }
-      Clusters.pop_back();
-      Clusters.back() = std::move(Merged);
-      ++TotalMerges;
-    }
-  } else if (Mode == MultiWayOrderMode::Balanced) {
-    // Level-by-level adjacent balanced binary tree:
-    // Round 1: (0,1), (2,3), (4,5), (6,7) -> Round 2: (01,23), (45,67) -> ...
-    bool RoundMerged = true;
-    while (RoundMerged && Clusters.size() >= 2) {
-      RoundMerged = false;
-      SmallVector<Cluster, 16> NextClusters;
-      unsigned I = 0;
-      while (I < Clusters.size()) {
-        if (I + 1 < Clusters.size()) {
-          bool BothSingle =
-              Clusters[I].isSingleBB() && Clusters[I + 1].isSingleBB();
-          bool BothRegion = Clusters[I].isMultiBlockRegion() &&
-                            Clusters[I + 1].isMultiBlockRegion();
-          if (BothSingle || BothRegion) {
-            bool SwapAB = false;
-            Value *Cond =
-                getMergeCondition(Clusters[I], Clusters[I + 1], SwapAB);
-            Cluster &LeftC = SwapAB ? Clusters[I + 1] : Clusters[I];
-            Cluster &RightC = SwapAB ? Clusters[I] : Clusters[I + 1];
-            Cluster Merged;
-            bool OK = false;
-            if (BothSingle) {
-              B2BPlan Plan = Melder.planBlockPair(LeftC.EntryBB, RightC.EntryBB,
-                                                  Pat.EntryBB, Cond, Pat.JoinBB);
-              if (Plan.isProfitable())
-                OK = commitClusterMerge(LeftC, RightC, Plan, Cond, Merged);
-            } else {
-              RegionMergePlan RP = planRegionArmPair(LeftC.RegionBlocks,
-                                                     RightC.RegionBlocks, Cond);
-              if (RP.Valid)
-                OK = commitRegionClusterMerge(LeftC, RightC, RP, Cond, Merged);
-            }
-            if (OK) {
-              NextClusters.push_back(std::move(Merged));
-              RoundMerged = true;
-              ++TotalMerges;
-              I += 2;
-              continue;
-            }
-          }
-        }
-        NextClusters.push_back(std::move(Clusters[I]));
-        ++I;
-      }
-      Clusters = std::move(NextClusters);
-    }
-  } else if (SandboxMode) {
+  if (SandboxMode) {
     // U3b Unified Auto Planner (runs on read-only sandbox clone TmpF):
     // Evaluates EVERY clustering step using the complete unified objective:
     //   TotalEval(t) = SumIntrinsicNet(t) - HoistSpecCost
@@ -2291,7 +2084,7 @@ static bool meldMultiWayPattern(
           continue;
         OutHasSelect = true;
         if (Seen.insert({VA, VB}).second)
-          SelCost += NM * CM.getSelectCost(VA, VB, DL, IsNVPTX);
+          SelCost += NM * CM.getSelectCost(VA, VB, DL);
       }
       return SelCost;
     };
@@ -2929,9 +2722,6 @@ static bool tryMeldOpaqueTailElseIfPair(
           B1OutsideDefs.push_back(&DefI);
           if (UsedInArm1) {
             const DARMCostModel &CM = getDARMCostModel();
-            const bool IsNVPTX =
-                F->getParent() &&
-                Triple(F->getParent()->getTargetTriple()).isNVPTX();
             Value *ZeroOrUndef =
                 (DefI.getType()->isIntOrIntVectorTy() ||
                  DefI.getType()->isFPOrFPVectorTy() ||
@@ -2939,8 +2729,7 @@ static bool tryMeldOpaqueTailElseIfPair(
                     ? static_cast<Value *>(
                           Constant::getNullValue(DefI.getType()))
                     : static_cast<Value *>(UndefValue::get(DefI.getType()));
-            BridgePhiCost +=
-                CM.getSelectCost(ZeroOrUndef, &DefI, DL, IsNVPTX);
+            BridgePhiCost += CM.getSelectCost(ZeroOrUndef, &DefI, DL);
           }
         }
       }
@@ -2957,11 +2746,8 @@ static bool tryMeldOpaqueTailElseIfPair(
       auto *DummyCond = ConstantInt::getTrue(Type::getInt1Ty(Ctx));
       B2BPlan Plan = Melder.planBlockPair(Arm0, Arm1, B0, DummyCond, JoinBB);
       const DARMCostModel &CM = getDARMCostModel();
-      const bool IsNVPTX =
-          F->getParent() &&
-          Triple(F->getParent()->getTargetTriple()).isNVPTX();
       double TakePhiUnit = CM.getSelectCost(
-          ConstantInt::getTrue(Ctx), Br1->getCondition(), DL, IsNVPTX);
+          ConstantInt::getTrue(Ctx), Br1->getCondition(), DL);
       double GateOverhead = Plan.Cost.OuterBranchCredit +
                             Plan.Cost.NMergedCount *
                                 (TakePhiUnit + BridgePhiCost);
@@ -3840,7 +3626,7 @@ static bool mergeClusterPairUnified(
 
 void MultiWayMelder::computeIntervalDispatchTable(
     const MultiWayPattern &Pat, DARMProfileInfo *Profile, const DataLayout &DL,
-    bool IsNVPTX, double &OutOrigDispatchCost,
+    double &OutOrigDispatchCost,
     SmallVectorImpl<SmallVector<double, 16>> &OutDisp) {
   const DARMCostModel &CM = getDARMCostModel();
   unsigned N = Pat.Arms.size();
@@ -3895,7 +3681,7 @@ void MultiWayMelder::computeIntervalDispatchTable(
       for (const Instruction &Inst : *Pat.DispatchBBs[D]) {
         if (Inst.isTerminator())
           continue;
-        SumW += CM.getInstructionWeight(&Inst, DL, IsNVPTX);
+        SumW += CM.getInstructionWeight(&Inst, DL);
       }
       DispInstWeight[D] = SumW;
     }

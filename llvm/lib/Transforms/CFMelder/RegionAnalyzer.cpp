@@ -23,18 +23,9 @@ static cl::opt<bool> PerformGreedyRegionMatch(
     "use-greedy-region-match", cl::init(false), cl::Hidden,
     cl::desc("Enable greedy region match in control-flow melding"));
 
-static cl::opt<bool> DisableRegionReplication(
-    "disable-region-replication", cl::init(false), cl::Hidden,
-    cl::desc("Disable replicating regions in control-flow melding"));
-
 static cl::opt<bool>
     RunBranchFusionOnly("run-branch-fusion-only", cl::init(false), cl::Hidden,
                         cl::desc("Run branch fusion only, no region-melding"));
-
-static cl::opt<bool> EnableBranchFlipR2R(
-    "darm-enable-branch-flip-r2r", cl::init(true), cl::Hidden,
-    cl::desc("Allow branch-inversion-aware isomorphism in RegionComparator "
-             "when running in DDG mode"));
 
 bool RegionComparator::compare() {
   Mapping.clear();
@@ -69,8 +60,8 @@ bool RegionComparator::compare() {
     return true;
   };
 
-  // Preserve exact original ordered DFS in SW mode or when branch-flip disabled
-  if (B2BMeldingMode != CFMelderB2BMode::DDG || !EnableBranchFlipR2R) {
+  // Preserve exact original ordered DFS in SW mode
+  if (B2BMeldingMode != CFMelderB2BMode::DDG) {
     DenseMap<BasicBlock *, int> LabelMapR1;
     DenseMap<BasicBlock *, int> LabelMapR2;
     SmallVector<BasicBlock *, 0> StackR1;
@@ -713,14 +704,7 @@ void RegionAnalyzer::findMergeableBBsInPath(
   while (!WorkList.empty()) {
     BasicBlock *Cand = WorkList.pop_back_val();
     Visited.push_back(Cand);
-    // if region replication is not allowed, basic blocks that post dominates
-    // From can be a meld candidate
-    if (DisableRegionReplication) {
-      if (PDT.dominates(Cand, From))
-        MeregeableBBs.push_back(Cand);
-    } else {
-      MeregeableBBs.push_back(Cand);
-    }
+    MeregeableBBs.push_back(Cand);
 
     for (auto It = succ_begin(Cand); It != succ_end(Cand); ++It) {
       BasicBlock *Succ = *It;

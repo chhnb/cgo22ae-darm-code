@@ -1951,26 +1951,6 @@ inline Stage1MatchResult solveLagrangianFlowOnInstance(
   return Out;
 }
 
-template <typename BlockDDGT, typename CanMatchFn, typename IsCommFn,
-          typename InstBenFn, typename CoalesceFn, typename IsSpecFn,
-          typename SelectCostFn>
-Stage1MatchResult solveLagrangianFlow(
-    const BasicBlock *LeftBB, const BasicBlock *RightBB, const BlockDDGT &DDGL,
-    const BlockDDGT &DDGR, const DenseSet<PairKey> &MergePhiSeedSet,
-    const DenseSet<ValPair> &FreeExtSelects, const LagrangianFlowConfig &Cfg,
-    CanMatchFn &&canMatch, IsCommFn &&isComm2Op, InstBenFn &&getInstBen,
-    CoalesceFn &&getCoalesce, IsSpecFn &&canSpec,
-    SelectCostFn &&getSelectCost, bool *OutFeasible = nullptr) {
-  auto Inst = buildStage1Instance(
-      LeftBB, RightBB, DDGL, DDGR, MergePhiSeedSet, FreeExtSelects,
-      /*MergeMult=*/1.0, Cfg.SpecAlpha, Cfg.SpecAlpha,
-      std::forward<CanMatchFn>(canMatch), std::forward<IsCommFn>(isComm2Op),
-      std::forward<InstBenFn>(getInstBen), std::forward<CoalesceFn>(getCoalesce),
-      std::forward<IsSpecFn>(canSpec),
-      std::forward<SelectCostFn>(getSelectCost));
-  return solveLagrangianFlowOnInstance(Inst, Cfg, OutFeasible);
-}
-
 } // namespace darm_qap
 } // namespace llvm
 #endif // DARM_STAGE1_STANDALONE

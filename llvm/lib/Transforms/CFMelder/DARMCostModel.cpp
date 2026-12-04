@@ -39,57 +39,7 @@ cl::opt<double> OptOccOverride(
     cl::desc("Optional override for gfx906 occupancy O_f (waves/SIMD in "
              "[1.0, 8.5333]); 0.0 uses per-function baseline llc occupancy"));
 
-// --- Core per-operation / CFG-split cost constants ---
-cl::opt<double> OptCostSelectUnit(
-    "darm-cost-select", cl::init(1.0), cl::Hidden,
-    cl::desc("Override cost per 32-bit divergent select (default: 4.0 cycles "
-             "in cycles mode, 1.0 in insts mode)"));
-
-cl::opt<double> OptCostSplit1Way(
-    "darm-cost-split-1way", cl::init(4.0), cl::Hidden,
-    cl::desc("Override AMDGPU EXEC mask + branch cost for a 1-way if split "
-             "(default: C_br1(O_f) in cycles mode, 4.0 in insts mode)"));
-
-cl::opt<double> OptCostSplit2Way(
-    "darm-cost-split-2way", cl::init(7.0), cl::Hidden,
-    cl::desc("Override AMDGPU EXEC mask + branch cost for a 2-way if-else "
-             "split (default: C_br2(O_f) in cycles mode, 7.0 in insts mode)"));
-
-cl::opt<double> OptMinNetGainThreshold(
-    "darm-min-net-gain", cl::init(0.0), cl::Hidden,
-    cl::desc("Minimum GPU NetGain required to commit a merge (0.0 => > 0)"));
-
-// --- Pure diamond / ladder branchless flattening knobs ---
-cl::opt<bool> OptEnablePureDiamondFlatten(
-    "darm-enable-pure-diamond-flatten", cl::init(true), cl::Hidden,
-    cl::desc("Enable bottom-up branchless flattening of divergent pure "
-             "diamonds and multi-way GEP/ALU ladders in DDG mode"));
-
-cl::opt<unsigned> OptPureFlatMaxBlockInsts(
-    "darm-pure-flat-max-insts", cl::init(96), cl::Hidden,
-    cl::desc("Maximum non-terminator instructions in a block after pure "
-             "diamond/ladder flattening"));
-
-cl::opt<unsigned> OptPureFlatMaxSelects(
-    "darm-pure-flat-max-selects", cl::init(8), cl::Hidden,
-    cl::desc("Maximum non-trivial PHI selects per flattened pure branch"));
-
-cl::opt<double> OptPureFlatBranchBenefit(
-    "darm-pure-flat-branch-benefit", cl::init(8.0), cl::Hidden,
-    cl::desc("AMDGPU EXEC-mask + branch elimination benefit for pure "
-             "diamond/ladder flattening"));
-
-// --- Solver structural knobs ---
-cl::opt<unsigned> OptMaxBranchSplitsPerBlock(
-    "darm-max-branch-splits", cl::init(16), cl::Hidden,
-    cl::desc("Reject a single B2B merge if it shatters 1 divergent branch "
-             "into more than this many EXEC-mask branch splits"));
-
-cl::opt<bool> OptEnableBranchCoalescing(
-    "darm-coalesce-branches", cl::init(true), cl::Hidden,
-    cl::desc("Coalesce legally reorderable fragmented BRANCH segments using "
-             "exact DDG reachability partitioning"));
-
+// --- Solver iteration knob ---
 cl::opt<unsigned> OptLagrangianMaxIters(
     "darm-lag-iters", cl::init(50), cl::Hidden,
     cl::desc("Max Polyak subgradient iterations in LagrangianFlowMatcher"));
@@ -166,36 +116,27 @@ const DARMCostModel &llvm::getDARMCostModel() {
                           : ActiveFunctionOcc;
 
   if (M.Mode == DARMCostMode::Cycles) {
-    M.CostSelectUnit = (OptCostSelectUnit.getNumOccurrences() > 0)
-                           ? (double)OptCostSelectUnit
-                           : 4.0;
-    M.CostSplit1Way = (OptCostSplit1Way.getNumOccurrences() > 0)
-                          ? (double)OptCostSplit1Way
-                          : interpOcc(M.ActiveOccupancy, kBr1DivCycles);
-    M.CostSplit2Way = (OptCostSplit2Way.getNumOccurrences() > 0)
-                          ? (double)OptCostSplit2Way
-                          : interpOcc(M.ActiveOccupancy, kBr2DivCycles);
-    M.PureFlatBranchBenefit =
-        (OptPureFlatBranchBenefit.getNumOccurrences() > 0)
-            ? (double)OptPureFlatBranchBenefit
-            : M.CostSplit2Way;
+    M.CostSelectUnit = 4.0;
+    M.CostSplit1Way = interpOcc(M.ActiveOccupancy, kBr1DivCycles);
+    M.CostSplit2Way = interpOcc(M.ActiveOccupancy, kBr2DivCycles);
+    M.PureFlatBranchBenefit = M.CostSplit2Way;
     M.SafeRMWLoadPer32bWord = interpOcc(M.ActiveOccupancy, kLoadScratch32Cycles);
     M.NonFoldableFlipXorCost = 4.0;
   } else {
-    M.CostSelectUnit = OptCostSelectUnit;
-    M.CostSplit1Way = OptCostSplit1Way;
-    M.CostSplit2Way = OptCostSplit2Way;
-    M.PureFlatBranchBenefit = OptPureFlatBranchBenefit;
+    M.CostSelectUnit = 1.0;
+    M.CostSplit1Way = 4.0;
+    M.CostSplit2Way = 7.0;
+    M.PureFlatBranchBenefit = 8.0;
     M.SafeRMWLoadPer32bWord = 3.0;
     M.NonFoldableFlipXorCost = 1.0;
   }
 
-  M.MinNetGainThreshold = OptMinNetGainThreshold;
-  M.EnablePureDiamondFlatten = OptEnablePureDiamondFlatten;
-  M.PureFlatMaxBlockInsts = OptPureFlatMaxBlockInsts;
-  M.PureFlatMaxSelects = OptPureFlatMaxSelects;
-  M.MaxBranchSplitsPerBlock = OptMaxBranchSplitsPerBlock;
-  M.EnableBranchCoalescing = OptEnableBranchCoalescing;
+  M.MinNetGainThreshold = 0.0;
+  M.EnablePureDiamondFlatten = true;
+  M.PureFlatMaxBlockInsts = 96;
+  M.PureFlatMaxSelects = 8;
+  M.MaxBranchSplitsPerBlock = 16;
+  M.EnableBranchCoalescing = true;
   M.LagrangianMaxIters = OptLagrangianMaxIters;
   return M;
 }
@@ -250,22 +191,18 @@ static bool extractConst32bWords(const Value *V, int Slots,
 }
 
 double DARMCostModel::getSelectCost(const Value *A, const Value *B,
-                                    const DataLayout &DL,
-                                    bool IsNVPTX) const {
+                                    const DataLayout &DL) const {
   if (!A || !B)
     return 0.0;
   Type *Ty = A->getType();
-  SelectSigmaTable Tbl = IsNVPTX ? SelectSigmaTable::forNVPTXLegacy()
-                                 : SelectSigmaTable::forGFX906();
-  if (!IsNVPTX && Mode == DARMCostMode::Cycles) {
+  SelectSigmaTable Tbl = SelectSigmaTable::forGFX906();
+  if (Mode == DARMCostMode::Cycles) {
     // Stage C3 measured sel_i1_vv = 13.8 cycles (= 3.45 x 4.0 cycles/select).
     // All other entries scale cleanly by CostSelectUnit = 4.0 cycles/wave64.
     Tbl.I1VarVar = 13.8 / 4.0;
   }
 
   if (Ty->isIntegerTy(1)) {
-    if (Tbl.UseLegacyNVPTX)
-      return Tbl.I1VarVar * CostSelectUnit; // NVPTX: unmeasured legacy (0.5)
     bool CA = isa<Constant>(A);
     bool CB = isa<Constant>(B);
     if (CA && CB)
@@ -278,8 +215,6 @@ double DARMCostModel::getSelectCost(const Value *A, const Value *B,
   }
 
   int Slots = std::max(1, getTypeVGPRSlots(Ty, DL));
-  if (Tbl.UseLegacyNVPTX)
-    return Slots * Tbl.PerDiffering32bWord * CostSelectUnit;
 
   bool CA = isa<Constant>(A);
   bool CB = isa<Constant>(B);
@@ -325,33 +260,25 @@ double DARMCostModel::getSelectCost(const Value *A, const Value *B,
   return Slots * Tbl.PerDiffering32bWord * CostSelectUnit;
 }
 
-double DARMCostModel::getSafeRMWLoadCost(Type *ValTy, const DataLayout &DL,
-                                         bool IsNVPTX) const {
+double DARMCostModel::getSafeRMWLoadCost(Type *ValTy,
+                                         const DataLayout &DL) const {
   int Slots = std::max(1, getTypeVGPRSlots(ValTy, DL));
-  if (IsNVPTX)
-    return static_cast<double>(Slots);
   return SafeRMWLoadPer32bWord * static_cast<double>(Slots);
 }
 
 double DARMCostModel::getSafeRMWSelectCost(const Value *NewVal,
-                                           const DataLayout &DL,
-                                           bool IsNVPTX) const {
+                                           const DataLayout &DL) const {
   if (!NewVal)
     return 0.0;
   Type *Ty = NewVal->getType();
-  SelectSigmaTable Tbl = IsNVPTX ? SelectSigmaTable::forNVPTXLegacy()
-                                 : SelectSigmaTable::forGFX906();
-  if (!IsNVPTX && Mode == DARMCostMode::Cycles)
+  SelectSigmaTable Tbl = SelectSigmaTable::forGFX906();
+  if (Mode == DARMCostMode::Cycles)
     Tbl.I1VarVar = 13.8 / 4.0;
   if (Ty->isIntegerTy(1)) {
-    if (Tbl.UseLegacyNVPTX)
-      return Tbl.I1VarVar * CostSelectUnit;
     return (isa<Constant>(NewVal) ? Tbl.I1VarConst : Tbl.I1VarVar) *
            CostSelectUnit;
   }
   int Slots = std::max(1, getTypeVGPRSlots(Ty, DL));
-  if (Tbl.UseLegacyNVPTX)
-    return Slots * Tbl.PerDiffering32bWord * CostSelectUnit;
   if (isa<Constant>(NewVal)) {
     SmallVector<uint32_t, 4> W;
     if (extractConst32bWords(NewVal, Slots, W)) {
@@ -393,7 +320,7 @@ static bool stripNotConst(const Value *&V) {
 void DARMCostModel::addR2RBranchCondCost(const Value *LeftCond,
                                          const Value *RightCond, bool IsFlipped,
                                          bool CondsMerged, const DataLayout &DL,
-                                         bool IsNVPTX, double &OutSelectCost,
+                                         double &OutSelectCost,
                                          double &OutFlipXorCost) const {
   if (!LeftCond || !RightCond)
     return;
@@ -403,7 +330,7 @@ void DARMCostModel::addR2RBranchCondCost(const Value *LeftCond,
     if (stripNotConst(StrippedR)) {
       if (LeftCond == StrippedR)
         return; // unwrapping NOT made both conditions identical -> 0 cost
-      OutSelectCost += getSelectCost(LeftCond, StrippedR, DL, IsNVPTX);
+      OutSelectCost += getSelectCost(LeftCond, StrippedR, DL);
       return;
     }
     if (SameCond) {
@@ -416,12 +343,12 @@ void DARMCostModel::addR2RBranchCondCost(const Value *LeftCond,
     // (s_xor_b64).
     if (!isa<CmpInst>(RightCond) && !isa<Constant>(RightCond))
       OutFlipXorCost += NonFoldableFlipXorCost;
-    OutSelectCost += getSelectCost(LeftCond, RightCond, DL, IsNVPTX);
+    OutSelectCost += getSelectCost(LeftCond, RightCond, DL);
     return;
   }
   if (SameCond)
     return; // select i1 %div, %c, %c folds to %c -> 0 cost
-  OutSelectCost += getSelectCost(LeftCond, RightCond, DL, IsNVPTX);
+  OutSelectCost += getSelectCost(LeftCond, RightCond, DL);
 }
 
 static unsigned getNumVecElements(Type *Ty) {
@@ -482,84 +409,6 @@ static bool isConstGepFoldedIntoMemUsers(const GetElementPtrInst *GEP) {
     }
   }
   return true;
-}
-
-static double getNVPTXLegacyInstructionWeight(const Instruction *I,
-                                              const DataLayout &DL) {
-  // Unmeasured pre-v4.1 legacy heuristic retained for NVPTX fallback only.
-  if (auto *LI = dyn_cast<LoadInst>(I)) {
-    unsigned AS = LI->getPointerAddressSpace();
-    if (AS == 1 || AS == 0)
-      return 10.0;
-    if (AS == 5)
-      return 6.0;
-    if (AS == 3)
-      return 5.0;
-    if (AS == 4)
-      return 2.0;
-    return 8.0;
-  }
-  if (auto *SI = dyn_cast<StoreInst>(I)) {
-    unsigned AS = SI->getPointerAddressSpace();
-    if (AS == 1 || AS == 0)
-      return 10.0;
-    if (AS == 5)
-      return 6.0;
-    if (AS == 3)
-      return 5.0;
-    return 8.0;
-  }
-  if (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I))
-    return 12.0;
-  if (auto *CI = dyn_cast<CallInst>(I)) {
-    if (auto *II = dyn_cast<IntrinsicInst>(CI)) {
-      switch (II->getIntrinsicID()) {
-      case Intrinsic::fma:
-      case Intrinsic::fmuladd:
-        return 2.0;
-      case Intrinsic::sqrt:
-      case Intrinsic::sin:
-      case Intrinsic::cos:
-      case Intrinsic::exp:
-      case Intrinsic::exp2:
-      case Intrinsic::log:
-      case Intrinsic::log2:
-      case Intrinsic::pow:
-      case Intrinsic::powi:
-        return 6.0;
-      case Intrinsic::fabs:
-      case Intrinsic::copysign:
-      case Intrinsic::minnum:
-      case Intrinsic::maxnum:
-        return 1.0;
-      default:
-        return II->mayReadOrWriteMemory() ? 10.0 : 4.0;
-      }
-    }
-    return 10.0;
-  }
-  if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) ||
-      isa<PtrToIntInst>(I) || isa<IntToPtrInst>(I) ||
-      isa<AddrSpaceCastInst>(I))
-    return 0.5;
-  if (isa<SelectInst>(I))
-    return std::max(1.0, static_cast<double>(getTypeVGPRSlots(I->getType(), DL)));
-  switch (I->getOpcode()) {
-  case Instruction::FDiv:
-  case Instruction::UDiv:
-  case Instruction::SDiv:
-  case Instruction::URem:
-  case Instruction::SRem:
-  case Instruction::FRem:
-    return (getTypeVGPRSlots(I->getType(), DL) >= 2) ? 18.0 : 6.0;
-  case Instruction::Mul:
-    return std::max(1.5, static_cast<double>(getTypeVGPRSlots(I->getType(), DL)));
-  default:
-    break;
-  }
-  if (I->getType()->isDoubleTy())
-    return 4.0;
-  return std::max(1.0, static_cast<double>(getTypeVGPRSlots(I->getType(), DL)));
 }
 
 static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
@@ -661,8 +510,7 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
 
   // 3. Select (reuses empirical cycle SelectSigmaTable)
   if (auto *Sel = dyn_cast<SelectInst>(I))
-    return CM.getSelectCost(Sel->getTrueValue(), Sel->getFalseValue(), DL,
-                            /*IsNVPTX=*/false);
+    return CM.getSelectCost(Sel->getTrueValue(), Sel->getFalseValue(), DL);
 
   // 4. GEP (1-issue 32-bit VALU = 4.0, 2-issue 64-bit VALU = 8.0)
   if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
@@ -882,14 +730,10 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
 }
 
 double DARMCostModel::getInstructionWeight(const Instruction *I,
-                                           const DataLayout &DL,
-                                           bool IsNVPTX) const {
+                                           const DataLayout &DL) const {
   if (!I || isa<PHINode>(I) || I->isTerminator() ||
       isa<DbgInfoIntrinsic>(I) || I->isLifetimeStartOrEnd())
     return 0.0;
-
-  if (IsNVPTX)
-    return getNVPTXLegacyInstructionWeight(I, DL);
 
   if (Mode == DARMCostMode::Cycles)
     return getGFX906CycleWeight(I, DL, *this);
@@ -934,8 +778,7 @@ double DARMCostModel::getInstructionWeight(const Instruction *I,
 
   // 3. Select (reuses empirical SelectSigmaTable)
   if (auto *Sel = dyn_cast<SelectInst>(I))
-    return getSelectCost(Sel->getTrueValue(), Sel->getFalseValue(), DL,
-                         /*IsNVPTX=*/false);
+    return getSelectCost(Sel->getTrueValue(), Sel->getFalseValue(), DL);
 
   // 4. GEP (context-sensitive folding for constant offset feeding mem ops)
   if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {

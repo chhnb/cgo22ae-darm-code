@@ -70,9 +70,6 @@ static cl::opt<bool>
     RunCFMelderAnalysisOnly("cfmelder-analysis-only", cl::init(false),
                             cl::Hidden,
                             cl::desc("Run control-melding analysis only"));
-// static cl::opt<bool>
-//     DisableRecursiveMelding("disable-recursive-melding", cl::init(false), cl::Hidden,
-//                  cl::desc("Disable recurisve melding"));
 
 static cl::opt<std::string>
     RunCFMeldingOnlyOnFunction("run-cfmelding-on-function", cl::init(""), cl::Hidden,
@@ -81,16 +78,6 @@ static cl::opt<std::string>
 static cl::opt<bool>
     NoSimplifyCFGAfterMelding("no-simplifycfg-after-melding", cl::init(false), cl::Hidden,
     cl::desc("Do not simplify the CFG after control-flow melding"));
-
-static cl::opt<bool>
-    RunMeldingOnce("run-cfmelding-once", cl::init(false), cl::Hidden,
-                 cl::desc("Perform one melding and exit"));
-
-static cl::opt<bool>
-    UseBottomUpOrderInDDG(
-        "darm-bottom-up", cl::init(true), cl::Hidden,
-        cl::desc("Traverse CFG bottom-up (post-order) in DDG mode so inner "
-                 "diamonds/regions meld before outer R2R/B2R"));
 
 static cl::opt<bool>
     EnableRegionTreeDP(
@@ -535,7 +522,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       DenseMap<BasicBlock *, double> EmptyDP;
       DenseMap<BasicBlock *, SmallVector<TreePlanStep, 16>> EmptyPlans;
       SmallVector<BasicBlock *, 0> NoChildren;
-      if (SpillCheck.isActive() && !RunMeldingOnce) {
+      if (SpillCheck.isActive()) {
         for (BasicBlock *BBPtr : IsolatedSingletons) {
           if (RejectedBBs.count(BBPtr))
             continue;
@@ -703,8 +690,6 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                       F.getName())) {
                 TreeMergedAny = true;
                 LocalChange = true;
-                if (RunMeldingOnce)
-                  break;
               } else {
                 RejectedBBs.insert(BB);
               }
@@ -715,11 +700,6 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             }
           }
           if (LocalChange) {
-            if (RunMeldingOnce) {
-              Changed |= LocalChange;
-              MainLoopChanged |= LocalChange;
-              break;
-            }
             Changed |= LocalChange;
             MainLoopChanged |= LocalChange;
             continue;
@@ -748,16 +728,11 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         }
       }
       if (LocalChange) {
-        if (RunMeldingOnce) {
-          Changed |= LocalChange;
-          MainLoopChanged |= LocalChange;
-          break;
-        }
         Changed |= LocalChange;
         MainLoopChanged |= LocalChange;
         continue;
       }
-    } else if (B2BMeldingMode == CFMelderB2BMode::DDG && UseBottomUpOrderInDDG) {
+    } else if (B2BMeldingMode == CFMelderB2BMode::DDG) {
       for (BasicBlock *BBPtr : post_order(&F))
         WorkBBs.push_back(BBPtr);
     } else {
@@ -837,11 +812,6 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         }
       }
     }
-    // if one melding is requested, exit (debugging)
-    if(RunMeldingOnce) {
-      break;
-    }
-
     Changed |= LocalChange;
     MainLoopChanged |= LocalChange;
     if (!LocalChange && B2BMeldingMode == CFMelderB2BMode::DDG &&
@@ -864,7 +834,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // newly exposed or simplified multi-way patterns before pure-diamond
   // flattening.
   if (B2BMeldingMode == CFMelderB2BMode::DDG && !EnableRegionTreeDP &&
-      MainLoopChanged && !RunMeldingOnce) {
+      MainLoopChanged) {
     if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging,
                             &FuncProfile)) {
       Changed = true;
@@ -879,7 +849,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
   }
 
-  if (B2BMeldingMode == CFMelderB2BMode::DDG && !RunMeldingOnce) {
+  if (B2BMeldingMode == CFMelderB2BMode::DDG) {
     bool AllowFlatten = true;
     if (SpillCheck.isActive()) {
       ValueToValueMapTy VMap;

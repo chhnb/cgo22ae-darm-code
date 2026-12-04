@@ -14,10 +14,8 @@
 namespace llvm {
 
 enum class MultiWayOrderMode {
-  Off,      // Disable Multi-Way Melder (pure 2-way CFMelder only)
-  Chain,    // Bottom-up right-to-left sequential chain merge (depth N-1)
-  Balanced, // Balanced binary tree adjacent/level merge (depth ceil(log2 N))
-  Auto      // Unified interval DP (n <= 16) with greedy fallback (n > 16)
+  Off,  // Disable Multi-Way Melder (pure 2-way CFMelder only)
+  Auto  // Unified interval DP (n <= 16) with greedy fallback (n > 16)
 };
 
 extern cl::opt<MultiWayOrderMode> MultiWayMode;
@@ -111,7 +109,7 @@ public:
   /// has BrDisp = 0 (capturing full eliminated outer branch credit once).
   static void computeIntervalDispatchTable(
       const MultiWayPattern &Pat, DARMProfileInfo *Profile,
-      const DataLayout &DL, bool IsNVPTX, double &OutOrigDispatchCost,
+      const DataLayout &DL, double &OutOrigDispatchCost,
       SmallVectorImpl<SmallVector<double, 16>> &OutDisp);
 
   /// In a caller-owned sandbox clone where Pat has already been re-recognized

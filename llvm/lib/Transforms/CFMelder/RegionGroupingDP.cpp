@@ -486,7 +486,6 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
     RegionGroupingDPStats &Stats, SpillChecker *SpillCheck) {
   Stats.TotalNodes++;
   const DataLayout &DL = F.getParent()->getDataLayout();
-  const bool IsNVPTX = Triple(F.getParent()->getTargetTriple()).isNVPTX();
   auto NodeT0 = std::chrono::steady_clock::now();
 
   // -------------------------------------------------------------------------
@@ -556,7 +555,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
       // Step 5.5: Additive per-interval sequential dispatch cost Disp[l][r].
       double OrigDisp = 0.0;
       SmallVector<SmallVector<double, 16>, 16> Disp;
-      MultiWayMelder::computeIntervalDispatchTable(MWPat, Profile, DL, IsNVPTX,
+      MultiWayMelder::computeIntervalDispatchTable(MWPat, Profile, DL,
                                                    OrigDisp, Disp);
 
       // Step 5.4: Group gain table g[i][j] (0 <= i <= j < N), trying both

@@ -136,7 +136,6 @@ private:
   Instruction *cloneInstruction(Instruction *OrigI, IRBuilder<> &Builder);
   void fixPhiNode(PHINode *Orig);
   void runPostOptimizations();
-  void setOprendsForNonMatchingStore(StoreInst *SI, bool IsLeft);
   void runPreMergePasses(bool RegionAlreadySimplified);
   void mergeOutsideDefsAtEntry();
 
