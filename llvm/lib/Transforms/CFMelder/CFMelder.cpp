@@ -320,26 +320,30 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   }
 
   bool MainLoopChanged = false;
-  bool TreeDPRetry = false;
   // Unified RegionGroupingDP summary counters across all iterations on F
   RegionGroupingDPStats GroupDPStats;
   const unsigned InitialBBCount = static_cast<unsigned>(F.size());
   const unsigned MaxCascadeIters = std::max(256u, 4u * InitialBBCount);
   unsigned CascadeIters = 0;
-  bool HitCascadeCap = false;
 
+  // Termination argument for the cascade loop:
+  //   The loop continues only when `LocalChange` is true, i.e. at least one
+  //   profitable merge was committed during the iteration (each committed merge
+  //   eliminates a divergent branch/region or strictly increases cumulative
+  //   NetGain on a finite CFG). Within an iteration, any evaluated branch that
+  //   yields no profitable merge is inserted into `RejectedBBs`, so `RejectedBBs`
+  //   grows monotonically until either a merge commits or all candidate branches
+  //   are rejected and the loop terminates. Reaching `MaxCascadeIters` therefore
+  //   indicates a non-convergence bug rather than normal execution.
   do {
     if (CascadeIters >= MaxCascadeIters) {
-      HitCascadeCap = true;
-      errs() << "WARNING: CFMelder cascade loop reached safety cap ("
-             << MaxCascadeIters << " iters) on function " << F.getName()
-             << "; stopping safely.\n";
-      break;
+      report_fatal_error(
+          "CFMelder cascade loop failed to converge within " +
+          Twine(MaxCascadeIters) + " iterations on function '" + F.getName() +
+          "' (non-convergence bug)");
     }
     ++CascadeIters;
     LocalChange = false;
-    TreeDPRetry = false;
-    size_t RejectedBefore = RejectedBBs.size();
 
     std::unique_ptr<GPUDivergenceAnalysis> GPUDA;
     if (B2BMeldingMode == CFMelderB2BMode::DDG && TTI.hasBranchDivergence()) {
@@ -653,19 +657,14 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
     Changed |= LocalChange;
     MainLoopChanged |= LocalChange;
-    if (!LocalChange && B2BMeldingMode == CFMelderB2BMode::DDG &&
-        EnableRegionTreeDP && RejectedBBs.size() > RejectedBefore) {
-      TreeDPRetry = true;
-    }
-
-  } while (LocalChange || TreeDPRetry);
+  } while (LocalChange);
 
   if (AuditCascadeIters) {
     errs() << "AUDIT_CASCADE fn=" << F.getName()
            << " init_bbs=" << InitialBBCount
            << " iters=" << CascadeIters
            << " cap=" << MaxCascadeIters
-           << " hit_cap=" << (HitCascadeCap ? 1 : 0) << "\n";
+           << " hit_cap=0\n";
   }
 
   // If the main B2B/R2R/B2R loop transformed the CFG (e.g. R2R unified two
