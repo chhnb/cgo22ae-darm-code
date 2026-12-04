@@ -80,12 +80,6 @@ public:
   /// Return the configured arm-count limit for exact interval DP (default 16).
   static unsigned getMaxIntervalDPArms();
 
-  /// Run multi-way melding across function F (post-loop sweep / standalone).
-  static bool run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
-                  LoopInfo &LI, const TargetTransformInfo &TTI,
-                  AAResults *AA, bool ForceMerging = false,
-                  DDGPassState *PassState = nullptr);
-
   /// Fast read-only structural check for whether BB is the entry of a
   /// multi-way switch, maximal else-if ladder, or opaque-tail else-if pair.
   /// If true, writes the pattern's post-dominating exit block to OutExitBB.

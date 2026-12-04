@@ -79,12 +79,6 @@ static cl::opt<bool>
     cl::desc("Do not simplify the CFG after control-flow melding"));
 
 static cl::opt<bool>
-    EnableRegionTreeDP(
-        "darm-region-tree-dp", cl::init(true), cl::Hidden,
-        cl::desc("Use principled 3-option (a/b/c) bottom-up Tree DP over the "
-                 "SESE nesting forest in DDG mode (default: true)"));
-
-static cl::opt<bool>
     AuditRegionTreeDP(
         "darm-audit-treedp", cl::init(false), cl::Hidden,
         cl::desc("Log per-node (a/b/c) Tree DP values, chosen branches, and "
@@ -240,27 +234,6 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
 
   SmallPtrSet<BasicBlock *, 16> RejectedBBs;
 
-  // In DDG Greedy mode (!EnableRegionTreeDP), collapse multi-way (N >= 3)
-  // divergent ladders and switches via standalone MultiWayMelder before the
-  // greedy loop. When EnableRegionTreeDP is active (default), multi-way
-  // patterns are unified directly inside TreeDP so outer R2R/B2R and inner
-  // multi-way clusterings compete under the exact same evaluate() objective.
-  if (B2BMeldingMode == CFMelderB2BMode::DDG && !EnableRegionTreeDP) {
-    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging,
-                            &PassState)) {
-      Changed = true;
-      if (!NoSimplifyCFGAfterMelding) {
-        if (Utils::simplifyFunction(F, TTI)) {
-          DT.recalculate(F);
-          PDT.recalculate(F);
-          LI.releaseMemory();
-          LI.analyze(DT);
-        }
-      }
-    }
-  }
-
-  bool MainLoopChanged = false;
   // Unified RegionGroupingDP summary counters across all iterations on F
   RegionGroupingDPStats GroupDPStats;
   const unsigned InitialBBCount = static_cast<unsigned>(F.size());
@@ -292,7 +265,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
 
     SmallVector<BasicBlock *, 64> WorkBBs;
-    if (B2BMeldingMode == CFMelderB2BMode::DDG && EnableRegionTreeDP) {
+    if (B2BMeldingMode == CFMelderB2BMode::DDG) {
       //===----------------------------------------------------------------===//
       // Principled 3-Option Bottom-Up Tree DP over the SESE Nesting Forest
       //
@@ -507,18 +480,13 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
         }
         if (LocalChange) {
           Changed |= LocalChange;
-          MainLoopChanged |= LocalChange;
           continue;
         }
       }
       if (LocalChange) {
         Changed |= LocalChange;
-        MainLoopChanged |= LocalChange;
         continue;
       }
-    } else if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-      for (BasicBlock *BBPtr : post_order(&F))
-        WorkBBs.push_back(BBPtr);
     } else {
       for (auto &BBRef : F)
         WorkBBs.push_back(&BBRef);
@@ -597,7 +565,6 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       }
     }
     Changed |= LocalChange;
-    MainLoopChanged |= LocalChange;
   } while (LocalChange);
 
   if (AuditCascadeIters) {
@@ -608,26 +575,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
            << " hit_cap=0\n";
   }
 
-  // If the main B2B/R2R/B2R loop transformed the CFG (e.g. R2R unified two
-  // outer SwitchInst regions), run a post-R2R MultiWayMelder sweep to fold any
-  // newly exposed or simplified multi-way patterns.
-  if (B2BMeldingMode == CFMelderB2BMode::DDG && !EnableRegionTreeDP &&
-      MainLoopChanged) {
-    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging,
-                            &PassState)) {
-      Changed = true;
-      if (!NoSimplifyCFGAfterMelding) {
-        if (Utils::simplifyFunction(F, TTI)) {
-          DT.recalculate(F);
-          PDT.recalculate(F);
-          LI.releaseMemory();
-          LI.analyze(DT);
-        }
-      }
-    }
-  }
-
-  if (AuditRegionTreeDP && EnableRegionTreeDP &&
+  if (AuditRegionTreeDP &&
       (GroupDPStats.TotalNodes > 0 || GroupDPStats.Sandboxes > 0)) {
     std::string HistStr;
     raw_string_ostream HOS(HistStr);
