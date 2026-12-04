@@ -1129,14 +1129,17 @@ static void hoistIntermediateDispatchInsts(MultiWayPattern &Pat) {
 struct MultiWayPredSynthesizer {
   const MultiWayPattern &Pat;
   LLVMContext &Ctx;
+  BasicBlock *TargetBB;
   unsigned N;
   SmallVector<Instruction *, 32> SynthesizedPredInsts;
   SmallVector<Value *, 16> TakeLeftConds;
   SmallVector<Value *, 16> PrefixOr;
   SmallVector<Value *, 16> ArmPreds;
 
-  MultiWayPredSynthesizer(const MultiWayPattern &Pat, LLVMContext &Ctx)
-      : Pat(Pat), Ctx(Ctx), N(Pat.Arms.size()) {}
+  MultiWayPredSynthesizer(const MultiWayPattern &Pat, LLVMContext &Ctx,
+                          BasicBlock *InsertBB = nullptr)
+      : Pat(Pat), Ctx(Ctx), TargetBB(InsertBB ? InsertBB : Pat.EntryBB),
+        N(Pat.Arms.size()) {}
 
   Value *trackPred(Value *V) {
     if (auto *I = dyn_cast_or_null<Instruction>(V))
@@ -1145,28 +1148,57 @@ struct MultiWayPredSynthesizer {
   }
 
   void setEntryInsertPoint(IRBuilder<> &B) const {
-    if (Instruction *T = Pat.EntryBB->getTerminator())
+    if (Instruction *T = TargetBB->getTerminator())
       B.SetInsertPoint(T);
     else
-      B.SetInsertPoint(Pat.EntryBB);
+      B.SetInsertPoint(TargetBB);
+  }
+
+  Value *getTakeLeftCond(unsigned I) {
+    assert(!Pat.IsSwitch && I < Pat.TakeLeftRawCond.size());
+    if (TakeLeftConds.empty())
+      TakeLeftConds.assign(Pat.TakeLeftRawCond.size(), nullptr);
+    if (TakeLeftConds[I])
+      return TakeLeftConds[I];
+    IRBuilder<> B(Ctx);
+    setEntryInsertPoint(B);
+    Value *Raw = Pat.TakeLeftRawCond[I];
+    if (Pat.TakeLeftOnTrue[I]) {
+      TakeLeftConds[I] = Raw;
+    } else {
+      Value *Unwrapped = Raw;
+      if (DDGB2BMelder::stripNotCondition(Unwrapped))
+        TakeLeftConds[I] = Unwrapped;
+      else
+        TakeLeftConds[I] = trackPred(B.CreateNot(Raw, "mw.not"));
+    }
+    return TakeLeftConds[I];
   }
 
   void initTakeLeftConds() {
     if (Pat.IsSwitch)
       return;
-    IRBuilder<> EntryBuilder(Pat.EntryBB->getTerminator());
-    TakeLeftConds.resize(Pat.TakeLeftRawCond.size());
-    for (unsigned I = 0; I < Pat.TakeLeftRawCond.size(); ++I) {
-      Value *Raw = Pat.TakeLeftRawCond[I];
-      if (Pat.TakeLeftOnTrue[I]) {
-        TakeLeftConds[I] = Raw;
-      } else {
-        Value *Unwrapped = Raw;
-        if (DDGB2BMelder::stripNotCondition(Unwrapped))
-          TakeLeftConds[I] = Unwrapped;
-        else
-          TakeLeftConds[I] = trackPred(EntryBuilder.CreateNot(Raw, "mw.not"));
-      }
+    for (unsigned I = 0; I < Pat.TakeLeftRawCond.size(); ++I)
+      getTakeLeftCond(I);
+  }
+
+  /// Build cumulative prefix-OR predicates for contiguous interval [Start..End]
+  /// (inclusive) into OutPref[0..End-Start]. For ladders, ORs normalized
+  /// TakeLeftConds[Start..End]; for switches, ORs ArmPreds[Start..End].
+  void buildIntervalPrefixOr(unsigned Start, unsigned End,
+                             SmallVectorImpl<Value *> &OutPref,
+                             const char *Name = "mw.cl.or") {
+    assert(Start <= End);
+    OutPref.assign(End - Start + 1, nullptr);
+    if (Pat.IsSwitch)
+      ensureArmPreds();
+    IRBuilder<> B(Ctx);
+    setEntryInsertPoint(B);
+    for (unsigned K = Start; K <= End; ++K) {
+      unsigned Off = K - Start;
+      Value *Elem = Pat.IsSwitch ? ArmPreds[K] : getTakeLeftCond(K);
+      OutPref[Off] =
+          (Off == 0) ? Elem : trackPred(B.CreateOr(OutPref[Off - 1], Elem, Name));
     }
   }
 
@@ -3099,67 +3131,19 @@ IntervalRowResult MultiWayMelder::evaluateIntervalRowInSandbox(
 
   // Hoist all ladder DispatchBBs[1..] into EntryBB inside this sandbox so all
   // conditions dominate every arm in [StartIdx..N-1].
-  Instruction *EntryTerm = Pat.EntryBB->getTerminator();
   if (!Pat.IsSwitch)
     hoistIntermediateDispatchInsts(Pat);
 
-  // Materialize normalized conditions in EntryBB.
-  IRBuilder<> EB(EntryTerm);
-  SmallVector<Value *, 16> TakeLeftConds;
+  // Materialize normalized conditions & interval prefix-ORs in EntryBB via
+  // the shared MultiWayPredSynthesizer.
+  MultiWayPredSynthesizer PredSynth(Pat, Ctx);
   SmallVector<Value *, 16> IntPref;
-  SmallVector<Value *, 16> ArmPreds;
   if (!Pat.IsSwitch) {
-    TakeLeftConds.resize(Pat.TakeLeftRawCond.size());
-    for (unsigned I = 0; I < Pat.TakeLeftRawCond.size(); ++I) {
-      Value *Raw = Pat.TakeLeftRawCond[I];
-      if (Pat.TakeLeftOnTrue[I]) {
-        TakeLeftConds[I] = Raw;
-      } else {
-        Value *U = Raw;
-        if (DDGB2BMelder::stripNotCondition(U))
-          TakeLeftConds[I] = U;
-        else
-          TakeLeftConds[I] = EB.CreateNot(Raw, "mw.not");
-      }
-    }
-    if (!Pat.IsMonotonicLadder) {
-      IntPref.assign(N, nullptr);
-      for (unsigned K = StartIdx; K + 1 < N; ++K) {
-        IntPref[K] = (K == StartIdx)
-                         ? TakeLeftConds[K]
-                         : EB.CreateOr(IntPref[K - 1], TakeLeftConds[K],
-                                       "mw.ipref");
-      }
-    }
-  } else {
-    ArmPreds.assign(N, nullptr);
-    Value *AnyNonDef = nullptr;
-    int DefIdx = -1;
-    for (unsigned I = 0; I < N; ++I) {
-      if (Pat.Arms[I].IsSwitchDefault) {
-        DefIdx = static_cast<int>(I);
-        continue;
-      }
-      Value *P = nullptr;
-      for (ConstantInt *C : Pat.Arms[I].SwitchCases) {
-        Value *Eq = EB.CreateICmpEQ(Pat.SwitchKey, C, "mw.case");
-        P = P ? EB.CreateOr(P, Eq, "mw.case.or") : Eq;
-      }
-      ArmPreds[I] = P;
-      AnyNonDef = AnyNonDef ? EB.CreateOr(AnyNonDef, P, "mw.any") : P;
-    }
-    if (DefIdx >= 0) {
-      ArmPreds[DefIdx] =
-          AnyNonDef ? EB.CreateNot(AnyNonDef, "mw.def")
-                    : ConstantInt::getTrue(Type::getInt1Ty(Ctx));
-    }
-    IntPref.assign(N, nullptr);
-    for (unsigned K = StartIdx; K + 1 < N; ++K) {
-      IntPref[K] =
-          (K == StartIdx)
-              ? ArmPreds[K]
-              : EB.CreateOr(IntPref[K - 1], ArmPreds[K], "mw.sw.pref");
-    }
+    PredSynth.initTakeLeftConds();
+    if (!Pat.IsMonotonicLadder && StartIdx + 1 < N)
+      PredSynth.buildIntervalPrefixOr(StartIdx, N - 2, IntPref, "mw.ipref");
+  } else if (StartIdx + 1 < N) {
+    PredSynth.buildIntervalPrefixOr(StartIdx, N - 2, IntPref, "mw.sw.pref");
   }
 
   // Materialize initial Cluster objects (creating stubs for empty arms).
@@ -3231,9 +3215,9 @@ IntervalRowResult MultiWayMelder::evaluateIntervalRowInSandbox(
   for (unsigned J = StartIdx + 1; J < N; ++J) {
     Value *StepCond = nullptr;
     if (!Pat.IsSwitch && Pat.IsMonotonicLadder)
-      StepCond = TakeLeftConds[J - 1];
+      StepCond = PredSynth.TakeLeftConds[J - 1];
     else
-      StepCond = IntPref[J - 1];
+      StepCond = IntPref[(J - 1) - StartIdx];
 
     SmallVector<BasicBlock *, 16> OtherRoots;
     for (unsigned K = 0; K < N; ++K) {
@@ -3293,11 +3277,6 @@ bool MultiWayMelder::applyIntervalGrouping(
   SmallVector<Cluster, 16> ArmClusters(N);
   SmallVector<BasicBlock *, 32> BlocksToEraseLater;
   SmallVector<Instruction *, 32> SynthesizedPredInsts;
-  auto trackPred = [&](Value *V) -> Value * {
-    if (auto *I = dyn_cast_or_null<Instruction>(V))
-      SynthesizedPredInsts.push_back(I);
-    return V;
-  };
 
   for (unsigned I = 0; I < N; ++I) {
     Cluster &C = ArmClusters[I];
@@ -3346,39 +3325,9 @@ bool MultiWayMelder::applyIntervalGrouping(
   }
 
   if (Pat.IsSwitch) {
-    // Switch: EntryBB dominates all arms. Lazily synthesize ArmPreds for
-    // merged groups only.
-    SmallVector<Value *, 16> ArmPreds(N, nullptr);
-    Instruction *EntryTerm = Pat.EntryBB->getTerminator();
-    IRBuilder<> EB(EntryTerm);
-    Value *AnyNonDef = nullptr;
-    int DefIdx = -1;
-    bool NeedDefPred = false;
-    for (const auto &G : Groups)
-      if (G.End > G.Start && G.End == N - 1 && Pat.Arms[N - 1].IsSwitchDefault)
-        NeedDefPred = true;
-    for (unsigned I = 0; I < N; ++I) {
-      if (Pat.Arms[I].IsSwitchDefault) {
-        DefIdx = static_cast<int>(I);
-        continue;
-      }
-      if (!ArmInMergedGroup[I] && !NeedDefPred)
-        continue;
-      Value *P = nullptr;
-      for (ConstantInt *C : Pat.Arms[I].SwitchCases) {
-        Value *Eq = trackPred(EB.CreateICmpEQ(Pat.SwitchKey, C, "mw.case"));
-        P = P ? trackPred(EB.CreateOr(P, Eq, "mw.case.or")) : Eq;
-      }
-      ArmPreds[I] = P;
-      if (NeedDefPred)
-        AnyNonDef =
-            AnyNonDef ? trackPred(EB.CreateOr(AnyNonDef, P, "mw.any")) : P;
-    }
-    if (NeedDefPred && DefIdx >= 0) {
-      ArmPreds[DefIdx] =
-          AnyNonDef ? trackPred(EB.CreateNot(AnyNonDef, "mw.def"))
-                    : ConstantInt::getTrue(Type::getInt1Ty(Ctx));
-    }
+    // Switch: EntryBB dominates all arms. Synthesize interval predicates via
+    // MultiWayPredSynthesizer (unused arm predicates are DCE'd below).
+    MultiWayPredSynthesizer PredSynth(Pat, Ctx);
 
     SmallVector<Cluster, 16> FinalClusters;
     FinalClusters.reserve(K);
@@ -3386,12 +3335,11 @@ bool MultiWayMelder::applyIntervalGrouping(
       const auto &G = Groups[M];
       Cluster Cur = ArmClusters[G.Start];
       if (G.End > G.Start) {
-        Value *Pref = nullptr;
+        SmallVector<Value *, 16> GroupPref;
+        PredSynth.buildIntervalPrefixOr(G.Start, G.End - 1, GroupPref,
+                                        "mw.cl.or");
         for (unsigned J = G.Start + 1; J <= G.End; ++J) {
-          IRBuilder<> PB(Pat.EntryBB->getTerminator());
-          Pref = (J == G.Start + 1)
-                     ? ArmPreds[G.Start]
-                     : trackPred(PB.CreateOr(Pref, ArmPreds[J - 1], "mw.cl.or"));
+          Value *Pref = GroupPref[(J - 1) - G.Start];
           SmallVector<BasicBlock *, 16> OtherRoots;
           for (const auto &FC : FinalClusters)
             OtherRoots.push_back(FC.EntryBB);
@@ -3409,6 +3357,8 @@ bool MultiWayMelder::applyIntervalGrouping(
       }
       FinalClusters.push_back(std::move(Cur));
     }
+    SynthesizedPredInsts.append(PredSynth.SynthesizedPredInsts.begin(),
+                                PredSynth.SynthesizedPredInsts.end());
 
     // Rebuild EntryBB terminator: unconditional br if K==1, else compacted Switch.
     Pat.EntryBB->getTerminator()->eraseFromParent();
@@ -3477,42 +3427,28 @@ bool MultiWayMelder::applyIntervalGrouping(
         BlocksToEraseLater.push_back(Pat.DispatchBBs[D]);
       }
 
-      // Materialize normalized TakeLeftConds[L..MaxD] inside DispM.
-      IRBuilder<> DB(DispTerm);
-      SmallVector<Value *, 16> LocalTL(MaxD - L + 1, nullptr);
-      for (unsigned D = L; D <= MaxD; ++D) {
-        Value *Raw = Pat.TakeLeftRawCond[D];
-        if (Pat.TakeLeftOnTrue[D]) {
-          LocalTL[D - L] = Raw;
-        } else {
-          Value *U = Raw;
-          if (DDGB2BMelder::stripNotCondition(U))
-            LocalTL[D - L] = U;
-          else
-            LocalTL[D - L] = trackPred(DB.CreateNot(Raw, "mw.not"));
-        }
-      }
-      SmallVector<Value *, 16> LocalPref(MaxD - L + 1, nullptr);
-      if (!Pat.IsMonotonicLadder) {
-        for (unsigned D = L; D <= MaxD; ++D) {
-          unsigned Off = D - L;
-          LocalPref[Off] =
-              (Off == 0)
-                  ? LocalTL[0]
-                  : trackPred(DB.CreateOr(LocalPref[Off - 1], LocalTL[Off],
-                                          "mw.cl.or"));
-        }
+      // Materialize normalized TakeLeftConds[L..MaxD] (and prefix-ORs for
+      // non-monotonic ladders) inside DispM via MultiWayPredSynthesizer.
+      MultiWayPredSynthesizer GroupPreds(Pat, Ctx, DispM);
+      SmallVector<Value *, 16> LocalPref;
+      if (Pat.IsMonotonicLadder) {
+        for (unsigned D = L; D <= MaxD; ++D)
+          GroupPreds.getTakeLeftCond(D);
+      } else {
+        GroupPreds.buildIntervalPrefixOr(L, MaxD, LocalPref, "mw.cl.or");
       }
 
       if (R < N - 1)
-        GroupBranchCond[M] =
-            Pat.IsMonotonicLadder ? LocalTL[R - L] : LocalPref[R - L];
+        GroupBranchCond[M] = Pat.IsMonotonicLadder
+                                 ? GroupPreds.getTakeLeftCond(R)
+                                 : LocalPref[R - L];
 
       // Merge arms L .. R left-to-right.
       Cluster Cur = ArmClusters[L];
       for (unsigned J = L + 1; J <= R; ++J) {
-        Value *StepCond = Pat.IsMonotonicLadder ? LocalTL[(J - 1) - L]
-                                                : LocalPref[(J - 1) - L];
+        Value *StepCond = Pat.IsMonotonicLadder
+                              ? GroupPreds.getTakeLeftCond(J - 1)
+                              : LocalPref[(J - 1) - L];
         SmallVector<BasicBlock *, 16> OtherRoots;
         for (unsigned U = J + 1; U <= R; ++U)
           OtherRoots.push_back(ArmClusters[U].EntryBB);
@@ -3531,6 +3467,8 @@ bool MultiWayMelder::applyIntervalGrouping(
         if (!OK)
           return false;
       }
+      SynthesizedPredInsts.append(GroupPreds.SynthesizedPredInsts.begin(),
+                                  GroupPreds.SynthesizedPredInsts.end());
       FinalClusters.push_back(std::move(Cur));
     }
 
