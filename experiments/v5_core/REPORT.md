@@ -425,29 +425,47 @@ Raw JSON: `experiments/v5_core/z390_eval_c11_occ_sens_results.json` (12 changed 
 
 ### 4. Independent Blind OOD Generalization Suite (16 Workloads / 9 Unseen Kernels)
 
-Evaluated on `z390` (`gfx906`, ROCm 6.3.4, 3 interleaved batches × 15 repeats, exact GPU oracle verification `16/16 PASS`) from `/home/chh/darm-amdgpu-dag-b2b-eval/{out_of_sample,expanded_oos}`. Raw JSON: `experiments/v5_core/z390_eval_ood_c11_results.json`.
+Evaluated on `z390` (`gfx906`, ROCm 6.3.4) under the **exact same protocol as the dev set (`FROZEN_STATE.md §4`)**: **19 interleaved rounds** per workload (cyclic order rotation per round, 3 warmup + 15 repeats per invocation, median per round, exact GPU oracle check `16/16 PASS`), **`.hsaco` SHA-256 deduplication** (identical binaries share the exact same in-round sample and report `v5/v43 = 1.0000x`, excluded from diff statistics), and exact paired Wilcoxon signed-rank `p < 0.05` + 95% bootstrap CI (10,000 resamples) + `0.5%` deadband. Raw JSON: `experiments/v5_core/z390_eval_ood_c11_results.json`.
 
-- **16-Workload Geomean vs `Base_c`:** `v43_static = 1.0890x`, **`v5_main (O=2.0) = 1.1118x`** (`v5/v43 = 1.0210x`).
-- **IR identity:** `v5_main` and `v43_static` produce **byte-identical IR** on 5/9 OOD kernels (`Landau`, `HLLD`, `TPACF`, `CED-NMS`, `SRAD-Stage2`), and differ on 4/9 (`MapAiry`, `SasPoint5`, `vLLM`, `SW2D`).
-  *(Note: `SRAD-Stage2` had identical IR between `v43_static` and `v5_main`; its `1.3441x` `v5/v43` ratio reflects GPU clock variance on a 160 µs kernel rather than codegen difference.)*
+- **`.hsaco` SHA-256 Verification:** All 5 IR-identical OOD kernels (`Landau`, `HLLD`, `TPACF`, `CED-NMS`, `SRAD-Stage2`; 8 workloads total) have **byte-identical `.hsaco` binaries** between `v43_static` and `v5_main` (`v5/v43 = 1.0000x`, excluded from diff statistics). The other 4 kernels (`MapAiry`, `SasPoint5`, `vLLM`, `SW2D`; 8 workloads total) produce distinct `.hsaco` binaries.
+- **Aggregate Geomean vs `Base_c`:**
+  - **All 16 OOD workloads:** `v43_static = 1.1090x`, **`v5_main (O=2.0) = 1.1112x`**
+  - **15 OOD workloads (excluding `SRAD-Stage2`):** `v43_static = 1.1181x`, **`v5_main (O=2.0) = 1.1205x`**
+  - **8 distinct-`.hsaco` workloads (`v5_main / v43_static`):** geomean **`1.0038x`** (**4 FASTER / 2 NOISE / 2 SLOWER**)
 
-| OOD Workload | Kernel | IR Diff (`v5!=v43`) | `v43_static` vs `Base_c` | `v5_main` vs `Base_c` | `v5_main / v43_static` | VGPR (`Base→v43→v5`) |
+| OOD Workload | Kernel | `.hsaco` Diff (`v5!=v43`) | `v43_static` vs `Base_c` | `v5_main` vs `Base_c` | `v5_main / v43_static` | VGPR (`Base→v43→v5`) |
 |---|---|---|---:|---:|---:|---|
-| `Boost-MapAiry (65K mixed)` | `MapAiry` | **YES** | 1.4579x | **1.4620x** | 1.0028x | 29→38→31 |
-| `Boost-Landau (65K mixed)` | `Landau` | no | 1.1928x | 1.1928x | 1.0000x | 22→37→37 |
-| `Boost-Landau (65K coherent)` | `Landau` | no | 0.8295x | 0.8295x | 1.0000x | 22→37→37 |
-| `Cholla-HLLD (65K FP64)` | `HLLD` | no | 1.0423x | 1.0452x | 1.0028x | 124→126→126 |
-| `Cholla-HLLD (262K FP64)` | `HLLD` | no | 1.0392x | 1.0362x | 0.9971x | 124→126→126 |
-| `Cholla-HLLD (1M FP64)` | `HLLD` | no | 1.0444x | 1.0441x | 0.9997x | 124→126→126 |
-| `Boost-SasPoint5 (65K mix)` | `SasPoint5` | **YES** | 1.4037x | **1.4125x** | 1.0063x | 18→27→32 |
-| `Boost-SasPoint5 (65K unif01)` | `SasPoint5` | **YES** | 0.8552x | 0.8493x | 0.9932x | 18→27→32 |
-| `Boost-SasPoint5 (65K coherent)` | `SasPoint5` | **YES** | 0.5400x | 0.5436x | 1.0067x | 18→27→32 |
-| `TPACF (16Kx16K 268M pairs)` | `TPACF` | no | 1.8825x | 1.8863x | 1.0020x | 21→33→33 |
-| `vLLM-Quant (64K BF16)` | `vLLM` | **YES** | 1.4893x | **1.5028x** | **1.0091x** | 67→55→55 |
-| `vLLM-Quant (128K BF16)` | `vLLM` | **YES** | 1.4860x | **1.5003x** | **1.0096x** | 67→55→55 |
-| `SW2D-Flux (256x256 FP64)` | `SW2D` | **YES** | 1.0052x | 0.9932x | 0.9881x | 64→64→64 |
-| `SW2D-Flux (512x512 FP64)` | `SW2D` | **YES** | 0.9820x | **0.9965x** | **1.0147x** | 64→64→64 |
-| `CED-NMS (1024x1024 uint8)` | `CED-NMS` | no | 1.2350x | 1.2403x | 1.0043x | 16→14→14 |
-| `SRAD-Stage2 (1024x1024 FP32)` | `SRAD-Stage2` | no | 0.7279x | 0.9784x | 1.3441x* | 15→14→14 |
+| `Boost-MapAiry (65K mixed)` | `MapAiry` | **YES** | 1.4620x (F) | **1.4620x (F)** | 1.0000x (N) | 29→38→31 |
+| `Boost-Landau (65K mixed)` | `Landau` | no (identical) | 1.1928x (F) | 1.1928x (F) | 1.0000x *(dedup)* | 22→37→37 |
+| `Boost-Landau (65K coherent)` | `Landau` | no (identical) | 0.8295x (S) | 0.8295x (S) | 1.0000x *(dedup)* | 22→37→37 |
+| `Cholla-HLLD (65K FP64)` | `HLLD` | no (identical) | 1.0395x (F) | 1.0395x (F) | 1.0000x *(dedup)* | 124→126→126 |
+| `Cholla-HLLD (262K FP64)` | `HLLD` | no (identical) | 1.0401x (F) | 1.0401x (F) | 1.0000x *(dedup)* | 124→126→126 |
+| `Cholla-HLLD (1M FP64)` | `HLLD` | no (identical) | 1.0447x (F) | 1.0447x (F) | 1.0000x *(dedup)* | 124→126→126 |
+| `Boost-SasPoint5 (65K mix)` | `SasPoint5` | **YES** | 1.3976x (F) | **1.4063x (F)** | **1.0063x (F)** | 18→27→32 |
+| `Boost-SasPoint5 (65K unif01)` | `SasPoint5` | **YES** | 0.8552x (S) | 0.8493x (S) | 0.9931x (S) | 18→27→32 |
+| `Boost-SasPoint5 (65K coherent)` | `SasPoint5` | **YES** | 0.5400x (S) | 0.5436x (S) | 1.0067x (N) | 18→27→32 |
+| `TPACF (16Kx16K 268M pairs)` | `TPACF` | no (identical) | 1.8818x (F) | 1.8818x (F) | 1.0000x *(dedup)* | 21→33→33 |
+| `vLLM-Quant (64K BF16)` | `vLLM` | **YES** | 1.4901x (F) | **1.5031x (F)** | **1.0087x (F)** | 67→55→55 |
+| `vLLM-Quant (128K BF16)` | `vLLM` | **YES** | 1.4858x (F) | **1.5001x (F)** | **1.0096x (F)** | 67→55→55 |
+| `SW2D-Flux (256x256 FP64)` | `SW2D` | **YES** | 1.0086x (F) | 0.9983x (N) | 0.9897x (S) | 64→64→64 |
+| `SW2D-Flux (512x512 FP64)` | `SW2D` | **YES** | 0.9827x (S) | **1.0000x (N)** | **1.0162x (F)** | 64→64→64 |
+| `CED-NMS (1024x1024 uint8)` | `CED-NMS` | no (identical) | 1.2255x (F) | 1.2255x (F) | 1.0000x *(dedup)* | 16→14→14 |
+| `SRAD-Stage2 (1024x1024 FP32)` | `SRAD-Stage2` | no (identical) | 0.9808x (N) | 0.9808x (N) | 1.0000x *(dedup)* | 15→14→14 |
 
-- **Slower OOD workloads vs `Base_c`:** Only the coherent/single-path inputs (`Boost-Landau coherent` 0.8295x, `Boost-SasPoint5 unif01` 0.8493x, `Boost-SasPoint5 coherent` 0.5436x — identical inherent static `p=1.0` limitation shared by `v43_static`) and minor ~1% noise on `SW2D`/`SRAD-Stage2`. On the 4 OOD kernels where `O=2.0` actually altered codegen (`MapAiry`, `SasPoint5`, `vLLM`, `SW2D`), `v5_main` matches or outperforms `v43_static` across the board (`vLLM` +0.9%, `MapAiry` +0.3%, `SasPoint5 mix` +0.6%, `SW2D 512` +1.5%), independently validating fixed `O = 2.0`.
+#### `SRAD-Stage2` Variance Diagnosis
+- **Observed variance:** Across the 19 rounds, `Base_c` spans `125.9–213.3 µs` (`med=188.16 µs`, `stdev=24.13 µs`) and `v5_main`/`v43_static` spans `132.2–217.1 µs` (`med=191.84 µs`, `stdev=25.86 µs`), yielding `0.9808x [NOISE]` vs `Base_c` (`v5/v43 = 1.0000x` via `.hsaco` dedup).
+- **Root cause (GPU dynamic DPM clock scaling, NOT run order or warmup):**
+  - *Run order ruled out:* when `Base_c` runs first (even rounds, `n=10`), median ratio is `0.9799x`; when `v5_main` runs first (odd rounds, `n=9`), median ratio is `0.9808x`.
+  - *Cache/warmup ruled out:* raising warmup from `0 → 3 → 30` consecutive launches inside `bench_hip` leaves `stdev` unchanged (`17.45 → 16.21 → 16.12 µs`, still oscillating `149.1–201.4 µs` even after 30 warmups).
+  - *Clock scaling:* `rocm-smi --showclocks` reports idle `mclk = 350 MHz` / `sclk = 808 MHz`; each `bench_hip` invocation is only ~5–6 ms total, so dynamic `mclk`/`sclk` DPM ramp-up oscillates across runs on this short memory-bandwidth-bound kernel. In an earlier un-deduplicated 3-batch run, sampling the identical `.hsaco` twice happened to catch different DPM states (`218.7 µs` vs `162.7 µs`), creating a spurious `1.34x` artifact that disappears under the 19-round deduplicated protocol.
+
+#### Slower OOD Workloads vs `Base_c` & Actual Branch Divergence Ratios
+The prebuilt `bench_hip` runner does not instrument hardware per-branch dynamic divergence counters; however, because all inputs are deterministically generated (`n = 65,539`, `1,025` wave64s), the exact wave64 branch-divergence ratios are determined analytically from the input distributions:
+
+| Workload | `v43_static` / `v5_main` vs `Base_c` | Actual Wave64 Branch Divergence on Input | Explanation |
+|---|---:|---|---|
+| `Boost-Landau (65K coherent)` | `0.8295x (S)` / `0.8295x (S)` | **0 / 1,025 waves (`0.0%`)** diverge on any branch | Input assigns `vals[i] = anchors[(i // 256) % 16]`: every 256-thread block (4 wave64s) receives the identical scalar value. `Base_c` skips untaken arms via `s_cbranch_execz`; static `p = 1.0` merging pays unconditional merge/select cost. |
+| `Boost-SasPoint5 (65K coherent)` | `0.5400x (S)` / `0.5436x (S)` | **0 / 1,025 waves (`0.0%`)** diverge on any branch | Input assigns `vals[i] = anchors[(i // 256) % 22]`: every 256-thread block receives the identical scalar value (`0%` divergence across all 22 intervals). |
+| `Boost-SasPoint5 (65K unif01)` | `0.8552x (S)` / `0.8493x (S)` | **0% on sign (`x < 0`) & outer (`|x| >= 1`) branches** (18 of 22 intervals dead); ~100% only within the 4 sub-intervals of `[0, 1)` | Uniform random `x ∈ [0, 1)` never enters `x < 0` or `|x| >= 1`. Static `p = 1.0` merges across dead intervals that `Base_c` skips for free via `s_cbranch_execz`. |
+
+On all 4 OOD kernels where fixed `O = 2.0` produced distinct `.hsaco` binaries (`MapAiry`, `SasPoint5`, `vLLM`, `SW2D`), `v5_main` achieves **`1.0038x`** geomean over `v43_static` (`4 FASTER / 2 NOISE / 2 SLOWER`), independently validating fixed `O = 2.0`.
