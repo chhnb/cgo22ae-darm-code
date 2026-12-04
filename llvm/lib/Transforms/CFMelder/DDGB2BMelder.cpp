@@ -115,10 +115,8 @@ void B2BCostBreakdown::print(raw_ostream &OS) const {
      << " (1-way=" << NumBranch1Way << ", 2-way=" << NumBranch2Way << ")\n";
   OS << "    SpecCost        : -" << format("%.2f", SpecCost)
      << " (specL=" << NumSpecL << ", specR=" << NumSpecR << ")\n";
-  OS << "    RegPressureCost : -" << format("%.2f", RegPressureCost)
-     << " (VGPR: liveIn=" << LiveAcrossVGPR << " + local " << PeakVGPROrig
-     << " -> " << PeakVGPRNew << ", waves/SIMD: " << WavesOrig << " -> "
-     << WavesNew << ")\n";
+  OS << "    LocalVGPR       : " << PeakVGPROrig << " -> " << PeakVGPRNew
+     << "\n";
   OS << "    MergedPairs     : " << NumMerged << "\n";
   OS << "    => TotalNetGain : " << format("%.2f", getNetGain())
      << " (threshold=" << format("%.2f", getDARMCostModel().MinNetGainThreshold) << ")\n";
@@ -378,231 +376,6 @@ DDGB2BMelder::DDGB2BMelder(const TargetTransformInfo *TTI,
                            const GPUDivergenceAnalysis *GPUDA, AAResults *AA,
                            const DominatorTree *DT, const LoopInfo *LI)
     : TTI(TTI), GPUDA(GPUDA), AA(AA), DT(DT), LI(LI) {}
-
-GPUOccupancyProfile DDGB2BMelder::getOccupancyProfile(const Function *F) {
-  GPUOccupancyProfile P; // Default: AMD GCN / gfx906 (256 VGPRs, gran=4, 10w)
-  if (!F || !F->getParent())
-    return P;
-
-  Triple TT(F->getParent()->getTargetTriple());
-  StringRef CPU = F->getFnAttribute("target-cpu").getValueAsString();
-  StringRef Feats = F->getFnAttribute("target-features").getValueAsString();
-
-  if (TT.isNVPTX()) {
-    // NVIDIA SM_70 / SM_80 / SM_90: 65536 32-bit regs/SM across 4 warp
-    // schedulers -> 512 warp-regs/scheduler, 8-reg/thread granularity, max 16
-    // warps/scheduler (12 on sm_75/sm_86/sm_89).
-    P.RegsPerSIMD = 512;
-    P.Granularity = 8;
-    P.MaxRegsPerThread = 255;
-    P.MaxWavesPerSIMD =
-        (CPU.startswith("sm_75") || CPU.startswith("sm_86") ||
-         CPU.startswith("sm_89"))
-            ? 12
-            : 16;
-    P.HighPressureFloor = 200;
-    P.ArchName = "nvptx";
-    return P;
-  }
-
-  if (TT.isAMDGPU() || !CPU.empty()) {
-    // AMD CDNA2 / CDNA3 (MI200 gfx90a, MI300 gfx940/941/942):
-    // 512 unified VGPRs/SIMD, 8-VGPR granularity, max 8 waves/SIMD.
-    if (CPU.startswith("gfx90a") || CPU.startswith("gfx94")) {
-      P.RegsPerSIMD = 512;
-      P.Granularity = 8;
-      P.MaxRegsPerThread = 256;
-      P.MaxWavesPerSIMD = 8;
-      P.HighPressureFloor = 200;
-      P.ArchName = "amdgpu-cdna2+";
-      return P;
-    }
-    // AMD CDNA1 (MI100 gfx908): 256 ArchVGPRs/SIMD, 4-VGPR granularity, max 8w.
-    if (CPU.startswith("gfx908")) {
-      P.RegsPerSIMD = 256;
-      P.Granularity = 4;
-      P.MaxRegsPerThread = 256;
-      P.MaxWavesPerSIMD = 8;
-      P.HighPressureFloor = 100;
-      P.ArchName = "amdgpu-cdna1";
-      return P;
-    }
-    // AMD RDNA3 (gfx11xx): 1536 VGPRs/SIMD32 (Wave32, gran=12) or 768 (Wave64,
-    // gran=6), max 16 waves/SIMD.
-    if (CPU.startswith("gfx11")) {
-      bool Wave64 = Feats.contains("+wavefrontsize64");
-      P.RegsPerSIMD = Wave64 ? 768 : 1536;
-      P.Granularity = Wave64 ? 6 : 12;
-      P.MaxRegsPerThread = 256;
-      P.MaxWavesPerSIMD = 16;
-      P.HighPressureFloor = 200;
-      P.ArchName = Wave64 ? "amdgpu-rdna3-w64" : "amdgpu-rdna3-w32";
-      return P;
-    }
-    // AMD RDNA1 / RDNA2 (gfx10xx): 1024 VGPRs/SIMD32 (Wave32, gran=8) or 512
-    // (Wave64, gran=4), max 16 waves/SIMD (20 on gfx101x).
-    if (CPU.startswith("gfx10")) {
-      bool Wave64 = Feats.contains("+wavefrontsize64");
-      P.RegsPerSIMD = Wave64 ? 512 : 1024;
-      P.Granularity = Wave64 ? 4 : 8;
-      P.MaxRegsPerThread = 256;
-      P.MaxWavesPerSIMD = CPU.startswith("gfx101") ? 20 : 16;
-      P.HighPressureFloor = 200;
-      P.ArchName = Wave64 ? "amdgpu-rdna2-w64" : "amdgpu-rdna2-w32";
-      return P;
-    }
-  }
-  return P;
-}
-
-unsigned DDGB2BMelder::estimateWavesPerSIMD(int VGPRs, const Function *F) {
-  GPUOccupancyProfile P = getOccupancyProfile(F);
-  if (VGPRs <= 0)
-    return P.MaxWavesPerSIMD;
-  unsigned Gran = std::max(1u, P.Granularity);
-  unsigned Alloc =
-      ((static_cast<unsigned>(VGPRs) + Gran - 1) / Gran) * Gran;
-  if (Alloc > P.MaxRegsPerThread || Alloc > P.RegsPerSIMD)
-    return 1;
-  return std::min(P.MaxWavesPerSIMD, std::max(1u, P.RegsPerSIMD / Alloc));
-}
-
-int DDGB2BMelder::estimateLiveAcrossVGPR(BasicBlock *DivergentBB,
-                                         BasicBlock *LeftBB,
-                                         BasicBlock *RightBB,
-                                         const DominatorTree *DT,
-                                         const GPUDivergenceAnalysis *GPUDA,
-                                         const LoopInfo *LI) {
-  if (!DivergentBB || !DT)
-    return 0;
-  Function *F = DivergentBB->getParent();
-  if (!F)
-    return 0;
-  const DataLayout &DL = F->getParent()->getDataLayout();
-  const Loop *DivLoop = LI ? LI->getLoopFor(DivergentBB) : nullptr;
-
-  int LiveThrough = 0;
-  int LiveInArmsOnly = 0;
-
-  // Walk the dominator chain from DivergentBB up to EntryBB (O(DomDepth)).
-  for (DomTreeNode *Node = DT->getNode(DivergentBB); Node;
-       Node = Node->getIDom()) {
-    BasicBlock *BB = Node->getBlock();
-    if (!BB || BB == LeftBB || BB == RightBB)
-      continue;
-    bool DefOutsideDivLoop = DivLoop && !DivLoop->contains(BB);
-    for (Instruction &I : *BB) {
-      if (I.isTerminator() || I.getType()->isVoidTy())
-        continue;
-      // Zero-cost SSA casts and address-calculation GEPs (which fold into
-      // VMEM/LDS offsets or rematerialize cheaply on AMDGPU) do not occupy
-      // distinct persistent physical VGPRs across branches.
-      if (isa<BitCastInst>(&I) || isa<AddrSpaceCastInst>(&I) ||
-          isa<PtrToIntInst>(&I) || isa<IntToPtrInst>(&I) ||
-          isa<GetElementPtrInst>(&I))
-        continue;
-      int Slots = getVGPRSlots(I.getType(), DL);
-      if (Slots <= 0)
-        continue;
-      if (GPUDA && GPUDA->isUniform(I))
-        continue;
-
-      bool UsedOutside = false;
-      bool UsedInArms = false;
-      for (const User *U : I.users()) {
-        auto *UI = dyn_cast<Instruction>(U);
-        if (!UI)
-          continue;
-        const BasicBlock *UseBB = UI->getParent();
-        // A loop-invariant value used anywhere inside DivLoop remains live
-        // across every block of DivLoop (needed on subsequent iterations).
-        if (DefOutsideDivLoop && DivLoop->contains(UseBB)) {
-          UsedOutside = true;
-          break;
-        }
-        if (UseBB == LeftBB || UseBB == RightBB) {
-          UsedInArms = true;
-          continue;
-        }
-        if (UseBB == DivergentBB)
-          continue;
-        if (auto *PN = dyn_cast<PHINode>(UI)) {
-          for (unsigned K = 0; K < PN->getNumIncomingValues(); ++K) {
-            if (PN->getIncomingValue(K) == &I) {
-              const BasicBlock *IncBB = PN->getIncomingBlock(K);
-              if (IncBB == LeftBB || IncBB == RightBB) {
-                UsedInArms = true;
-              } else if (IncBB != DivergentBB &&
-                         !DT->dominates(IncBB, DivergentBB)) {
-                UsedOutside = true;
-              }
-            }
-          }
-          continue;
-        }
-        if (!DT->dominates(UseBB, DivergentBB))
-          UsedOutside = true;
-      }
-
-      if (UsedOutside)
-        LiveThrough += Slots;
-      else if (UsedInArms)
-        LiveInArmsOnly += Slots;
-    }
-  }
-
-  // Values used after the merge remain live throughout LeftBB/RightBB;
-  // values consumed inside the arms contribute ~half their slots on average.
-  return LiveThrough + (LiveInArmsOnly / 2);
-}
-
-int DDGB2BMelder::estimateHotLoopPeakVGPR(Function &F, const DominatorTree *DT,
-                                          const LoopInfo *LI,
-                                          const GPUDivergenceAnalysis *GPUDA) {
-  if (!DT || !LI || LI->empty())
-    return 0;
-  const DataLayout &DL = F.getParent()->getDataLayout();
-  int MaxLoopVGPR = 0;
-  for (BasicBlock &BB : F) {
-    if (LI->getLoopDepth(&BB) == 0)
-      continue;
-    int LiveIn = estimateLiveAcrossVGPR(&BB, nullptr, nullptr, DT, GPUDA, LI);
-    int LocalDefs = 0;
-    for (Instruction &I : BB) {
-      if (I.isTerminator() || I.getType()->isVoidTy())
-        continue;
-      if (GPUDA && GPUDA->isUniform(I))
-        continue;
-      LocalDefs += getVGPRSlots(I.getType(), DL);
-    }
-    // Conservative estimate of peak concurrent VGPRs in loop block
-    int Est = LiveIn + std::min(LocalDefs, 16);
-    MaxLoopVGPR = std::max(MaxLoopVGPR, Est);
-  }
-  return MaxLoopVGPR;
-}
-
-int DDGB2BMelder::getCachedHotLoopPeakVGPR(Function &F) const {
-  if (CachedHotLoopFunc == &F && CachedHotLoopPeakVGPR >= 0)
-    return CachedHotLoopPeakVGPR;
-  CachedHotLoopFunc = &F;
-  CachedHotLoopPeakVGPR = estimateHotLoopPeakVGPR(F, DT, LI, GPUDA);
-  return CachedHotLoopPeakVGPR;
-}
-
-bool DDGB2BMelder::isColdPathInHotLoopKernel(BasicBlock *BB,
-                                             const LoopInfo *LI) {
-  if (!BB || !LI || LI->empty())
-    return false;
-  return LI->getLoopDepth(BB) == 0;
-}
-
-bool DDGB2BMelder::shouldProtectColdPathOccupancy(
-    BasicBlock *, int, int, const DominatorTree *, const LoopInfo *,
-    const GPUDivergenceAnalysis *, int *) {
-  // Removed in U1b after 8-gate ablation (0/33 IR diffs on removal).
-  return false;
-}
 
 int DDGB2BMelder::getVGPRSlots(Type *Ty, const DataLayout &DL) {
   if (!Ty || Ty->isVoidTy() || Ty->isLabelTy() || Ty->isMetadataTy() ||
@@ -2642,13 +2415,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       Cost.SplitCostDelta = NewSplitCost;
     }
 
-    // U1b: All continuous register-pressure terms and occupancy-drop penalties
-    // removed (within-block Spearman rho(dReg, dVGPR) = +0.0253, p = 0.665
-    // across 294 U0 variants; 0/65 blocks with overlapping reg & real VGPR
-    // variation; all 8 register/speculation gates deleted after 33-config
-    // ablation).
     Cost.PeakVGPRNew = PeakVGPRNew;
-    Cost.RegPressureCost = 0.0;
     return Cost;
   };
 
@@ -2930,7 +2697,6 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
            << " spec=" << format("%.4f", Plan.Cost.SpecCost)
            << " guarded_spec_save=" << format("%.4f", Plan.Cost.GuardedSpecSaving)
            << " n_merged=" << format("%.2f", Plan.Cost.NMergedCount)
-           << " reg=" << format("%.4f", Plan.Cost.RegPressureCost)
            << " exit_const=" << format("%.4f", DirectPlanPtr->ExitConst)
            << " unm_exit_sel=" << format("%.4f", DirectPlanPtr->UnmodeledExitSel)
            << " net=" << format("%.4f", Plan.Cost.getNetGain())
@@ -3340,7 +3106,7 @@ bool DDGB2BMelder::emitCanonicalDiamond(const B2BPlan &Plan) {
   // Erase old diamond branch blocks
   LeftBB->eraseFromParent();
   RightBB->eraseFromParent();
-  invalidateCaches();
+  // Drop stale cache entries before returning.
 
   // If Cond was an `xor i1 %c, true` that became dead after unwrapping in
   // createCleanSelect / createCleanCondBranch, erase it cleanly.
@@ -3650,7 +3416,7 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
 
   EndBuilder.CreateBr(JoinBB);
   OutExitBB = CurBB;
-  invalidateCaches();
+  // Drop stale cache entries before returning.
   return true;
 }
 
@@ -3882,7 +3648,6 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
       PostOrderBBs.push_back(BB);
 
     SmallPtrSet<BasicBlock *, 16> ErasedBBs;
-    int RoundHotPeak = -1;
 
     for (BasicBlock *H : PostOrderBBs) {
       if (ErasedBBs.count(H))
@@ -4016,16 +3781,6 @@ bool DDGB2BMelder::flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
       double NetGain = CM.evaluate(FlatTerms);
       if (!CM.isProfitableGain(NetGain))
         continue;
-
-      // Protect hot-loop occupancy from cold prologue/epilogue VGPR inflation.
-      int FlatExtraVGPR = static_cast<int>(NumSelects + std::min(InstsT, InstsF));
-      if (shouldProtectColdPathOccupancy(H, FlatExtraVGPR, 0, &DT, &LI,
-                                         GPUDA.get(), &RoundHotPeak)) {
-        INFO << "DDG-B2B skipping cold-path pure-diamond flatten at BB ";
-        H->printAsOperand(errs(), false);
-        errs() << " to protect hot-loop occupancy\n";
-        continue;
-      }
 
       INFO << "DDG-B2B pure-diamond flatten at BB ";
       H->printAsOperand(errs(), false);

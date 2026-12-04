@@ -848,7 +848,7 @@ static BasicBlock *emitBalancedMonotonicDispatch(
 static bool meldMultiWayPattern(
     MultiWayPattern &Pat, DDGB2BMelder &Melder, const DominatorTree &DT,
     const LoopInfo &LI, const TargetTransformInfo &TTI,
-    const GPUDivergenceAnalysis *GPUDA, bool ForceMerging, int *CachedHotPeak,
+    const GPUDivergenceAnalysis *GPUDA, bool ForceMerging,
     SmallPtrSetImpl<BasicBlock *> &ErasedOut,
     DARMProfileInfo *Profile = nullptr, bool SandboxMode = false,
     const SmallVectorImpl<std::pair<unsigned, unsigned>> *ReplayPairs = nullptr,
@@ -871,34 +871,6 @@ static bool meldMultiWayPattern(
   unsigned N = Pat.Arms.size();
   Function *F = Pat.EntryBB->getParent();
   LLVMContext &Ctx = F->getContext();
-
-  // Protect hot-loop occupancy from cold-prologue multi-way dispatch hoisting.
-  // Per-pair arm merging is already guarded by DDGB2BMelder::planBlockPair's
-  // exact live-range occupancy model (PeakVGPRNew vs PeakVGPROrig). Here we
-  // only need to check the non-i1 divergent VGPRs introduced by hoisting
-  // multi-block ladder dispatch computations (DispatchBBs[1..]) into EntryBB;
-  // a single-block SwitchInst (DispatchBBs.size() == 1) hoists 0 VGPRs.
-  if (!ForceMerging && Pat.DispatchBBs.size() > 1 &&
-      DDGB2BMelder::isColdPathInHotLoopKernel(Pat.EntryBB, &LI)) {
-    const DataLayout &DL = F->getParent()->getDataLayout();
-    int EstHoistVGPR = 0;
-    for (unsigned D = 1; D < Pat.DispatchBBs.size(); ++D) {
-      for (const Instruction &Inst : *Pat.DispatchBBs[D]) {
-        if (Inst.isTerminator() || Inst.getType()->isVoidTy())
-          continue;
-        if (GPUDA && GPUDA->isUniform(Inst))
-          continue;
-        EstHoistVGPR += DDGB2BMelder::getVGPRSlots(Inst.getType(), DL);
-      }
-    }
-    if (EstHoistVGPR > 0 &&
-        DDGB2BMelder::shouldProtectColdPathOccupancy(
-            Pat.EntryBB, EstHoistVGPR, 0, &DT, &LI, GPUDA, CachedHotPeak)) {
-      INFO << "MultiWayMelder: skipping cold-path pattern at %"
-           << Pat.EntryBB->getName() << " to protect hot-loop occupancy\n";
-      return false;
-    }
-  }
 
   const DARMCostModel &CM = getDARMCostModel();
   const bool HasProf = (Profile && Profile->hasProfile());
@@ -1344,9 +1316,8 @@ static bool meldMultiWayPattern(
       TmpMelder.setProfile(&TmpProfile);
 
     SmallPtrSet<BasicBlock *, 32> TmpErased;
-    int TmpHotPeak = CachedHotPeak ? *CachedHotPeak : -1;
     meldMultiWayPattern(TmpPat, TmpMelder, TmpDT, TmpLI, TTI, nullptr,
-                        ForceMerging, &TmpHotPeak, TmpErased,
+                        ForceMerging, TmpErased,
                         TmpProfile.hasProfile() ? &TmpProfile : nullptr,
                         /*SandboxMode=*/true, /*ReplayPairs=*/nullptr,
                         &PlannedBestEval, &PlannedWinPairs,
@@ -1501,9 +1472,6 @@ static bool meldMultiWayPattern(
       DDGB2BMelder::sanitizeSpeculatedInst(Inst);
     }
   }
-  if (Pat.DispatchBBs.size() > 1)
-    Melder.invalidateCaches();
-
   // Track every predicate instruction we synthesize in EntryBB so any unused
   // ones (e.g., mw.not unwrapped by createCleanSelect/createCleanCondBranch)
   // are cleanly erased at the end.
@@ -2024,7 +1992,6 @@ static bool meldMultiWayPattern(
     for (BasicBlock *OldBB : B.RegionBlocks)
       BlocksToEraseLater.push_back(OldBB);
 
-    Melder.invalidateCaches();
 
     OutC = Cluster();
     OutC.EntryBB = NewEntries.front();
@@ -2947,7 +2914,6 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
 
     DDGB2BMelder Melder(&TTI, GPUDA.get(), AA, &DT, &LI);
     Melder.setProfile(Profile);
-    int RoundHotPeak = -1;
 
     // Collect post-order snapshot so inner multi-way patterns fold before outer.
     // Batch all mutually-disjoint patterns within a single wave before
@@ -3015,7 +2981,7 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
       VisitedEntries.insert(BB);
       SmallPtrSet<BasicBlock *, 32> ErasedBBs;
       if (meldMultiWayPattern(Pat, Melder, DT, LI, TTI, GPUDA.get(),
-                              ForceMerging, &RoundHotPeak, ErasedBBs, Profile)) {
+                              ForceMerging, ErasedBBs, Profile)) {
         for (BasicBlock *TB : PatFootprint)
           WaveTouchedBBs.insert(TB);
         for (BasicBlock *Dead : ErasedBBs) {
@@ -4393,11 +4359,10 @@ bool MultiWayMelder::evaluateGreedyFallbackAt(
   if (!recognizeSwitch(BB, PDT, Pat) && !recognizeLadder(BB, PDT, Pat))
     return false;
   SmallPtrSet<BasicBlock *, 32> UnusedErased;
-  int CachedHotPeak = -1;
   double BestEval = 0.0;
   SmallVector<std::pair<unsigned, unsigned>, 16> WinPairs;
   bool OK = meldMultiWayPattern(
-      Pat, Melder, DT, LI, TTI, GPUDA, ForceMerging, &CachedHotPeak,
+      Pat, Melder, DT, LI, TTI, GPUDA, ForceMerging,
       UnusedErased, Profile, /*SandboxMode=*/false, /*ReplayPairs=*/nullptr,
       &BestEval, &WinPairs, /*PlanOnly=*/true, /*SilentLog=*/true, HashFn);
   if (!OK)
@@ -4428,11 +4393,10 @@ bool MultiWayMelder::applyGreedyFallbackAt(
   if (!recognizeSwitch(BB, PDT, Pat) && !recognizeLadder(BB, PDT, Pat))
     return false;
   SmallPtrSet<BasicBlock *, 32> ErasedBBs;
-  int CachedHotPeak = -1;
   const SmallVectorImpl<std::pair<unsigned, unsigned>> *UseReplay =
       (ReplayPairs && !ReplayPairs->empty()) ? ReplayPairs : nullptr;
   bool Changed = meldMultiWayPattern(
-      Pat, Melder, DT, LI, TTI, GPUDA, ForceMerging, &CachedHotPeak, ErasedBBs,
+      Pat, Melder, DT, LI, TTI, GPUDA, ForceMerging, ErasedBBs,
       Profile, /*SandboxMode=*/false, UseReplay, nullptr, nullptr,
       /*PlanOnly=*/false, /*SilentLog=*/IsSandbox, HashFn);
   if (Changed) {

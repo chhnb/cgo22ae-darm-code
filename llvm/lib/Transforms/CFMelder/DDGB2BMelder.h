@@ -36,12 +36,8 @@ struct B2BCostBreakdown {
   double SelectCost = 0.0;      // Cost of v_cndmask / select instructions added
   double SplitCostDelta = 0.0;  // Net CFG split cost vs original 1x 2-way split
   double SpecCost = 0.0;        // Resource cost of speculated pure I-G insts
-  double RegPressureCost = 0.0; // Penalty for peak VGPR live-range + occupancy drop
-  int LiveAcrossVGPR = 0;       // Function-wide divergent VGPRs live across merge
   int PeakVGPROrig = 0;         // Block-local peak VGPR before merge
   int PeakVGPRNew = 0;          // Block-local peak VGPR after merge
-  unsigned WavesOrig = 10;      // Estimated AMDGPU waves/SIMD before merge
-  unsigned WavesNew = 10;       // Estimated AMDGPU waves/SIMD after merge
   unsigned NumMerged = 0;
   unsigned NumSpecL = 0;
   unsigned NumSpecR = 0;
@@ -117,59 +113,12 @@ struct B2BPlan {
 };
 
 /// DDG-based Basic-Block-to-Basic-Block melder tailored for AMDGPU / ROCm.
-/// Target-specific GPU SIMD register-file and occupancy profile.
-/// Automatically derived from Module TargetTriple + Function target-cpu /
-/// target-features (supports AMD GCN, CDNA1/2/3, RDNA1/2/3, and NVIDIA NVPTX).
-struct GPUOccupancyProfile {
-  unsigned RegsPerSIMD = 256;       // Vector regs per SIMD / warp scheduler
-  unsigned Granularity = 4;         // Register allocation granularity
-  unsigned MaxRegsPerThread = 256;  // Max architectural regs/thread before spill
-  unsigned MaxWavesPerSIMD = 10;    // Hardware max waves/warps per SIMD
-  unsigned HighPressureFloor = 100; // Steep incremental penalty floor
-  const char *ArchName = "amdgpu-gcn";
-};
-
 class DDGB2BMelder {
 public:
   DDGB2BMelder(const TargetTransformInfo *TTI,
                const GPUDivergenceAnalysis *GPUDA, AAResults *AA,
                const DominatorTree *DT = nullptr,
                const LoopInfo *LI = nullptr);
-
-  /// Infer the GPU SIMD register-file & occupancy profile from F's target
-  /// triple, target-cpu, and target-features (defaults to GCN/gfx906 if absent).
-  static GPUOccupancyProfile getOccupancyProfile(const Function *F);
-
-  /// Target-aware GPU occupancy tier function: achievable waves/warps per SIMD
-  /// for a given per-thread vector register count.
-  static unsigned estimateWavesPerSIMD(int VGPRs, const Function *F = nullptr);
-
-  /// Estimate divergent 32-bit VGPR slots live across DivergentBB (defined
-  /// dominating DivergentBB and still needed after or inside the merge).
-  static int estimateLiveAcrossVGPR(BasicBlock *DivergentBB, BasicBlock *LeftBB,
-                                    BasicBlock *RightBB,
-                                    const DominatorTree *DT,
-                                    const GPUDivergenceAnalysis *GPUDA,
-                                    const LoopInfo *LI = nullptr);
-
-  /// Estimate peak divergent VGPR usage across all hot-loop blocks in F.
-  static int estimateHotLoopPeakVGPR(Function &F, const DominatorTree *DT,
-                                     const LoopInfo *LI,
-                                     const GPUDivergenceAnalysis *GPUDA);
-
-  /// Returns true if F contains at least one loop and BB is outside all loops
-  /// (cold prologue/epilogue whose VGPR inflation would hurt hot-loop occupancy).
-  static bool isColdPathInHotLoopKernel(BasicBlock *BB, const LoopInfo *LI);
-
-  /// Returns true if transforming a cold (LoopDepth==0) block BB in a hot-loop
-  /// kernel with an estimated VGPR increase would risk lowering the kernel's
-  /// occupancy below the hot loop's occupancy tier.
-  /// If CachedHotPeak is non-null, reuses/populates *CachedHotPeak (>= 0) to
-  /// avoid recomputing function-wide hot-loop VGPR peak on every candidate.
-  static bool shouldProtectColdPathOccupancy(
-      BasicBlock *BB, int LocalPeakNew, int LocalPeakOrig,
-      const DominatorTree *DT, const LoopInfo *LI,
-      const GPUDivergenceAnalysis *GPUDA, int *CachedHotPeak = nullptr);
 
   /// Strict GPU-safe instruction compatibility check (GEP struct indices,
   /// address spaces, intrinsic immarg, convergent ops, etc.).
@@ -264,20 +213,12 @@ public:
   /// can stay in the shared block (speculated) instead of splitting CFG.
   bool shouldSpeculateUnmatched(Instruction *I) const;
 
-  /// Invalidate cached VGPR estimates after IR mutation.
-  void invalidateCaches() {
-    CachedLiveAcrossBB.clear();
-    CachedHotLoopPeakVGPR = -1;
-    CachedHotLoopFunc = nullptr;
-  }
-
   /// Register a freshly synthesized divergent block (e.g., created by
   /// MultiWayMelder between rounds) so stale GPUDivergenceAnalysis does not
   /// misclassify its new instructions as uniform.
   void markFreshDivergentBlock(const BasicBlock *BB) {
     if (BB) {
       FreshDivergentBBs.insert(BB);
-      invalidateCaches();
     }
   }
 
@@ -342,14 +283,7 @@ private:
   bool SilentDryRun = false;
   std::string HashFnNameOverride;
   SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;
-  using LiveAcrossKey =
-      std::pair<const BasicBlock *,
-                std::pair<const BasicBlock *, const BasicBlock *>>;
-  mutable DenseMap<LiveAcrossKey, int> CachedLiveAcrossBB;
-  mutable int CachedHotLoopPeakVGPR = -1;
-  mutable const Function *CachedHotLoopFunc = nullptr;
 
-  int getCachedHotLoopPeakVGPR(Function &F) const;
   bool canSafelySpeculate(const Instruction *I) const;
 };
 
