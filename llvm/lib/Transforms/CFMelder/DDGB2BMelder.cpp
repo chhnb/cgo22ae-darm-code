@@ -91,17 +91,6 @@ static cl::opt<unsigned> ILPMaxCands(
 
 } // namespace llvm
 
-static thread_local int64_t *ActiveFnILPBudget = nullptr;
-
-DDGB2BMelder::ScopedFnILPBudget::ScopedFnILPBudget()
-    : Used(0), Prev(ActiveFnILPBudget) {
-  ActiveFnILPBudget = &Used;
-}
-
-DDGB2BMelder::ScopedFnILPBudget::~ScopedFnILPBudget() {
-  ActiveFnILPBudget = Prev;
-}
-
 //===----------------------------------------------------------------------===//
 // Debug printing helpers
 //===----------------------------------------------------------------------===//
@@ -376,8 +365,9 @@ static int estimateSingleBBPeakVGPR(
 
 DDGB2BMelder::DDGB2BMelder(const TargetTransformInfo *TTI,
                            const GPUDivergenceAnalysis *GPUDA, AAResults *AA,
-                           const DominatorTree *DT, const LoopInfo *LI)
-    : TTI(TTI), GPUDA(GPUDA), AA(AA), DT(DT), LI(LI) {}
+                           const DominatorTree *DT, const LoopInfo *LI,
+                           DDGPassState *PassState)
+    : TTI(TTI), GPUDA(GPUDA), AA(AA), DT(DT), LI(LI), PassState(PassState) {}
 
 int DDGB2BMelder::getVGPRSlots(Type *Ty, const DataLayout &DL) {
   if (!Ty || Ty->isVoidTy() || Ty->isLabelTy() || Ty->isMetadataTy() ||
@@ -1125,17 +1115,19 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           "|" + std::to_string(static_cast<int64_t>(std::llround(NMerged * 100.0))) +
           "|" + std::to_string(ILPMaxLpIters.getValue()) + "|" +
           std::to_string(ILPMaxNodes.getValue());
-      static std::map<std::string, darm_stage1::FullILPResult> ILPCache;
       bool WasCached = false;
-      auto ItC = ILPCache.find(CacheKey);
       darm_stage1::FullILPResult ILPRes;
-      if (ItC != ILPCache.end()) {
-        ILPRes = ItC->second;
-        WasCached = true;
-      } else {
+      if (PassState) {
+        auto ItC = PassState->ILPCache.find(CacheKey);
+        if (ItC != PassState->ILPCache.end()) {
+          ILPRes = ItC->second;
+          WasCached = true;
+        }
+      }
+      if (!WasCached) {
         int64_t LocalFallbackUsed = 0;
         int64_t &FnUsed =
-            ActiveFnILPBudget ? *ActiveFnILPBudget : LocalFallbackUsed;
+            PassState ? PassState->FnILPLpItersUsed : LocalFallbackUsed;
         const int64_t FnCap = ILPFnMaxLpIters.getValue();
         if (FnCap > 0 && FnUsed >= FnCap) {
           ILPRes.Valid = false;
@@ -1170,7 +1162,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
             if (ILPRes.FallbackLag)
               ILPRes.Status = "FallbackLag(fn_budget)";
           }
-          ILPCache.emplace(CacheKey, ILPRes);
+          if (PassState)
+            PassState->ILPCache.emplace(CacheKey, ILPRes);
         }
       }
 

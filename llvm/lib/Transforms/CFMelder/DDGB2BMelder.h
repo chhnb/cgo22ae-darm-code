@@ -2,7 +2,10 @@
 #define LLVM_LIB_TRANSFORMS_DDG_B2B_MELDER_H
 
 #include "DARMCostModel.h"
+#include "FullILPSolver.h"
 #include "SeqAlignmentUtils.h"
+#include <map>
+#include <string>
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
@@ -111,13 +114,21 @@ struct B2BPlan {
   void print(raw_ostream &OS) const;
 };
 
+/// Per-runImpl mutable state (function-level ILP LP-iteration budget and
+/// structural ILP result cache), passed explicitly instead of static/TLS globals.
+struct DDGPassState {
+  int64_t FnILPLpItersUsed = 0;
+  std::map<std::string, darm_stage1::FullILPResult> ILPCache;
+};
+
 /// DDG-based Basic-Block-to-Basic-Block melder tailored for AMDGPU / ROCm.
 class DDGB2BMelder {
 public:
   DDGB2BMelder(const TargetTransformInfo *TTI,
                const GPUDivergenceAnalysis *GPUDA, AAResults *AA,
                const DominatorTree *DT = nullptr,
-               const LoopInfo *LI = nullptr);
+               const LoopInfo *LI = nullptr,
+               DDGPassState *PassState = nullptr);
 
   /// Strict GPU-safe instruction compatibility check (GEP struct indices,
   /// address spaces, intrinsic immarg, convergent ops, etc.).
@@ -255,15 +266,7 @@ public:
     HashFnNameOverride = OrigFnName.str();
   }
 
-  /// RAII per-runImpl local function ILP LP-iteration budget counter.
-  struct ScopedFnILPBudget {
-    int64_t Used = 0;
-    int64_t *Prev = nullptr;
-    ScopedFnILPBudget();
-    ~ScopedFnILPBudget();
-    ScopedFnILPBudget(const ScopedFnILPBudget &) = delete;
-    ScopedFnILPBudget &operator=(const ScopedFnILPBudget &) = delete;
-  };
+  DDGPassState *getPassState() const { return PassState; }
 
 private:
   const TargetTransformInfo *TTI;
@@ -271,6 +274,7 @@ private:
   AAResults *AA;
   const DominatorTree *DT;
   const LoopInfo *LI;
+  DDGPassState *PassState = nullptr;
   bool SilentDryRun = false;
   std::string HashFnNameOverride;
   SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;

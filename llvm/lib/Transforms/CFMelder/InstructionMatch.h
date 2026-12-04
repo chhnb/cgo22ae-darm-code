@@ -12,7 +12,7 @@ namespace llvm {
 
 class InstructionMatch {
 private:
-  static bool IdenticalTypesOnly;
+  static constexpr bool IdenticalTypesOnly = true;
   static bool matchInstructions(Instruction *I1, Instruction *I2);
 
 public:

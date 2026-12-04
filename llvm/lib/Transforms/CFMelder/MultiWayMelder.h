@@ -83,7 +83,8 @@ public:
   /// Run multi-way melding across function F (post-loop sweep / standalone).
   static bool run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                   LoopInfo &LI, const TargetTransformInfo &TTI,
-                  AAResults *AA, bool ForceMerging = false);
+                  AAResults *AA, bool ForceMerging = false,
+                  DDGPassState *PassState = nullptr);
 
   /// Fast read-only structural check for whether BB is the entry of a
   /// multi-way switch, maximal else-if ladder, or opaque-tail else-if pair.
@@ -119,7 +120,8 @@ public:
   static IntervalRowResult evaluateIntervalRowInSandbox(
       MultiWayPattern &SandboxPat, unsigned StartIdx, DominatorTree &DT,
       PostDominatorTree &PDT, LoopInfo &LI, const TargetTransformInfo &TTI,
-      AAResults *AA, StringRef OrigFnName = "");
+      AAResults *AA, StringRef OrigFnName = "",
+      DDGPassState *PassState = nullptr);
 
   /// Execute a chosen contiguous interval grouping plan Groups on Pat's
   /// function in place: runs left-to-right `⊕` merges for every group with
@@ -130,7 +132,8 @@ public:
       DominatorTree &DT, PostDominatorTree &PDT, LoopInfo &LI,
       const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
       AAResults *AA, bool ForceMerging,
-      bool IsSandbox = false, StringRef OrigFnName = "");
+      bool IsSandbox = false, StringRef OrigFnName = "",
+      DDGPassState *PassState = nullptr);
 
   /// Read-only evaluation of an opaque-tail else-if pair at BB (where the
   /// trailing dispatch block has non-hoistable loads/side effects).
@@ -140,7 +143,8 @@ public:
                                    const GPUDivergenceAnalysis *GPUDA,
                                    AAResults *AA, bool ForceMerging,
                                    double &OutGain,
-                                   StringRef OrigFnName = "");
+                                   StringRef OrigFnName = "",
+                                   DDGPassState *PassState = nullptr);
 
   /// Apply an opaque-tail else-if pair merge at BB.
   static bool applyOpaqueTailAt(BasicBlock *BB, DominatorTree &DT,
@@ -149,7 +153,8 @@ public:
                                 const GPUDivergenceAnalysis *GPUDA,
                                 AAResults *AA, bool ForceMerging,
                                 bool IsSandbox = false,
-                                StringRef OrigFnName = "");
+                                StringRef OrigFnName = "",
+                                DDGPassState *PassState = nullptr);
 
   /// Fallback greedy trajectory planner & applier for patterns with
   /// N > getMaxIntervalDPArms().
@@ -162,7 +167,8 @@ public:
                            double &OutGain,
                            SmallVectorImpl<std::pair<unsigned, unsigned>>
                                *OutWinPairs = nullptr,
-                           StringRef OrigFnName = "");
+                           StringRef OrigFnName = "",
+                           DDGPassState *PassState = nullptr);
 
   static bool
   applyGreedyFallbackAt(
@@ -171,7 +177,8 @@ public:
       AAResults *AA, bool ForceMerging,
       const SmallVectorImpl<std::pair<unsigned, unsigned>> *ReplayPairs =
           nullptr,
-      bool IsSandbox = false, StringRef OrigFnName = "");
+      bool IsSandbox = false, StringRef OrigFnName = "",
+      DDGPassState *PassState = nullptr);
 };
 
 } // namespace llvm

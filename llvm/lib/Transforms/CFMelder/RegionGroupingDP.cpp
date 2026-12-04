@@ -31,66 +31,6 @@ using namespace llvm;
 
 namespace {
 
-static void canonicalizePHIOrder(Function &F) {
-  DenseMap<const BasicBlock *, unsigned> BBOrder;
-  unsigned Idx = 0;
-  for (const BasicBlock &BB : F)
-    BBOrder[&BB] = Idx++;
-  for (BasicBlock &BB : F) {
-    for (PHINode &PN : BB.phis()) {
-      unsigned N = PN.getNumIncomingValues();
-      if (N < 2)
-        continue;
-      bool Sorted = true;
-      for (unsigned I = 1; I < N; ++I) {
-        if (BBOrder[PN.getIncomingBlock(I - 1)] >
-            BBOrder[PN.getIncomingBlock(I)]) {
-          Sorted = false;
-          break;
-        }
-      }
-      if (Sorted)
-        continue;
-      SmallVector<std::pair<BasicBlock *, Value *>, 8> Entries;
-      Entries.reserve(N);
-      for (unsigned I = 0; I < N; ++I)
-        Entries.push_back({PN.getIncomingBlock(I), PN.getIncomingValue(I)});
-      std::stable_sort(
-          Entries.begin(), Entries.end(),
-          [&](const std::pair<BasicBlock *, Value *> &A,
-              const std::pair<BasicBlock *, Value *> &B) {
-            return BBOrder[A.first] < BBOrder[B.first];
-          });
-      for (unsigned I = 0; I < N; ++I) {
-        PN.setIncomingBlock(I, Entries[I].first);
-        PN.setIncomingValue(I, Entries[I].second);
-      }
-    }
-  }
-}
-
-static bool simplifyFunctionLocal(Function &F,
-                                  const TargetTransformInfo &TTI) {
-  canonicalizePHIOrder(F);
-  bool Changed = false;
-  bool LocalChange = false;
-  do {
-    LocalChange = false;
-    for (BasicBlock &BB : F) {
-      if (simplifyCFG(&BB, TTI,
-                      SimplifyCFGOptions()
-                          .setSimplifyCondBranch(false)
-                          .sinkCommonInsts(false)
-                          .hoistCommonInsts(false))) {
-        LocalChange = true;
-        break;
-      }
-    }
-    Changed |= LocalChange;
-  } while (LocalChange);
-  return Changed;
-}
-
 struct MatchSig {
   bool ReqRep = false;
   unsigned NumMatches = 0;
@@ -142,7 +82,7 @@ static double evalTwoWayAt(
     AAResults *TAA, bool ForceMerging,
     bool SkipUniformBranch, bool IsSandbox, StringRef OrigFnName,
     bool &OutUseOpaqueTail, std::string &OutKind, MatchSig &OutRMSig,
-    RegionGroupingDPStats &Stats,
+    RegionGroupingDPStats &Stats, DDGPassState *PassState,
     const DenseMap<const BasicBlock *, const BasicBlock *> *InvMap = nullptr,
     double ReuseValB = -1.0, const MatchSig *ReuseSigB = nullptr,
     const std::string *ReuseKindB = nullptr, bool *OutReused = nullptr) {
@@ -160,7 +100,7 @@ static double evalTwoWayAt(
     double G = 0.0;
     if (MultiWayMelder::evaluateOpaqueTailAt(BB, TDT, TLI, TTI, TGPUDA, TAA,
                                              ForceMerging, G,
-                                             OrigFnName) &&
+                                             OrigFnName, PassState) &&
         G > 0.0) {
       GainOT = G;
     }
@@ -191,7 +131,7 @@ static double evalTwoWayAt(
         if (IsSandbox)
           Stats.Reevals++;
         Stats.OpCalls++;
-        RegionMelder RM(MA, &TTI, TGPUDA, TAA, &TLI);
+        RegionMelder RM(MA, &TTI, TGPUDA, TAA, &TLI, PassState);
         if (IsSandbox)
           RM.setSandboxDryRun(true, OrigFnName);
         for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
@@ -271,7 +211,7 @@ bool RegionGroupingDP::applyStep(
     const TargetTransformInfo &TTI, GPUDivergenceAnalysis *TGPUDA,
     AAResults *TAA, bool ForceMerging,
     bool SkipUniformBranch, bool NoSimplifyCFG, bool IsSandbox,
-    StringRef OrigFnName) {
+    StringRef OrigFnName, DDGPassState *PassState) {
   if (!MappedBB || MappedBB->getParent() != &TargetF)
     return false;
 
@@ -284,14 +224,14 @@ bool RegionGroupingDP::applyStep(
                                            /*AllowOverMaxArms=*/false)) {
       DidMerge = MultiWayMelder::applyIntervalGrouping(
           Pat, Step.Groups, TDT, TPDT, TLI, TTI, TGPUDA, TAA, ForceMerging,
-          IsSandbox, OrigFnName);
+          IsSandbox, OrigFnName, PassState);
     }
     break;
   }
   case TreeStepKind::OpaqueTail: {
     DidMerge = MultiWayMelder::applyOpaqueTailAt(
         MappedBB, TDT, TPDT, TLI, TTI, TGPUDA, TAA, ForceMerging,
-        IsSandbox, OrigFnName);
+        IsSandbox, OrigFnName, PassState);
     break;
   }
   case TreeStepKind::GreedyFallback: {
@@ -299,7 +239,7 @@ bool RegionGroupingDP::applyStep(
         Step.GreedyReplayPairs.empty() ? nullptr : &Step.GreedyReplayPairs;
     DidMerge = MultiWayMelder::applyGreedyFallbackAt(
         MappedBB, TDT, TPDT, TLI, TTI, TGPUDA, TAA, ForceMerging,
-        Replay, IsSandbox, OrigFnName);
+        Replay, IsSandbox, OrigFnName, PassState);
     break;
   }
   case TreeStepKind::TwoWay: {
@@ -319,7 +259,7 @@ bool RegionGroupingDP::applyStep(
     for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
       if (!TryDDGB2B && !MA.isRegionMatchProfitable(I))
         continue;
-      RegionMelder RM(MA, &TTI, TGPUDA, TAA, &TLI);
+      RegionMelder RM(MA, &TTI, TGPUDA, TAA, &TLI, PassState);
       if (IsSandbox)
         RM.setSandboxDryRun(true, OrigFnName);
       if (RM.merge(I)) {
@@ -334,7 +274,7 @@ bool RegionGroupingDP::applyStep(
 
   if (DidMerge) {
     if (!NoSimplifyCFG) {
-      if (simplifyFunctionLocal(TargetF, TTI)) {
+      if (Utils::simplifyFunction(TargetF, TTI)) {
         TDT.recalculate(TargetF);
         TPDT.recalculate(TargetF);
       }
@@ -399,7 +339,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
     const DenseMap<BasicBlock *, SmallVector<TreePlanStep, 16>> &NodeBestPlan,
     const SmallVectorImpl<BasicBlock *> &DirectChildren,
     const DenseMap<BasicBlock *, SmallVector<BasicBlock *, 4>> &AllChildren,
-    RegionGroupingDPStats &Stats) {
+    RegionGroupingDPStats &Stats, DDGPassState *PassState) {
   Stats.TotalNodes++;
   const DataLayout &DL = F.getParent()->getDataLayout();
   auto NodeT0 = std::chrono::steady_clock::now();
@@ -429,7 +369,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
       SmallVector<std::pair<unsigned, unsigned>, 16> WinPairs;
       if (MultiWayMelder::evaluateGreedyFallbackAt(
               NodeBB, DT, PDT, LI, TTI, GPUDA, AA, ForceMerging,
-              GreedyGain, &WinPairs, F.getName()) &&
+              GreedyGain, &WinPairs, F.getName(), PassState) &&
           GreedyGain > 0.0 && !WinPairs.empty()) {
         HasFlatSol = true;
         FlatGain = GreedyGain;
@@ -529,7 +469,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
             applyStep(*TmpF, *CS.second, TmpBB, TmpDT, TmpPDT, TmpLI, TTI,
                       TmpGPUDA.get(), &TmpAA,
                       ForceMerging, SkipUniformBranch, NoSimplifyCFG,
-                      /*IsSandbox=*/true, F.getName());
+                      /*IsSandbox=*/true, F.getName(), PassState);
           }
         }
 
@@ -548,7 +488,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
                 TmpPat.Arms.size() == N) {
               IntervalRowResult Row = MultiWayMelder::evaluateIntervalRowInSandbox(
                   TmpPat, StartI, TmpDT, TmpPDT, TmpLI, TTI, &TmpAA,
-                  F.getName());
+                  F.getName(), PassState);
               Stats.OpCalls += Row.NumOpCalls;
               LocalOpCalls += Row.NumOpCalls;
               double CumInner = 0.0;
@@ -743,7 +683,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
   double ValB = evalTwoWayAt(NodeBB, DT, PDT, LI, TTI, GPUDA, AA,
                              ForceMerging, SkipUniformBranch,
                              /*IsSandbox=*/false, F.getName(), UseOT_B, KindB,
-                             SigB, Stats);
+                             SigB, Stats, PassState);
 
   // [0..1] version = best (Option (c)): apply PlanA in 1 sandbox clone, then
   // re-evaluate NodeBB (with MatchSig reuse).
@@ -795,7 +735,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
       applyStep(*TmpF, *CS.second, TmpBB, TmpDT, TmpPDT, TmpLI, TTI,
                 TmpGPUDA.get(), &TmpAA, ForceMerging,
                 SkipUniformBranch, NoSimplifyCFG, /*IsSandbox=*/true,
-                F.getName());
+                F.getName(), PassState);
     }
 
     if (auto *TmpU =
@@ -815,7 +755,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
             TmpU, TmpDT, TmpPDT, TmpLI, TTI, TmpGPUDA.get(), &TmpAA,
             ForceMerging,
             SkipUniformBranch, /*IsSandbox=*/true, F.getName(), UseOT_C, KindC,
-            SigC, Stats, &InvBBMap, UseOT_B ? -1.0 : ValB,
+            SigC, Stats, PassState, &InvBBMap, UseOT_B ? -1.0 : ValB,
             UseOT_B ? nullptr : &SigB, &KindB, &ReusedMatch);
       }
     }

@@ -1131,7 +1131,8 @@ static bool meldMultiWayPattern(
     AAResults TmpAA(TmpTLI);
     TmpAA.addAAResult(TmpBAA);
 
-    DDGB2BMelder TmpMelder(&TTI, nullptr, &TmpAA, &TmpDT, &TmpLI);
+    DDGB2BMelder TmpMelder(&TTI, nullptr, &TmpAA, &TmpDT, &TmpLI,
+                           Melder.getPassState());
     StringRef HashFn = OrigFnName.empty() ? F->getName() : OrigFnName;
     TmpMelder.setSilentDryRun(true, HashFn);
 
@@ -2618,7 +2619,8 @@ static bool tryMeldOpaqueTailElseIfPair(
 
 bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                          LoopInfo &LI, const TargetTransformInfo &TTI,
-                         AAResults *AA, bool ForceMerging) {
+                         AAResults *AA, bool ForceMerging,
+                         DDGPassState *PassState) {
   if (MultiWayMode == MultiWayOrderMode::Off)
     return false;
 
@@ -2633,7 +2635,7 @@ bool MultiWayMelder::run(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     if (TTI.hasBranchDivergence())
       GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
 
-    DDGB2BMelder Melder(&TTI, GPUDA.get(), AA, &DT, &LI);
+    DDGB2BMelder Melder(&TTI, GPUDA.get(), AA, &DT, &LI, PassState);
 
     // Collect post-order snapshot so inner multi-way patterns fold before outer.
     // Batch all mutually-disjoint patterns within a single wave before
@@ -2888,7 +2890,7 @@ static bool mergeClusterPairUnified(
     const TargetTransformInfo &TTI, AAResults *AA,
     StringRef HashFn, bool IsSandbox,
     SmallVectorImpl<BasicBlock *> &BlocksToEraseLater, double &OutIntrinsicGain,
-    std::string &OutOpKind) {
+    std::string &OutOpKind, DDGPassState *PassState) {
   OutIntrinsicGain = -1e30;
   OutOpKind = "INFEASIBLE";
   if (Cur.IsStub && Next.IsStub)
@@ -2915,7 +2917,7 @@ static bool mergeClusterPairUnified(
 
   // Fast path: Block ⊕ Block via DDGB2BMelder (zero DT/PDT recompute).
   if (Cur.RegionBlocks.size() == 1 && Next.RegionBlocks.size() == 1) {
-    DDGB2BMelder Melder(&TTI, nullptr, AA, &DT, &LI);
+    DDGB2BMelder Melder(&TTI, nullptr, AA, &DT, &LI, PassState);
     if (IsSandbox)
       Melder.setSilentDryRun(true, HashFn);
 
@@ -3086,7 +3088,7 @@ static bool mergeClusterPairUnified(
     return false;
   }
 
-  RegionMelder RM(MA, &TTI, nullptr, AA, &LI);
+  RegionMelder RM(MA, &TTI, nullptr, AA, &LI, PassState);
   RM.setSandboxDryRun(/*S=*/true, HashFn);
   RM.setAllowNegativeGain(true);
 
@@ -3216,7 +3218,7 @@ void MultiWayMelder::computeIntervalDispatchTable(
 IntervalRowResult MultiWayMelder::evaluateIntervalRowInSandbox(
     MultiWayPattern &Pat, unsigned StartIdx, DominatorTree &DT,
     PostDominatorTree &PDT, LoopInfo &LI, const TargetTransformInfo &TTI,
-    AAResults *AA, StringRef OrigFnName) {
+    AAResults *AA, StringRef OrigFnName, DDGPassState *PassState) {
   IntervalRowResult Res;
   unsigned N = Pat.Arms.size();
   Res.CumOpGain.assign(N, -1e30);
@@ -3389,7 +3391,7 @@ IntervalRowResult MultiWayMelder::evaluateIntervalRowInSandbox(
     if (!mergeClusterPairUnified(Cur, Clusters[J], Pat.EntryBB, Pat.JoinBB,
                                  StepCond, OtherRoots, Pat, DT, PDT, LI,
                                  TTI, AA, HashFn, /*IsSandbox=*/true,
-                                 UnusedErase, StepGain, OpKind)) {
+                                 UnusedErase, StepGain, OpKind, PassState)) {
       break; // Infeasible (-inf) stops extending right from StartIdx
     }
     CumGain += StepGain;
@@ -3406,7 +3408,7 @@ bool MultiWayMelder::applyIntervalGrouping(
     DominatorTree &DT, PostDominatorTree &PDT, LoopInfo &LI,
     const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
     AAResults *AA, bool ForceMerging, bool IsSandbox,
-    StringRef OrigFnName) {
+    StringRef OrigFnName, DDGPassState *PassState) {
   (void)GPUDA;
   (void)ForceMerging;
   unsigned N = Pat.Arms.size();
@@ -3544,7 +3546,7 @@ bool MultiWayMelder::applyIntervalGrouping(
           bool OK = mergeClusterPairUnified(
               Cur, ArmClusters[J], Pat.EntryBB, Pat.JoinBB, Pref, OtherRoots,
               Pat, DT, PDT, LI, TTI, AA, HashFn, IsSandbox,
-              BlocksToEraseLater, StepGain, OpKind);
+              BlocksToEraseLater, StepGain, OpKind, PassState);
           if (!OK)
             return false;
         }
@@ -3669,7 +3671,7 @@ bool MultiWayMelder::applyIntervalGrouping(
         bool OK = mergeClusterPairUnified(
             Cur, ArmClusters[J], DispM, Pat.JoinBB, StepCond, OtherRoots,
             Pat, DT, PDT, LI, TTI, AA, HashFn, IsSandbox,
-            BlocksToEraseLater, StepGain, OpKind);
+            BlocksToEraseLater, StepGain, OpKind, PassState);
         if (!OK)
           return false;
       }
@@ -3770,11 +3772,11 @@ bool MultiWayMelder::evaluateOpaqueTailAt(
     BasicBlock *BB, const DominatorTree &DT, const LoopInfo &LI,
     const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
     AAResults *AA, bool ForceMerging, double &OutGain,
-    StringRef OrigFnName) {
+    StringRef OrigFnName, DDGPassState *PassState) {
   OutGain = 0.0;
   if (MultiWayMode == MultiWayOrderMode::Off || !BB)
     return false;
-  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI);
+  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI, PassState);
   StringRef HashFn =
       OrigFnName.empty() ? BB->getParent()->getName() : OrigFnName;
   Melder.setSilentDryRun(true, HashFn);
@@ -3789,11 +3791,11 @@ bool MultiWayMelder::applyOpaqueTailAt(
     BasicBlock *BB, DominatorTree &DT, PostDominatorTree &PDT, LoopInfo &LI,
     const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
     AAResults *AA, bool ForceMerging, bool IsSandbox,
-    StringRef OrigFnName) {
+    StringRef OrigFnName, DDGPassState *PassState) {
   if (MultiWayMode == MultiWayOrderMode::Off || !BB)
     return false;
   Function &F = *BB->getParent();
-  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI);
+  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI, PassState);
   StringRef HashFn = OrigFnName.empty() ? F.getName() : OrigFnName;
   if (IsSandbox)
     Melder.setSilentDryRun(true, HashFn);
@@ -3817,14 +3819,14 @@ bool MultiWayMelder::evaluateGreedyFallbackAt(
     const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
     AAResults *AA, bool ForceMerging, double &OutGain,
     SmallVectorImpl<std::pair<unsigned, unsigned>> *OutWinPairs,
-    StringRef OrigFnName) {
+    StringRef OrigFnName, DDGPassState *PassState) {
   OutGain = 0.0;
   if (OutWinPairs)
     OutWinPairs->clear();
   if (MultiWayMode == MultiWayOrderMode::Off || !BB)
     return false;
 
-  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI);
+  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI, PassState);
   StringRef HashFn = OrigFnName.empty() ? BB->getParent()->getName() : OrigFnName;
   Melder.setSilentDryRun(true, HashFn);
 
@@ -3851,12 +3853,12 @@ bool MultiWayMelder::applyGreedyFallbackAt(
     const TargetTransformInfo &TTI, const GPUDivergenceAnalysis *GPUDA,
     AAResults *AA, bool ForceMerging,
     const SmallVectorImpl<std::pair<unsigned, unsigned>> *ReplayPairs,
-    bool IsSandbox, StringRef OrigFnName) {
+    bool IsSandbox, StringRef OrigFnName, DDGPassState *PassState) {
   if (MultiWayMode == MultiWayOrderMode::Off || !BB)
     return false;
   Function &F = *BB->getParent();
 
-  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI);
+  DDGB2BMelder Melder(&TTI, GPUDA, AA, &DT, &LI, PassState);
   StringRef HashFn = OrigFnName.empty() ? F.getName() : OrigFnName;
   if (IsSandbox)
     Melder.setSilentDryRun(true, HashFn);

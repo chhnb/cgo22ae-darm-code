@@ -421,8 +421,6 @@ bool matchFenceInsts(const FenceInst *FI1, const FenceInst *FI2) {
          FI1->getSyncScopeID() == FI2->getSyncScopeID();
 }
 
-bool InstructionMatch::IdenticalTypesOnly = true;
-
 bool InstructionMatch::matchInstructions(Instruction *I1, Instruction *I2) {
   if (I1->getOpcode() != I2->getOpcode())
     return false;

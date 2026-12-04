@@ -87,7 +87,7 @@ public:
       const DenseMap<BasicBlock *, SmallVector<TreePlanStep, 16>> &NodeBestPlan,
       const SmallVectorImpl<BasicBlock *> &DirectChildren,
       const DenseMap<BasicBlock *, SmallVector<BasicBlock *, 4>> &AllChildren,
-      RegionGroupingDPStats &Stats);
+      RegionGroupingDPStats &Stats, DDGPassState *PassState = nullptr);
 
   /// Execute a single TreePlanStep inside TargetF (real function or sandbox
   /// clone), updating DT/PDT/LI and optionally running SimplifyCFG.
@@ -98,7 +98,8 @@ public:
                         GPUDivergenceAnalysis *TGPUDA, AAResults *TAA,
                         bool ForceMerging,
                         bool SkipUniformBranch, bool NoSimplifyCFG,
-                        bool IsSandbox, StringRef OrigFnName);
+                        bool IsSandbox, StringRef OrigFnName,
+                        DDGPassState *PassState = nullptr);
 };
 
 } // namespace llvm

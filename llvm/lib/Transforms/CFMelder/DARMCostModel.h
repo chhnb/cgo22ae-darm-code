@@ -302,8 +302,8 @@ struct DARMCostModel {
   static bool isAMDGPUInline32bWord(uint32_t W);
 };
 
-/// Returns the active DARMCostModel populated from CLI options.
-const DARMCostModel &getDARMCostModel();
+/// Returns a DARMCostModel snapshot populated from CLI options.
+DARMCostModel getDARMCostModel();
 
 } // namespace llvm
 

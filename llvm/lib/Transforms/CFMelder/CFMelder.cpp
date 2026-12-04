@@ -158,60 +158,6 @@ static bool runAnalysisOnly(Function &F, DominatorTree &DT,
   return false;
 }
 
-static void canonicalizePHIIncomingOrder(Function &F) {
-  DenseMap<const BasicBlock *, unsigned> BBOrder;
-  unsigned Ord = 0;
-  for (const BasicBlock &BB : F)
-    BBOrder[&BB] = Ord++;
-  for (BasicBlock &BB : F) {
-    for (PHINode &PN : BB.phis()) {
-      unsigned N = PN.getNumIncomingValues();
-      if (N <= 1)
-        continue;
-      SmallVector<std::pair<unsigned, std::pair<Value *, BasicBlock *>>, 4>
-          Entries;
-      Entries.reserve(N);
-      bool Sorted = true;
-      for (unsigned I = 0; I < N; ++I) {
-        BasicBlock *IBB = PN.getIncomingBlock(I);
-        unsigned Key = BBOrder.lookup(IBB);
-        if (I > 0 && Key < Entries.back().first)
-          Sorted = false;
-        Entries.push_back({Key, {PN.getIncomingValue(I), IBB}});
-      }
-      if (!Sorted) {
-        std::stable_sort(Entries.begin(), Entries.end(),
-                         [](const auto &A, const auto &B) {
-                           return A.first < B.first;
-                         });
-        for (unsigned I = 0; I < N; ++I) {
-          PN.setIncomingValue(I, Entries[I].second.first);
-          PN.setIncomingBlock(I, Entries[I].second.second);
-        }
-      }
-    }
-  }
-}
-
-static bool simplifyFunction(Function& F, TargetTransformInfo& TTI) {
-  canonicalizePHIIncomingOrder(F);
-  bool Changed = false;
-  bool LocalChange = false;
-  do {
-    LocalChange = false;
-    for(auto& BB : make_range(F.begin(), F.end())){
-      if(simplifyCFG(&BB, TTI, SimplifyCFGOptions().setSimplifyCondBranch(false).sinkCommonInsts(false).hoistCommonInsts(false))) {
-        LocalChange = true;
-        break;
-      }
-    }
-
-    Changed |= LocalChange;
-
-  } while(LocalChange);
-  return Changed;
-}
-
 static bool canonicalizeBeforeCFMelder(Function &F) {
   Module *M = F.getParent();
   if (!M || F.isDeclaration())
@@ -251,7 +197,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
   }
 
-  DDGB2BMelder::ScopedFnILPBudget FnILPBudgetScope;
+  DDGPassState PassState;
   INFO << "Function name : " << F.getName() << "\n";
 
   if (RunCFMeldingOnlyOnFunction.size() > 0) {
@@ -300,10 +246,11 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // patterns are unified directly inside TreeDP so outer R2R/B2R and inner
   // multi-way clusterings compete under the exact same evaluate() objective.
   if (B2BMeldingMode == CFMelderB2BMode::DDG && !EnableRegionTreeDP) {
-    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging)) {
+    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging,
+                            &PassState)) {
       Changed = true;
       if (!NoSimplifyCFGAfterMelding) {
-        if (simplifyFunction(F, TTI)) {
+        if (Utils::simplifyFunction(F, TTI)) {
           DT.recalculate(F);
           PDT.recalculate(F);
           LI.releaseMemory();
@@ -476,7 +423,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
               F, UBB, DT, PDT, LI, TTI, GPUDA.get(), AA,
               ForceMerging, SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
               AuditRegionTreeDP, NodeDP, NodeBestPlan, DirCh, AllChildrenMap,
-              GroupDPStats);
+              GroupDPStats, &PassState);
           NodeDP[UBB] = NRes.BestGain;
           NodeBestPlan[UBB] = NRes.BestPlan;
           if (U == R)
@@ -509,7 +456,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             F, BBPtr, DT, PDT, LI, TTI, GPUDA.get(), AA,
             ForceMerging, SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
             AuditRegionTreeDP, EmptyDP, EmptyPlans, NoChildren,
-            AllChildrenMap, GroupDPStats);
+            AllChildrenMap, GroupDPStats, &PassState);
         if (SRes.MergedAtNode && SRes.BestGain > 0.0 &&
             !SRes.BestPlan.empty()) {
           RootPlanEntry Entry;
@@ -551,7 +498,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                   F, *ES.second, BB, DT, PDT, LI, TTI, GPUDA.get(), AA,
                   ForceMerging, SkipUniformBranchInDDG,
                   NoSimplifyCFGAfterMelding, /*IsSandbox=*/false,
-                  F.getName())) {
+                  F.getName(), &PassState)) {
             AnyCommitted = true;
             LocalChange = true;
           } else {
@@ -618,7 +565,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
             // skip unprofitable melding (unless DDG B2B will evaluate NetGain)
             if (!TryDDGB2B && !MA.isRegionMatchProfitable(I))
               continue;
-            RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI);
+            RegionMelder RM(MA, &TTI, GPUDA.get(), AA, &LI, &PassState);
             if (RM.merge(I)) {
               LocalChange = true;
               MA.recomputeControlFlowAnalyses();
@@ -630,7 +577,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
           if (LocalChange) {
             if(!NoSimplifyCFGAfterMelding){
               INFO << "Running CFG simplification\n";
-              if(simplifyFunction(F, TTI)) {
+              if(Utils::simplifyFunction(F, TTI)) {
                 DT.recalculate(F);
                 PDT.recalculate(F);
               }
@@ -666,10 +613,11 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // newly exposed or simplified multi-way patterns.
   if (B2BMeldingMode == CFMelderB2BMode::DDG && !EnableRegionTreeDP &&
       MainLoopChanged) {
-    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging)) {
+    if (MultiWayMelder::run(F, DT, PDT, LI, TTI, AA, ForceMerging,
+                            &PassState)) {
       Changed = true;
       if (!NoSimplifyCFGAfterMelding) {
-        if (simplifyFunction(F, TTI)) {
+        if (Utils::simplifyFunction(F, TTI)) {
           DT.recalculate(F);
           PDT.recalculate(F);
           LI.releaseMemory();
@@ -714,7 +662,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // list order so repeated runs produce byte-identical IR (eliminating LLVM
   // pointer-hash ordering in RegionReplicator/RegionMelder PHI updates).
   if (Changed)
-    canonicalizePHIIncomingOrder(F);
+    Utils::canonicalizePHIIncomingOrder(F);
 
   return Changed;
 }

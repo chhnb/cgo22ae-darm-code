@@ -89,8 +89,8 @@ constexpr double kAtomicGHBM_32Cycles[kOccGridSize] = {558.9, 285.2, 147.1, 97.8
 
 } // namespace
 
-const DARMCostModel &llvm::getDARMCostModel() {
-  static DARMCostModel M;
+DARMCostModel llvm::getDARMCostModel() {
+  DARMCostModel M;
   M.Mode = (OptCostMode == "insts") ? DARMCostMode::Insts
                                     : DARMCostMode::Cycles;
   if (OptGlobalLoadTier == "l1")
