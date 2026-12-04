@@ -81,43 +81,6 @@ CANON_FLAGS = ["-sroa", "-early-cse", "-newgvn", "-instcombine"]
 MAIN_FLAGS = ["-cfmelder"]
 LEGACY_MAIN_FLAGS = ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp"]
 
-# Per-kernel real launch workgroup sizes (blockDim) for all 32 dev configs,
-# verified from benchmark host launch statements (kernel=N,...).
-CONFIG_WG_SIZE = {
-    "athena_hlld": "athena_hlld_kernel=256",
-    "cholla_exact": "cholla_exact_kernel=256",
-    "cholla_hlld": "cholla_hlld_kernel=256",
-    "opencv_hsv_lab": "opencv_hsv_lab_kernel=256",
-    "quantlib_ivol": "quantlib_ivol_kernel=256",
-    "rsbench_faddeeva": "rsbench_faddeeva_kernel=256",
-    "su2_ausm_up": "su2_ausm_up_kernel=256",
-    "bit_bs32": "_ZL11bitonicSortPi=32",
-    "bit_bs64": "_ZL11bitonicSortPi=64",
-    "bit_bs128": "_ZL11bitonicSortPi=128",
-    "bit_bs256": "_ZL11bitonicSortPi=256",
-    "dct_bs4": "_Z27CUDAkernelQuantizationShortPsi=16",
-    "dct_bs8": "_Z27CUDAkernelQuantizationShortPsi=64",
-    "dct_bs16": "_Z27CUDAkernelQuantizationShortPsi=256",
-    "lud_bs8": "_Z12lud_diagonalPfii=8,_Z13lud_perimeterPfii=16,_Z12lud_internalPfii=64",
-    "lud_bs16": "_Z12lud_diagonalPfii=16,_Z13lud_perimeterPfii=32,_Z12lud_internalPfii=256",
-    "lud_bs32": "_Z12lud_diagonalPfii=32,_Z13lud_perimeterPfii=64,_Z12lud_internalPfii=1024",
-    "lud_bs64": "_Z12lud_diagonalPfii=64,_Z13lud_perimeterPfii=128,_Z12lud_internalPfii=1024",
-    "ms_bs32": "_Z13gpu_mergesortPlS_lllP4dim3S1_=32",
-    "ms_bs64": "_Z13gpu_mergesortPlS_lllP4dim3S1_=64",
-    "ms_bs128": "_Z13gpu_mergesortPlS_lllP4dim3S1_=128",
-    "ms_bs256": "_Z13gpu_mergesortPlS_lllP4dim3S1_=256",
-    "nqu_bs64": "_Z24solve_nqueen_cuda_kerneliiPjS_S_S_i=64",
-    "nqu_bs96": "_Z24solve_nqueen_cuda_kerneliiPjS_S_S_i=96",
-    "nqu_bs128": "_Z24solve_nqueen_cuda_kerneliiPjS_S_S_i=128",
-    "nqu_bs256": "_Z24solve_nqueen_cuda_kerneliiPjS_S_S_i=256",
-    "pcm_bs32": "_Z3pcmPi=32",
-    "pcm_bs64": "_Z3pcmPi=64",
-    "pcm_bs128": "_Z3pcmPi=128",
-    "pcm_bs256": "_Z3pcmPi=256",
-    "srad_bs16": "_Z11srad_cuda_1PfS_S_S_S_S_iif=256,_Z11srad_cuda_2PfS_S_S_S_S_iiff=256",
-    "srad_bs32": "_Z11srad_cuda_1PfS_S_S_S_S_iif=1024,_Z11srad_cuda_2PfS_S_S_S_S_iiff=1024",
-}
-
 
 def run_cmd(cmd, cwd=None, timeout=600, check=True):
     p = subprocess.run(
@@ -201,9 +164,9 @@ def run_unit_tests(opt_v43: Path):
     lls = sorted((REPO_ROOT / "test_b2b").glob("*.ll"))
     assert lls, "No test_b2b/*.ll files found"
     modes = [
-        ("builtin-ILP", ["-cfmelder", "-darm-region-tree-dp=false", "-darm-wg-size=256"]),
-        ("builtin-ILP+TreeDP", ["-cfmelder", "-darm-wg-size=256"]),
-        ("LagFlow", ["-cfmelder", "-darm-use-builtin-ilp=false", "-darm-wg-size=256"]),
+        ("builtin-ILP", ["-cfmelder", "-darm-region-tree-dp=false"]),
+        ("builtin-ILP+TreeDP", ["-cfmelder"]),
+        ("LagFlow", ["-cfmelder", "-darm-use-builtin-ilp=false"]),
     ]
     passed = 0
     total = len(lls) * len(modes)
@@ -214,8 +177,8 @@ def run_unit_tests(opt_v43: Path):
             run_cmd([opt_v43] + flags + extra + ["-verify", ll, "-disable-output"], timeout=120)
             passed += 1
         if is_multi_arch:
-            p = run_cmd([opt_v43, "-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-wg-size=256",
-                         "-darm-cost-mode=cycles", ll, "-disable-output"], timeout=120, check=False)
+            p = run_cmd([opt_v43, "-cfmelder", "-darm-cost-mode=cycles",
+                         ll, "-disable-output"], timeout=120, check=False)
             assert p.returncode != 0 and "only calibrated for gfx906" in p.stderr, (
                 f"Expected non-gfx906 fatal error in cycles mode on {ll.name}, got rc={p.returncode}\n{p.stderr[-400:]}"
             )
@@ -271,12 +234,14 @@ def generate_all_irs(
         "v43_greedy":   ("v43",       False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false"] + spill_pin + ["-darm-audit-spill"], False),
         "v43_tier_l1":  ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=l1", "-darm-audit-spill"], False),
         "v43_tier_hbm": ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=hbm", "-darm-audit-spill"], False),
-        "v5_main":      ("v5",        False, MAIN_FLAGS + ["-darm-audit-occ"], False),
-        "v5_insts":     ("v5",        False, MAIN_FLAGS + ["-darm-cost-mode=insts", "-darm-audit-occ"], False),
-        "v5_lagflow":   ("v5",        False, MAIN_FLAGS + ["-darm-use-builtin-ilp=false", "-darm-audit-occ"], False),
-        "v5_greedy":    ("v5",        False, MAIN_FLAGS + ["-darm-region-tree-dp=false", "-darm-audit-occ"], False),
-        "v5_tier_l1":   ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=l1", "-darm-audit-occ"], False),
-        "v5_tier_hbm":  ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=hbm", "-darm-audit-occ"], False),
+        "v5_main":      ("v5",        False, MAIN_FLAGS, False),
+        "v5_insts":     ("v5",        False, MAIN_FLAGS + ["-darm-cost-mode=insts"], False),
+        "v5_lagflow":   ("v5",        False, MAIN_FLAGS + ["-darm-use-builtin-ilp=false"], False),
+        "v5_greedy":    ("v5",        False, MAIN_FLAGS + ["-darm-region-tree-dp=false"], False),
+        "v5_tier_l1":   ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=l1"], False),
+        "v5_tier_hbm":  ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=hbm"], False),
+        "v5_occ1":      ("v5",        False, MAIN_FLAGS + ["-darm-model-occupancy=1"], False),
+        "v5_occ4":      ("v5",        False, MAIN_FLAGS + ["-darm-model-occupancy=4"], False),
     }
 
     active_variants = selected_variants or [
@@ -293,8 +258,6 @@ def generate_all_irs(
         raw_ll, bc_ll = base_c_map[cid]
         in_ll = bc_ll if use_bc else raw_ll
         extra = ["-run-cfmelding-on-function=mergesort", "-simplifycfg"] if cid.startswith("ms_") else []
-        if bkey == "v5" and cid in CONFIG_WG_SIZE:
-            extra = extra + [f"-darm-wg-size={CONFIG_WG_SIZE[cid]}"]
         pgo_flags = []
         if need_pgo:
             pf = prof_dir / f"{cid}.prof.json"
@@ -373,8 +336,6 @@ def check_determinism(opt_v43: Path, ir_dir: Path):
     def run_hash(ll: Path):
         cid = ll.name[:-len(".Base.ll")] if ll.name.endswith(".Base.ll") else ll.stem
         ex = ["-run-cfmelding-on-function=mergesort", "-simplifycfg"] if cid.startswith("ms_") else []
-        wg = CONFIG_WG_SIZE.get(cid, 256)
-        ex = ex + [f"-darm-wg-size={wg}"]
         with tempfile.NamedTemporaryFile(suffix=".ll", delete=False) as tf:
             out = tf.name
         try:

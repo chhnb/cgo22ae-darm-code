@@ -34,18 +34,15 @@ cl::opt<std::string> OptGlobalLoadTier(
     cl::desc("Assumed cache tier for latency-exposed global/flat loads and "
              "atomics in cycle mode: 'l2' (default), 'l1', or 'hbm'"));
 
-cl::opt<double> OptOccOverride(
-    "darm-occ-override", cl::init(0.0), cl::Hidden,
-    cl::desc("Optional override for gfx906 occupancy O_f (waves/SIMD in "
-             "[1.0, 8.5333]); 0.0 uses per-function baseline llc occupancy"));
+cl::opt<double> OptModelOccupancy(
+    "darm-model-occupancy", cl::init(2.0), cl::Hidden,
+    cl::desc("Fixed gfx906 model occupancy O (waves/SIMD in [1.0, 8.5333], "
+             "default 2.0) used by the cycle cost model"));
 
 // --- Solver iteration knob ---
 cl::opt<unsigned> OptLagrangianMaxIters(
     "darm-lag-iters", cl::init(50), cl::Hidden,
     cl::desc("Max Polyak subgradient iterations in LagrangianFlowMatcher"));
-
-// Active per-function baseline occupancy (waves/SIMD in [1.0, 8.5333]).
-double ActiveFunctionOcc = 4.0;
 
 // Measured gfx906 occupancy grid (O in {1, 2, 4, 6, 8, O_sat=2048/240}).
 constexpr unsigned kOccGridSize = 6;
@@ -92,13 +89,6 @@ constexpr double kAtomicGHBM_32Cycles[kOccGridSize] = {558.9, 285.2, 147.1, 97.8
 
 } // namespace
 
-void llvm::setActiveFunctionOccupancy(double Occ) {
-  constexpr double kCap = 2048.0 / 240.0;
-  ActiveFunctionOcc = std::max(1.0, std::min(kCap, Occ));
-}
-
-double llvm::getActiveFunctionOccupancy() { return ActiveFunctionOcc; }
-
 const DARMCostModel &llvm::getDARMCostModel() {
   static DARMCostModel M;
   M.Mode = (OptCostMode == "insts") ? DARMCostMode::Insts
@@ -111,9 +101,8 @@ const DARMCostModel &llvm::getDARMCostModel() {
     M.LoadTier = GlobalLoadTier::L2;
 
   constexpr double kCap = 2048.0 / 240.0;
-  M.ActiveOccupancy = (OptOccOverride > 0.0)
-                          ? std::max(1.0, std::min(kCap, (double)OptOccOverride))
-                          : ActiveFunctionOcc;
+  M.ActiveOccupancy =
+      std::max(1.0, std::min(kCap, static_cast<double>(OptModelOccupancy)));
 
   if (M.Mode == DARMCostMode::Cycles) {
     M.CostSelectUnit = 4.0;

@@ -1,10 +1,10 @@
-; Regression test 22 (updated for v5-core c4):
-; Verifies multi-target behavior:
-;   - Under -darm-cost-mode=insts, both gfx906 and gfx1010 lower and verify
-;     cleanly through the shared ROCm pipeline.
+; Regression test 22 (updated for v5-core c11):
+; Verifies multi-target behavior without external ROCm probing:
+;   - Under -darm-cost-mode=insts, both gfx906 and gfx1010 meld and verify
+;     cleanly in-process.
 ;   - Under -darm-cost-mode=cycles (default), non-gfx906 targets (gfx1010)
-;     must trigger report_fatal_error because the cycle cost model is only
-;     calibrated for gfx906.
+;     must trigger report_fatal_error directly from target-cpu because the
+;     cycle cost model is only calibrated for gfx906.
 
 target triple = "amdgcn-amd-amdhsa"
 

@@ -48,7 +48,6 @@ add_llvm_component_library(LLVMCFMelder
   RegionGroupingDP.cpp
   RegionMelder.cpp
   RegionReplicator.cpp
-  BaselineOccupancy.cpp
 
   ADDITIONAL_HEADER_DIRS
   ${LLVM_MAIN_INCLUDE_DIR}/llvm/Transforms

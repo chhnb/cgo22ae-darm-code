@@ -230,10 +230,10 @@ enum class DARMCostMode { Cycles, Insts };
 enum class GlobalLoadTier { L2, L1, HBM };
 
 struct DARMCostModel {
-  // --- Active mode & per-function occupancy ---
+  // --- Active mode & model occupancy ---
   DARMCostMode Mode = DARMCostMode::Cycles;
   GlobalLoadTier LoadTier = GlobalLoadTier::L2;
-  double ActiveOccupancy = 4.0; // Effective gfx906 waves/SIMD in [1.0, 8.5333]
+  double ActiveOccupancy = 2.0; // Fixed gfx906 model occupancy waves/SIMD in [1.0, 8.5333]
 
   // --- Core per-operation / CFG-split cost constants ---
   double CostSelectUnit = 1.0;        // Cost per 32-bit divergent select (v_cndmask_b32)
@@ -302,13 +302,7 @@ struct DARMCostModel {
   static bool isAMDGPUInline32bWord(uint32_t W);
 };
 
-/// Set / query the active function's baseline gfx906 occupancy (waves/SIMD in
-/// [1.0, 8.5333]) used by cycle-mode latency & branch cost lookup.
-void setActiveFunctionOccupancy(double Occ);
-double getActiveFunctionOccupancy();
-
-/// Returns the active DARMCostModel populated from CLI options and active
-/// function occupancy.
+/// Returns the active DARMCostModel populated from CLI options.
 const DARMCostModel &getDARMCostModel();
 
 } // namespace llvm

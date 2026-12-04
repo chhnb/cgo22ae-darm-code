@@ -11,8 +11,8 @@
 //
 //===----------------------------------------------------------------------===//
 #include "llvm/Transforms/CFMelder/CFMelder.h"
-#include "BaselineOccupancy.h"
 #include "CFMelderUtils.h"
+#include "DARMCostModel.h"
 #include "DDGB2BMelder.h"
 #include "MultiWayMelder.h"
 #include "RegionGroupingDP.h"
@@ -278,24 +278,18 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // if (RunCFMeldingOnlyOnFunction.size() > 0 && !F.getName().contains(RunCFMeldingOnlyOnFunction))
   //   return false;
 
-  // Measure baseline gfx906 occupancy O_f on the pre-merge (post-canonicalization)
-  // function and publish it to DARMCostModel.
-  struct OccScopeGuard {
-    double Prev;
-    bool Active = false;
-    OccScopeGuard() : Prev(getActiveFunctionOccupancy()) {}
-    void set(double NewOcc) {
-      setActiveFunctionOccupancy(NewOcc);
-      Active = true;
+  if (B2BMeldingMode == CFMelderB2BMode::DDG &&
+      getDARMCostModel().Mode == DARMCostMode::Cycles) {
+    StringRef TargetCPU = "gfx906";
+    if (F.hasFnAttribute("target-cpu"))
+      TargetCPU = F.getFnAttribute("target-cpu").getValueAsString();
+    if (TargetCPU != "gfx906") {
+      report_fatal_error(
+          "CFMelder: cycle cost model (-darm-cost-mode=cycles) is only "
+          "calibrated for gfx906, got target-cpu='" +
+          TargetCPU + "' on function '" + F.getName() +
+          "' (use -darm-cost-mode=insts for non-gfx906 targets)");
     }
-    ~OccScopeGuard() {
-      if (Active)
-        setActiveFunctionOccupancy(Prev);
-    }
-  } OccGuard;
-  if (B2BMeldingMode == CFMelderB2BMode::DDG) {
-    BaselineOccupancyInfo BaseOcc = BaselineOccupancy::measureForFunction(F);
-    OccGuard.set(BaseOcc.Occupancy);
   }
 
   SmallPtrSet<BasicBlock *, 16> RejectedBBs;
