@@ -78,7 +78,8 @@ TAG_SPECS = {
 }
 
 CANON_FLAGS = ["-sroa", "-early-cse", "-newgvn", "-instcombine"]
-MAIN_FLAGS = ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp"]
+MAIN_FLAGS = ["-cfmelder"]
+LEGACY_MAIN_FLAGS = ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp"]
 
 # Per-kernel real launch workgroup sizes (blockDim) for all 32 dev configs,
 # verified from benchmark host launch statements (kernel=N,...).
@@ -200,9 +201,9 @@ def run_unit_tests(opt_v43: Path):
     lls = sorted((REPO_ROOT / "test_b2b").glob("*.ll"))
     assert lls, "No test_b2b/*.ll files found"
     modes = [
-        ("builtin-ILP", ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-wg-size=256"]),
-        ("builtin-ILP+TreeDP", ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp", "-darm-wg-size=256"]),
-        ("LagFlow", ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-use-builtin-ilp=false", "-darm-wg-size=256"]),
+        ("builtin-ILP", ["-cfmelder", "-darm-region-tree-dp=false", "-darm-wg-size=256"]),
+        ("builtin-ILP+TreeDP", ["-cfmelder", "-darm-wg-size=256"]),
+        ("LagFlow", ["-cfmelder", "-darm-use-builtin-ilp=false", "-darm-wg-size=256"]),
     ]
     passed = 0
     total = len(lls) * len(modes)
@@ -258,22 +259,22 @@ def generate_all_irs(
     all_specs = {
         "DARM_orig_c":  ("darm_orig", True,  ["-cfmelder"], False),
         "v2_c":         ("v2",        True,  ["-cfmelder", "-cfmelder-b2b-mode=ddg"], False),
-        "v3_c":         ("v3",        True,  MAIN_FLAGS, False),
-        "v40_static_c": ("v40c",      False, MAIN_FLAGS, False),
-        "v40_PGO_c":    ("v40c",      False, MAIN_FLAGS, True),
-        "v42d_static":  ("v42d",      False, MAIN_FLAGS + spill_pin + ["-darm-audit-spill"], False),
-        "v42d_PGO":     ("v42d",      False, MAIN_FLAGS + spill_pin + ["-darm-audit-spill"], True),
-        "v43_static":   ("v43",       False, MAIN_FLAGS + spill_pin + ["-darm-cost-mode=cycles", "-darm-audit-spill"], False),
-        "v43_PGO":      ("v43",       False, MAIN_FLAGS + spill_pin + ["-darm-cost-mode=cycles", "-darm-audit-spill"], True),
-        "v43_insts":    ("v43",       False, MAIN_FLAGS + spill_pin + ["-darm-cost-mode=insts", "-darm-audit-spill"], False),
-        "v43_lagflow":  ("v43",       False, MAIN_FLAGS + spill_pin + ["-darm-use-builtin-ilp=false", "-darm-audit-spill"], False),
+        "v3_c":         ("v3",        True,  LEGACY_MAIN_FLAGS, False),
+        "v40_static_c": ("v40c",      False, LEGACY_MAIN_FLAGS, False),
+        "v40_PGO_c":    ("v40c",      False, LEGACY_MAIN_FLAGS, True),
+        "v42d_static":  ("v42d",      False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-audit-spill"], False),
+        "v42d_PGO":     ("v42d",      False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-audit-spill"], True),
+        "v43_static":   ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-cost-mode=cycles", "-darm-audit-spill"], False),
+        "v43_PGO":      ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-cost-mode=cycles", "-darm-audit-spill"], True),
+        "v43_insts":    ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-cost-mode=insts", "-darm-audit-spill"], False),
+        "v43_lagflow":  ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-use-builtin-ilp=false", "-darm-audit-spill"], False),
         "v43_greedy":   ("v43",       False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false"] + spill_pin + ["-darm-audit-spill"], False),
-        "v43_tier_l1":  ("v43",       False, MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=l1", "-darm-audit-spill"], False),
-        "v43_tier_hbm": ("v43",       False, MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=hbm", "-darm-audit-spill"], False),
-        "v5_main":      ("v5",        False, MAIN_FLAGS + ["-darm-cost-mode=cycles", "-darm-audit-occ"], False),
+        "v43_tier_l1":  ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=l1", "-darm-audit-spill"], False),
+        "v43_tier_hbm": ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=hbm", "-darm-audit-spill"], False),
+        "v5_main":      ("v5",        False, MAIN_FLAGS + ["-darm-audit-occ"], False),
         "v5_insts":     ("v5",        False, MAIN_FLAGS + ["-darm-cost-mode=insts", "-darm-audit-occ"], False),
         "v5_lagflow":   ("v5",        False, MAIN_FLAGS + ["-darm-use-builtin-ilp=false", "-darm-audit-occ"], False),
-        "v5_greedy":    ("v5",        False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false", "-darm-audit-occ"], False),
+        "v5_greedy":    ("v5",        False, MAIN_FLAGS + ["-darm-region-tree-dp=false", "-darm-audit-occ"], False),
         "v5_tier_l1":   ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=l1", "-darm-audit-occ"], False),
         "v5_tier_hbm":  ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=hbm", "-darm-audit-occ"], False),
     }

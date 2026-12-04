@@ -80,9 +80,9 @@ static cl::opt<bool>
 
 static cl::opt<bool>
     EnableRegionTreeDP(
-        "darm-region-tree-dp", cl::init(false), cl::Hidden,
+        "darm-region-tree-dp", cl::init(true), cl::Hidden,
         cl::desc("Use principled 3-option (a/b/c) bottom-up Tree DP over the "
-                 "SESE nesting forest in DDG mode"));
+                 "SESE nesting forest in DDG mode (default: true)"));
 
 static cl::opt<bool>
     AuditRegionTreeDP(

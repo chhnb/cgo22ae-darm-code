@@ -32,9 +32,9 @@ using namespace llvm;
 namespace llvm {
 
 cl::opt<CFMelderB2BMode> B2BMeldingMode(
-    "cfmelder-b2b-mode", cl::init(CFMelderB2BMode::SW), cl::Hidden,
-    cl::desc("Select B2B melding algorithm (sw = original Smith-Waterman, "
-             "ddg = DDG co-scheduling + GPU NetGain + 3-state CodeGen)"),
+    "cfmelder-b2b-mode", cl::init(CFMelderB2BMode::DDG), cl::Hidden,
+    cl::desc("Select B2B melding algorithm (ddg = default DDG co-scheduling + "
+             "GPU NetGain + 3-state CodeGen, sw = original Smith-Waterman)"),
     cl::values(clEnumValN(CFMelderB2BMode::SW, "sw",
                           "Original DARM Smith-Waterman B2B melding"),
                clEnumValN(CFMelderB2BMode::DDG, "ddg",
