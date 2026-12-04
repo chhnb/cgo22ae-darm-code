@@ -405,7 +405,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
   auto NodeT0 = std::chrono::steady_clock::now();
 
   // -------------------------------------------------------------------------
-  // 1. Multi-way (n >= 3) Interval DP (Steps 5.1–5.6, 5.9)
+  // 1. Multi-way (n >= 3) Interval DP
   // -------------------------------------------------------------------------
   MultiWayPattern MWPat;
   bool HasMW = MultiWayMelder::recognizePatternAt(
@@ -423,7 +423,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
     Stats.ArmCountHist[N]++;
 
     if (MWPat.ExceededMaxArms) {
-      // Step 5.9: n > 16 fallback to existing greedy trajectory search.
+      // Fallback to greedy trajectory search for n > 16.
       Stats.GreedyFallbacks++;
       double GreedyGain = 0.0;
       SmallVector<std::pair<unsigned, unsigned>, 16> WinPairs;
@@ -447,7 +447,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
                << " gain=" << format("%.2f", FlatGain) << "\n";
       }
     } else {
-      // Step 5.2: Collect per-arm internal optimal plans (best(A_k)).
+      // Collect per-arm internal optimal plans (best(A_k)).
       SmallVector<double, 16> ArmBestGain(N, 0.0);
       SmallVector<SmallVector<TreePlanStep, 8>, 16> ArmBestPlan(N);
       for (unsigned K = 0; K < N; ++K) {
@@ -467,13 +467,13 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
         }
       }
 
-      // Step 5.5: Additive per-interval sequential dispatch cost Disp[l][r].
+      // Additive per-interval sequential dispatch cost Disp[l][r].
       double OrigDisp = 0.0;
       SmallVector<SmallVector<double, 16>, 16> Disp;
       MultiWayMelder::computeIntervalDispatchTable(MWPat, DL,
                                                    OrigDisp, Disp);
 
-      // Step 5.4: Group gain table g[i][j] (0 <= i <= j < N), trying both
+      // Group gain table g[i][j] (0 <= i <= j < N), trying both
       // v = orig and v = best (skipping best when arms [i..N-1] have no inner
       // child plans).
       SmallVector<SmallVector<double, 16>, 16> GVal(
@@ -585,7 +585,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
           runRowSandbox(I, /*UseBest=*/true);
       }
 
-      // Step 5.6: Exact 1D Interval DP
+      // Exact 1D Interval DP
       //   Best[0] = 0
       //   Best[i] = max_{0 <= j < i} [ Best[j] + g[j][i-1] - Disp[j][i-1] ]
       SmallVector<double, 17> Best(N + 1, -1e30);
@@ -721,7 +721,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
 
   // -------------------------------------------------------------------------
   // 2. Two-way (n = 2) Interval DP (unifies Options (a), (b), (c))
-  //    Also serves as the nested representation for else-if ladders (Step 5.8).
+  //    Also serves as the nested representation for else-if ladders.
   // -------------------------------------------------------------------------
   if (!HasMW)
     Stats.ArmCountHist[2]++;
@@ -876,7 +876,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
     AllCands.push_back(std::move(SkipC));
   }
 
-  double NestedBestBeforeSpill =
+  double NestedBestGain =
       std::max({ValA, ValB > 0.0 ? ValB : 0.0, ValC > 0.0 ? ValC : 0.0});
   RegionGroupingNodeResult FinalRes = pickBestCandidate(AllCands);
   bool ChoseFlatMW = (FinalRes.ChoiceChar == 'm');
@@ -884,7 +884,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
   if (HasMW) {
     Stats.ElseIfCompetes++;
     bool Diff =
-        (HasFlatSol && std::abs(FlatGain - NestedBestBeforeSpill) > 1e-6);
+        (HasFlatSol && std::abs(FlatGain - NestedBestGain) > 1e-6);
     if (Diff)
       Stats.ElseIfDiffs++;
     if (EmitAudit) {
@@ -892,7 +892,7 @@ RegionGroupingNodeResult RegionGroupingDP::solveNode(
              << " BB=" << NodeBB->getName()
              << " n=" << MWPat.Arms.size()
              << " flat=" << format("%.2f", HasFlatSol ? FlatGain : 0.0)
-             << " nest=" << format("%.2f", NestedBestBeforeSpill)
+             << " nest=" << format("%.2f", NestedBestGain)
              << " winner=" << (ChoseFlatMW ? "flattened" : "nested")
              << " diff=" << (Diff ? 1 : 0) << "\n";
     }

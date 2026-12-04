@@ -961,8 +961,7 @@ bool RegionAnalyzer::hasAnyProfitableMatch() {
     // }
 
     // In DDG mode, profitability is decided solely by DARMCostModel::evaluate()
-    // > 0 (U1c ablation showed similarity >= 0.2 blocked a genuine -582 ISA
-    // profitable merge on hydro_cal). SW mode retains SimilarityThreshold.
+    // > 0. SW mode retains SimilarityThreshold.
     if (B2BMeldingMode == CFMelderB2BMode::DDG) {
       if (!B2RCandidates.empty()) {
         BasicBlock *FixedBB =

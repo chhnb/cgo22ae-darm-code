@@ -770,7 +770,7 @@ static bool recognizeSwitch(BasicBlock *EntryBB, PostDominatorTree &PDT,
   if (Out.Arms.size() < 3 || Out.Arms.size() > kMultiWayMaxArms)
     return false;
   Out.ExceededMaxArms = (Out.Arms.size() > IntervalDPMaxArms);
-  // Step 5.1: Canonical arm order for switch: non-default arms sorted by
+  // Canonical arm order for switch: non-default arms sorted by
   // ascending minimum signed case value, default arm placed last (index N-1).
   // Note: restricting switch clustering to contiguous intervals in this order
   // is an approximation since arbitrary case subsets can share a cluster.
@@ -1780,7 +1780,7 @@ static bool meldMultiWayPattern(
   unsigned TotalMerges = 0;
 
   if (SandboxMode) {
-    // U3b Unified Auto Planner (runs on read-only sandbox clone TmpF):
+    // Unified Auto Planner (runs on read-only sandbox clone TmpF):
     // Evaluates EVERY clustering step using the complete unified objective:
     //   TotalEval(t) = SumIntrinsicNet(t) - HoistSpecCost
     //                  + OrigDispatchCost - (ResidualDispCost(t) + PredCost(t))
@@ -2990,7 +2990,7 @@ static bool mergeClusterPairUnified(
 
   // General path: Block ⊕ Region (B2R), Region ⊕ Block (R2B), or
   // Region ⊕ Region (R2R) via temporary canonical 2-way SynthDivBB +
-  // RegionAnalyzer + RegionMelder (reusing U1c exact B2R match enumeration
+  // RegionAnalyzer + RegionMelder (reusing exact B2R match enumeration
   // and R2R flip enumeration k <= 6).
   if (Cur.RegionBlocks.empty() || Next.RegionBlocks.empty())
     return false;
@@ -3098,7 +3098,7 @@ static bool mergeClusterPairUnified(
     return false;
   }
 
-  // Enforce Step 5.3: Region ⊕ Region is only feasible when isomorphic (R2R),
+  // Enforce that Region ⊕ Region is only feasible when isomorphic (R2R),
   // not via partial sub-region match that leaves unmatched outer structure.
   bool CurIsReg = Cur.RegionBlocks.size() >= 2;
   bool NextIsReg = Next.RegionBlocks.size() >= 2;
@@ -3390,7 +3390,7 @@ IntervalRowResult MultiWayMelder::evaluateIntervalRowInSandbox(
                                  StepCond, OtherRoots, Pat, DT, PDT, LI,
                                  TTI, AA, HashFn, /*IsSandbox=*/true,
                                  UnusedErase, StepGain, OpKind)) {
-      break; // Step 5.4: infeasible (-inf) stops extending right from StartIdx
+      break; // Infeasible (-inf) stops extending right from StartIdx
     }
     CumGain += StepGain;
     CurKinds.push_back(OpKind);

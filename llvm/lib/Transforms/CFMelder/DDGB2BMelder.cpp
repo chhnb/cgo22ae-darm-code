@@ -644,8 +644,6 @@ bool DDGB2BMelder::canSafelySpeculate(const Instruction *I) const {
   default:
     break;
   }
-  // U1b ablation deleted MaxSpecPureCost (removing it saved -63 ISA and -1 VGPR
-  // on hydro_cal with zero regressions across all 33 configs).
   return true;
 }
 
@@ -1315,8 +1313,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   SmallVector<bool, 32> CountedL(NL, false), CountedR(NR, false);
   SmallVector<bool, 32> InBranchL(NL, false), InBranchR(NR, false);
   int SchedCurVGPR = 0;
-  // U1b ablation deleted SpecVGPRCap (0/33 IR diffs on removal);
-  // LocalRegHeadroom itself will be ablated against naive topo order in U1c.
+  // Intra-layer VGPR headroom threshold for low-register tie-breaking.
   int LocalRegHeadroom = std::max(Plan.Cost.PeakVGPROrig + 12, 16);
 
   auto updateSchedLiveOnEmit = [&](unsigned Idx, bool IsLeft,
@@ -1592,9 +1589,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         SharedSeg.IsBranch = false;
         unsigned EmittedInSlot = 0;
         while (!SlotReady.empty()) {
-          // Retained after U1c ablation: naive topological intra-layer order
-          // pushed lud_bs16 from 247 VGPR (0 spill) to 256 VGPR + 100B scratch
-          // spill on gfx906.
+          // Prefer instructions that release live VGPRs when above LocalRegHeadroom.
           bool HighReg = (SchedCurVGPR >= LocalRegHeadroom);
           int BestPos = -1;
           double BestPosNorm = 1e9;
@@ -3128,7 +3123,7 @@ bool DDGB2BMelder::emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
           EmittedSpecs.push_back(NewI);
         }
       }
-      // U1c: Place pure SPECULATE_L/R instructions immediately before their
+      // Place pure SPECULATE_L/R instructions immediately before their
       // first user in CurBB (consistent with select placement), processing in
       // reverse emission order so chains of speculative ops sink cleanly.
       if (!EmittedSpecs.empty()) {

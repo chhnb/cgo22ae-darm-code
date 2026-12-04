@@ -225,14 +225,12 @@ struct DARMCostTerms {
 };
 
 /// GPU cost-model parameters (all units normalized to 1.0 = one 32-bit VALU
-/// throughput unit). Continuous register-pressure terms, SpecCost, and all 8
-/// ablated register/speculation gates were removed in U1b after empirical
-/// ablation across all 33 configs.
+/// throughput unit).
 enum class DARMCostMode { Cycles, Insts };
 enum class GlobalLoadTier { L2, L1, HBM };
 
 struct DARMCostModel {
-  // --- Active mode & per-function occupancy (v4.3 cycle model) ---
+  // --- Active mode & per-function occupancy ---
   DARMCostMode Mode = DARMCostMode::Cycles;
   GlobalLoadTier LoadTier = GlobalLoadTier::L2;
   double ActiveOccupancy = 4.0; // Effective gfx906 waves/SIMD in [1.0, 8.5333]
@@ -311,7 +309,7 @@ struct DARMCostModel {
 };
 
 /// Set / query the active function's baseline gfx906 occupancy (waves/SIMD in
-/// [1.0, 8.5333]) used by v4.3 cycle-mode latency & branch cost lookup.
+/// [1.0, 8.5333]) used by cycle-mode latency & branch cost lookup.
 void setActiveFunctionOccupancy(double Occ);
 double getActiveFunctionOccupancy();
 

@@ -30,7 +30,7 @@ struct MultiWayArm {
 };
 
 /// Recognized N-way (N >= 3) multi-way control-flow pattern rooted at EntryBB.
-/// Arm ordering (Step 5.1):
+/// Arm ordering:
 ///   - else-if ladder: condition evaluation order (DispatchBBs[0..N-2]);
 ///   - switch: non-default arms sorted by ascending minimum signed case value,
 ///     default arm placed last (index N-1). Note: restricting a switch to
@@ -152,7 +152,7 @@ public:
                                 StringRef OrigFnName = "");
 
   /// Fallback greedy trajectory planner & applier for patterns with
-  /// N > getMaxIntervalDPArms() (Step 5.9).
+  /// N > getMaxIntervalDPArms().
   static bool
   evaluateGreedyFallbackAt(BasicBlock *BB, DominatorTree &DT,
                            PostDominatorTree &PDT, LoopInfo &LI,

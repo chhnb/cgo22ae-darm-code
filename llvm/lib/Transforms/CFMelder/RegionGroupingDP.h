@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Unified exact interval DP for region-level arm grouping (v4.1b), replacing
+// Unified exact interval DP for region-level arm grouping, replacing
 // both MultiWayMelder's Auto-mode agglomerative greedy search (for n <= 16)
 // and CFMelder's separate 2-way (a)/(b)/(c) comparison.
 //

@@ -30,8 +30,8 @@
 
 using namespace llvm;
 
-static cl::opt<bool> AuditSpillCheck(
-    "darm-audit-spill", cl::init(false), cl::Hidden,
+static cl::opt<bool> AuditOccupancy(
+    "darm-audit-occ", cl::init(false), cl::Hidden,
     cl::desc("Emit baseline occupancy probe audit line to stderr"));
 
 static cl::opt<std::string> OccPipelineScript(
@@ -49,7 +49,7 @@ static cl::opt<unsigned> OptWGSize(
     cl::desc("Kernel launch workgroup size (blockDim) when IR lacks exact "
              "amdgpu-flat-work-group-size (min==max)"));
 
-bool BaselineOccupancy::isAuditEnabledByFlag() { return AuditSpillCheck; }
+bool BaselineOccupancy::isAuditEnabledByFlag() { return AuditOccupancy; }
 
 namespace {
 
@@ -345,7 +345,7 @@ BaselineOccupancyInfo BaselineOccupancy::measureForFunction(Function &F) {
       Info.HasBarrier);
   Info.TotalMs = TotalMs;
 
-  if (AuditSpillCheck) {
+  if (AuditOccupancy) {
     errs() << "AUDIT_OCC fn=" << F.getName()
            << " vgpr=" << Info.NumVGPRs
            << " sgpr=" << Info.NumSGPRs

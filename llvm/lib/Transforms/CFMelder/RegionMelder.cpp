@@ -811,8 +811,6 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
          (Plan.Segments.empty() &&
           (Plan.LeftBB->size() > 1 || Plan.RightBB->size() > 1))))
       return false;
-    // U2b: dynamic wavefront counts already capture loop frequency; loop weight
-    // 1+depth is deleted.
     OutGain = CM.evaluate(Plan.Cost.toCostTerms());
     if (OutOuterCredit)
       *OutOuterCredit = Plan.Cost.OuterBranchCredit;
@@ -871,7 +869,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
     for (unsigned IsoIdx = 0; IsoIdx < IsoList->size(); ++IsoIdx) {
       const RegionIsomorphism &Iso = (*IsoList)[IsoIdx];
 
-      // U2c: Admissible O(|R|) region-level upper bound BEFORE calling ILP on
+      // Admissible O(|R|) region-level upper bound BEFORE calling ILP on
       // any block pair in this isomorphism.
       struct IsoPairInfo {
         BasicBlock *BL;
