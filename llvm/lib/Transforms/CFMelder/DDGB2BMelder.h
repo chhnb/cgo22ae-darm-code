@@ -248,14 +248,6 @@ public:
                                            BasicBlock *FalseBB,
                                            BasicBlock *InsertAtEnd);
 
-  /// Bottom-up GPU cost-modeled flattening of divergent side-effect-free
-  /// diamonds, triangles, and multi-way if/else-if ladders (e.g., shared-memory
-  /// boundary GEP/ALU ladders) into branchless select + CSE straight-line code.
-  static bool flattenDivergentPureDiamonds(Function &F, DominatorTree &DT,
-                                           PostDominatorTree &PDT, LoopInfo &LI,
-                                           const TargetTransformInfo &TTI,
-                                           bool ForceMerging);
-
   /// Suppress audit logging & JSON dumping during dry-run Tree DP scoring.
   /// Optional OrigFnName preserves FNV-1a plan lookup on cloned sandbox functions.
   void setSilentDryRun(bool S, StringRef OrigFnName = "") {

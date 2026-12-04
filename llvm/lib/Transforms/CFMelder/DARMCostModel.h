@@ -248,12 +248,6 @@ struct DARMCostModel {
   // (s_xor_b64 = 1.0; 0.0 when operand is CmpInst or Constant).
   double NonFoldableFlipXorCost = 1.0;
 
-  // --- Pure diamond / ladder branchless flattening knobs ---
-  bool EnablePureDiamondFlatten = true; // Enable bottom-up branchless flattening of pure diamonds
-  unsigned PureFlatMaxBlockInsts = 96;  // Max non-terminator insts in a block after flattening
-  unsigned PureFlatMaxSelects = 8;      // Max non-trivial PHI selects per flattened pure branch
-  double PureFlatBranchBenefit = 8.0;   // EXEC-mask + branch elimination benefit for pure flattening
-
   // --- Solver structural knobs ---
   unsigned MaxBranchSplitsPerBlock = 16;// Max guarded branch segments HMAX per B2B merge
   bool EnableBranchCoalescing = true;   // Coalesce legally reorderable fragmented BRANCH segments

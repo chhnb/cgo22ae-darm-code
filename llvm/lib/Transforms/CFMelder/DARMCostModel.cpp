@@ -119,22 +119,17 @@ const DARMCostModel &llvm::getDARMCostModel() {
     M.CostSelectUnit = 4.0;
     M.CostSplit1Way = interpOcc(M.ActiveOccupancy, kBr1DivCycles);
     M.CostSplit2Way = interpOcc(M.ActiveOccupancy, kBr2DivCycles);
-    M.PureFlatBranchBenefit = M.CostSplit2Way;
     M.SafeRMWLoadPer32bWord = interpOcc(M.ActiveOccupancy, kLoadScratch32Cycles);
     M.NonFoldableFlipXorCost = 4.0;
   } else {
     M.CostSelectUnit = 1.0;
     M.CostSplit1Way = 4.0;
     M.CostSplit2Way = 7.0;
-    M.PureFlatBranchBenefit = 8.0;
     M.SafeRMWLoadPer32bWord = 3.0;
     M.NonFoldableFlipXorCost = 1.0;
   }
 
   M.MinNetGainThreshold = 0.0;
-  M.EnablePureDiamondFlatten = true;
-  M.PureFlatMaxBlockInsts = 96;
-  M.PureFlatMaxSelects = 8;
   M.MaxBranchSplitsPerBlock = 16;
   M.EnableBranchCoalescing = true;
   M.LagrangianMaxIters = OptLagrangianMaxIters;
