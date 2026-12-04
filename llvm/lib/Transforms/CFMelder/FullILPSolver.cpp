@@ -1851,4 +1851,49 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
 #endif
 }
 
+FullILPResult FullILPStage1Solver::solve(const Stage1Instance &Inst,
+                                         unsigned CompatPairCount,
+                                         const FullILPConfig &Cfg) const {
+  return solveFullILP2Way(Inst, CompatPairCount, Cfg);
+}
+
+FullILPResult LagFlowStage1Solver::solve(const Stage1Instance &Inst,
+                                         unsigned /*CompatPairCount*/,
+                                         const FullILPConfig &Cfg) const {
+  FullILPResult Out;
+  if (Inst.Cands.empty())
+    return Out;
+
+  Stage1LagConfig SCfg;
+  SCfg.MaxIters = Cfg.LagMaxIters;
+  SCfg.AuditCert = Cfg.AuditLagCert;
+  Stage1LagResult Res = solveStage1Lagrangian(Inst, SCfg);
+
+  if (Cfg.AuditLagCert) {
+    double GapPct = (Res.DualUB > Res.PrimalObj && Res.DualUB > 1e-6)
+                        ? 100.0 * (Res.DualUB - Res.PrimalObj) / Res.DualUB
+                        : 0.0;
+    llvm::errs() << "LAG_CERT fn=" << Inst.Fn << " L=" << Inst.L
+                 << " R=" << Inst.R << " NL=" << Inst.NL << " NR=" << Inst.NR
+                 << " C=" << Inst.Cands.size() << " S=" << Inst.Selects.size()
+                 << " iters=" << Res.Iters << " feas=" << (Res.Feasible ? 1 : 0)
+                 << " cert=" << (Res.Certified ? 1 : 0) << " bl=0"
+                 << " primal=" << llvm::format("%.4f", Res.PrimalObj)
+                 << " dual=" << llvm::format("%.4f", Res.DualUB)
+                 << " gap_pct=" << llvm::format("%.2f", GapPct)
+                 << " cyc_cuts=" << Res.CycCuts
+                 << " merged=" << Res.Matching.size() << "\n";
+  }
+
+  Out.Valid = Res.Feasible;
+  Out.Certified = Res.Certified;
+  Out.FallbackLag = true;
+  Out.Status = "LagFlow";
+  Out.ObjFull = Res.PrimalObj;
+  Out.DualBound = Res.DualUB;
+  if (Res.Feasible)
+    Out.Pairs = std::move(Res.Matching);
+  return Out;
+}
+
 } // namespace darm_stage1

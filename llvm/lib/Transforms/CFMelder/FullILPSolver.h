@@ -88,6 +88,32 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
                                unsigned CompatPairCount,
                                const FullILPConfig &Cfg);
 
+/// Unified Stage-1 solver interface: takes a canonical Stage1Instance and
+/// returns a Stage-1 matching (and optional direct 2-way guard/layer schedule).
+class Stage1Solver {
+public:
+  virtual ~Stage1Solver() = default;
+  virtual FullILPResult solve(const Stage1Instance &Inst,
+                              unsigned CompatPairCount,
+                              const FullILPConfig &Cfg) const = 0;
+};
+
+/// Exact 2-way guard-segment MILP solver (HiGHS) with centralized LagFlow
+/// fallback when HiGHS is unavailable, |P| > MaxCompatPairs, or deterministic
+/// budget is exhausted.
+class FullILPStage1Solver final : public Stage1Solver {
+public:
+  FullILPResult solve(const Stage1Instance &Inst, unsigned CompatPairCount,
+                      const FullILPConfig &Cfg) const override;
+};
+
+/// Lagrangian relaxation + s-t MinCut + dependency-aware NW solver.
+class LagFlowStage1Solver final : public Stage1Solver {
+public:
+  FullILPResult solve(const Stage1Instance &Inst, unsigned CompatPairCount,
+                      const FullILPConfig &Cfg) const override;
+};
+
 } // namespace darm_stage1
 
 #endif // LLVM_TRANSFORMS_CFMELDER_FULLILPSOLVER_H

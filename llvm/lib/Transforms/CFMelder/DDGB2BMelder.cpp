@@ -1144,24 +1144,49 @@ static void solveB2BStage1Matching(
   if (S1Inst.Cands.empty())
     return;
 
-  if (UseBuiltinILP && darm_stage1::isBuiltinHiGHSAvailable()) {
-    std::string HashHex = darm_stage1::computeStage1StructuralHash(
+  const bool UseILP = UseBuiltinILP && darm_stage1::isBuiltinHiGHSAvailable();
+  const darm_stage1::FullILPStage1Solver ILPSolver;
+  const darm_stage1::LagFlowStage1Solver LagSolver;
+  const darm_stage1::Stage1Solver &Solver =
+      UseILP ? static_cast<const darm_stage1::Stage1Solver &>(ILPSolver)
+             : static_cast<const darm_stage1::Stage1Solver &>(LagSolver);
+
+  darm_stage1::FullILPConfig ICfg;
+  ICfg.IsCanonicalDiamond = Ctx.IsCanonicalDiamond;
+  ICfg.CostSplit1Way = Ctx.CM.CostSplit1Way;
+  ICfg.CostSplit2Way = Ctx.CM.CostSplit2Way;
+  ICfg.OuterBranchCredit = Ctx.OuterBrNorm;
+  ICfg.MaxBranchSplits = Ctx.CM.MaxBranchSplitsPerBlock;
+  ICfg.LagMaxIters = Ctx.CM.LagrangianMaxIters;
+  ICfg.MaxMipNodes = ILPMaxNodes.getValue();
+  ICfg.SafetyTimeoutSec = std::max(600.0, ILPTimeLimit.getValue());
+  ICfg.MaxCompatPairs = ILPMaxCands.getValue();
+  ICfg.AuditLagCert = AuditLagrangianCert;
+
+  std::string HashHex;
+  bool WasCached = false;
+  darm_stage1::FullILPResult Res;
+
+  if (UseILP) {
+    HashHex = darm_stage1::computeStage1StructuralHash(
         S1Inst, Ctx.IsCanonicalDiamond, HashFnNameOverride.str());
     std::string CacheKey =
         HashHex + "|" + (Ctx.IsCanonicalDiamond ? "1" : "0") + "|" +
+        std::to_string(static_cast<int64_t>(
+            std::llround(S1Inst.UnmodeledExitSel * 1000.0))) +
+        "|" +
         std::to_string(
-            static_cast<int64_t>(std::llround(S1Inst.UnmodeledExitSel * 1000.0))) +
-        "|" + std::to_string(static_cast<int64_t>(std::llround(Ctx.OuterBrNorm * 10000.0))) +
-        "|" + std::to_string(static_cast<int64_t>(std::llround(Ctx.NMerged * 100.0))) +
+            static_cast<int64_t>(std::llround(Ctx.OuterBrNorm * 10000.0))) +
+        "|" +
+        std::to_string(
+            static_cast<int64_t>(std::llround(Ctx.NMerged * 100.0))) +
         "|" + std::to_string(ILPMaxLpIters.getValue()) + "|" +
         std::to_string(ILPMaxNodes.getValue());
 
-    bool WasCached = false;
-    darm_stage1::FullILPResult ILPRes;
     if (PassState) {
       auto ItC = PassState->ILPCache.find(CacheKey);
       if (ItC != PassState->ILPCache.end()) {
-        ILPRes = ItC->second;
+        Res = ItC->second;
         WasCached = true;
       }
     }
@@ -1171,19 +1196,12 @@ static void solveB2BStage1Matching(
           PassState ? PassState->FnILPLpItersUsed : LocalFallbackUsed;
       const int64_t FnCap = ILPFnMaxLpIters.getValue();
       if (FnCap > 0 && FnUsed >= FnCap) {
-        ILPRes.Valid = false;
-        ILPRes.Certified = false;
-        ILPRes.FallbackLag = true;
-        ILPRes.Status = "FallbackLag(fn_budget)";
-        ILPRes.LimitHit = "fn_budget";
+        Res.Valid = false;
+        Res.Certified = false;
+        Res.FallbackLag = true;
+        Res.Status = "FallbackLag(fn_budget)";
+        Res.LimitHit = "fn_budget";
       } else {
-        darm_stage1::FullILPConfig ICfg;
-        ICfg.IsCanonicalDiamond = Ctx.IsCanonicalDiamond;
-        ICfg.CostSplit1Way = Ctx.CM.CostSplit1Way;
-        ICfg.CostSplit2Way = Ctx.CM.CostSplit2Way;
-        ICfg.OuterBranchCredit = Ctx.OuterBrNorm;
-        ICfg.MaxBranchSplits = Ctx.CM.MaxBranchSplitsPerBlock;
-        ICfg.LagMaxIters = Ctx.CM.LagrangianMaxIters;
         int64_t BlkCap = ILPMaxLpIters.getValue();
         if (FnCap > 0) {
           int64_t FnRem = std::max<int64_t>(1, FnCap - FnUsed);
@@ -1191,86 +1209,74 @@ static void solveB2BStage1Matching(
         } else {
           ICfg.MaxLpIters = BlkCap;
         }
-        ICfg.MaxMipNodes = ILPMaxNodes.getValue();
-        ICfg.SafetyTimeoutSec = std::max(600.0, ILPTimeLimit.getValue());
-        ICfg.MaxCompatPairs = ILPMaxCands.getValue();
-        ICfg.AuditLagCert = AuditLagrangianCert;
-        ILPRes = darm_stage1::solveFullILP2Way(S1Inst, CompatPairCount, ICfg);
-        FnUsed += ILPRes.LpIters;
-        if (FnCap > 0 && ILPRes.LimitHit == "lp_iters" && FnUsed >= FnCap &&
-            (BlkCap <= 0 || ILPRes.LpIters < BlkCap)) {
-          ILPRes.LimitHit = "fn_budget";
-          if (ILPRes.FallbackLag)
-            ILPRes.Status = "FallbackLag(fn_budget)";
+        Res = Solver.solve(S1Inst, CompatPairCount, ICfg);
+        FnUsed += Res.LpIters;
+        if (FnCap > 0 && Res.LimitHit == "lp_iters" && FnUsed >= FnCap &&
+            (BlkCap <= 0 || Res.LpIters < BlkCap)) {
+          Res.LimitHit = "fn_budget";
+          if (Res.FallbackLag)
+            Res.Status = "FallbackLag(fn_budget)";
         }
         if (PassState)
-          PassState->ILPCache.emplace(CacheKey, ILPRes);
+          PassState->ILPCache.emplace(CacheKey, Res);
       }
     }
 
     if (!SilentDryRun &&
-        (AuditILPSolve || AuditDDGScheduler ||
-         ILPRes.LimitHit == "time_limit")) {
-      bool SkippedHiGHS = (ILPRes.LimitHit == "max_cands" ||
-                           ILPRes.LimitHit == "fn_budget" ||
-                           ILPRes.LimitHit == "no_highs");
+        (AuditILPSolve || AuditDDGScheduler || Res.LimitHit == "time_limit")) {
+      bool SkippedHiGHS =
+          (Res.LimitHit == "max_cands" || Res.LimitHit == "fn_budget" ||
+           Res.LimitHit == "no_highs");
       double TLRatio =
           (!SkippedHiGHS && ILPTimeLimit.getValue() > 0.0)
-              ? (ILPRes.SolveMs / (ILPTimeLimit.getValue() * 1000.0))
+              ? (Res.SolveMs / (ILPTimeLimit.getValue() * 1000.0))
               : 0.0;
       errs() << "ILP_SOLVE hash=" << HashHex << " fn=" << S1Inst.Fn
              << " L=" << S1Inst.L << " R=" << S1Inst.R
              << " NL=" << Ctx.DDGL.Insts.size()
-             << " NR=" << Ctx.DDGR.Insts.size()
-             << " status=" << ILPRes.Status
-             << " certified=" << (ILPRes.Certified ? 1 : 0)
-             << " obj=" << format("%.6f", ILPRes.ObjFull)
-             << " dual=" << format("%.6f", ILPRes.DualBound)
-             << " gap_pct=" << format("%.4f", ILPRes.GapPct)
-             << " nodes=" << ILPRes.MipNodes
-             << " lp_iters=" << ILPRes.LpIters
-             << " ms=" << format("%.2f", ILPRes.SolveMs)
+             << " NR=" << Ctx.DDGR.Insts.size() << " status=" << Res.Status
+             << " certified=" << (Res.Certified ? 1 : 0)
+             << " obj=" << format("%.6f", Res.ObjFull)
+             << " dual=" << format("%.6f", Res.DualBound)
+             << " gap_pct=" << format("%.4f", Res.GapPct)
+             << " nodes=" << Res.MipNodes << " lp_iters=" << Res.LpIters
+             << " ms=" << format("%.2f", Res.SolveMs)
              << " tl_ratio=" << format("%.4f", TLRatio)
-             << " limit=" << ILPRes.LimitHit
-             << " fallback_lag=" << (ILPRes.FallbackLag ? 1 : 0)
+             << " limit=" << Res.LimitHit
+             << " fallback_lag=" << (Res.FallbackLag ? 1 : 0)
              << " cached=" << (WasCached ? 1 : 0) << "\n";
     }
-
-    if (ILPRes.Valid && !ILPRes.FallbackLag) {
-      OutDirectPlan.Valid = true;
-      OutDirectPlan.HashHex = HashHex;
-      OutDirectPlan.Status = ILPRes.Status;
-      OutDirectPlan.ObjFull = ILPRes.ObjFull;
-      OutDirectPlan.PlanH = ILPRes.PlanH;
-      for (const auto &SK : ILPRes.SegKinds)
-        OutDirectPlan.PlanSegKinds.push_back(SK);
-      for (size_t I = 0; I < ILPRes.Pairs.size(); ++I) {
-        unsigned UU = ILPRes.Pairs[I].first;
-        unsigned VV = ILPRes.Pairs[I].second;
-        OutQAPRes.Matching.push_back({UU, VV});
-        OutDirectPlan.PairSwap[{UU, VV}] = (ILPRes.PairSwap[I] != 0);
-      }
-      OutDirectPlan.GL.assign(ILPRes.GL.begin(), ILPRes.GL.end());
-      OutDirectPlan.GR.assign(ILPRes.GR.begin(), ILPRes.GR.end());
-      OutDirectPlan.HL.assign(ILPRes.HL.begin(), ILPRes.HL.end());
-      OutDirectPlan.HR.assign(ILPRes.HR.begin(), ILPRes.HR.end());
-      OutDirectPlan.ExitConst = 0.0;
-      OutDirectPlan.UnmodeledExitSel = 0.0;
-      OutQAPRes.QAPObjective = OutDirectPlan.ObjFull;
-      OutQAPRes.AcyclicComponents = OutQAPRes.Matching.size();
-    } else if (ILPRes.Valid && ILPRes.FallbackLag) {
-      for (const auto &P : ILPRes.Pairs)
-        OutQAPRes.Matching.push_back({P.first, P.second});
-      OutQAPRes.QAPObjective = ILPRes.ObjFull;
-      OutQAPRes.AcyclicComponents = OutQAPRes.Matching.size();
-    }
   } else {
-    darm_qap::LagrangianFlowConfig LagCfg;
-    LagCfg.CostSelectUnit = Ctx.CM.CostSelectUnit;
-    LagCfg.SpecAlpha = 0.0;
-    LagCfg.MaxIters = Ctx.CM.LagrangianMaxIters;
-    LagCfg.AuditCert = AuditLagrangianCert;
-    OutQAPRes = darm_qap::solveLagrangianFlowOnInstance(S1Inst, LagCfg);
+    Res = Solver.solve(S1Inst, CompatPairCount, ICfg);
+  }
+
+  if (Res.Valid && !Res.FallbackLag) {
+    OutDirectPlan.Valid = true;
+    OutDirectPlan.HashHex = HashHex;
+    OutDirectPlan.Status = Res.Status;
+    OutDirectPlan.ObjFull = Res.ObjFull;
+    OutDirectPlan.PlanH = Res.PlanH;
+    for (const auto &SK : Res.SegKinds)
+      OutDirectPlan.PlanSegKinds.push_back(SK);
+    for (size_t I = 0; I < Res.Pairs.size(); ++I) {
+      unsigned UU = Res.Pairs[I].first;
+      unsigned VV = Res.Pairs[I].second;
+      OutQAPRes.Matching.push_back({UU, VV});
+      OutDirectPlan.PairSwap[{UU, VV}] = (Res.PairSwap[I] != 0);
+    }
+    OutDirectPlan.GL.assign(Res.GL.begin(), Res.GL.end());
+    OutDirectPlan.GR.assign(Res.GR.begin(), Res.GR.end());
+    OutDirectPlan.HL.assign(Res.HL.begin(), Res.HL.end());
+    OutDirectPlan.HR.assign(Res.HR.begin(), Res.HR.end());
+    OutDirectPlan.ExitConst = 0.0;
+    OutDirectPlan.UnmodeledExitSel = 0.0;
+    OutQAPRes.QAPObjective = OutDirectPlan.ObjFull;
+    OutQAPRes.AcyclicComponents = OutQAPRes.Matching.size();
+  } else if (Res.Valid && Res.FallbackLag) {
+    for (const auto &P : Res.Pairs)
+      OutQAPRes.Matching.push_back({P.first, P.second});
+    OutQAPRes.QAPObjective = Res.ObjFull;
+    OutQAPRes.AcyclicComponents = OutQAPRes.Matching.size();
   }
 }
 
