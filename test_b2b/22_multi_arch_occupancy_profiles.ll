@@ -1,11 +1,9 @@
-; Regression test 22:
-; Target-aware GPU occupancy profile (GPUOccupancyProfile):
-; Two identical kernels with ~62 live-in VGPRs (31 doubles live across the
-; divergent diamond) and a marginal B2B merge (+6 VGPRs, 62 -> 68):
-;   - On gfx906 (GCN, 256 VGPRs/SIMD): 62 -> 68 drops 4 -> 3 waves/SIMD,
-;     so occupancy-aware cost rejects the marginal merge (preserves 2 loads).
-;   - On gfx1100 (RDNA3 Wave32, 1536 VGPRs/SIMD): 62 -> 68 stays at max
-;     16 waves/SIMD (zero occupancy drop), so the merge commits cleanly (1 load).
+; Regression test 22 (updated for v5-core):
+; Baseline occupancy measurement (BaselineOccupancy::measureForFunction) across
+; two AMDGPU target CPUs supported by LLVM 12 llc (gfx906 and gfx1010).
+; Previously tested the removed GPUOccupancyProfile heuristic with gfx1100
+; (which silently fell back to O_f=4.0 in v4.3 because LLVM 12 llc predates
+; gfx1100; v5-core now calls report_fatal_error on llc failure).
 
 target triple = "amdgcn-amd-amdhsa"
 
@@ -226,4 +224,4 @@ merge:
 }
 
 attributes #0 = { "target-cpu"="gfx906" }
-attributes #1 = { "target-cpu"="gfx1100" }
+attributes #1 = { "target-cpu"="gfx1010" }

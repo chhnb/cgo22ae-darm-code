@@ -16,7 +16,6 @@
 #define LLVM_TRANSFORMS_CFMELDER_REGIONGROUPINGDP_H
 
 #include "MultiWayMelder.h"
-#include "SpillChecker.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -64,21 +63,11 @@ struct RegionGroupingDPStats {
   DenseMap<unsigned, unsigned> ArmCountHist;
 };
 
-struct RegionGroupingCandidate {
-  double Gain = 0.0;
-  SmallVector<TreePlanStep, 16> Plan;
-  bool MergedAtNode = false;
-  char ChoiceChar = 'a'; // 'a' = skip/children, 'b' = orig, 'c' = best, 'm' = multiway DP
-};
-
 struct RegionGroupingNodeResult {
   double BestGain = 0.0;
   SmallVector<TreePlanStep, 16> BestPlan;
   bool MergedAtNode = false;
   char ChoiceChar = 'a'; // 'a' = skip, 'b' = orig, 'c' = best, 'm' = multiway DP
-  /// Remaining feasible/untested candidates sorted descending by Gain
-  /// (RankedCandidates[0] matches the selected BestPlan when non-empty).
-  SmallVector<RegionGroupingCandidate, 8> RankedCandidates;
 };
 
 /// Unified region-level interval DP invoked by CFMelder's TreeDP on every
@@ -87,10 +76,7 @@ struct RegionGroupingNodeResult {
 class RegionGroupingDP {
 public:
   /// Solve a single merge point U bottom-up using its children's already-solved
-  /// optimal DP values and plans. When SpillCheck is active (v4.2c), candidate
-  /// options at U are sorted descending by Gain and verified in-place in a
-  /// sandbox llc run ("candidate + U's subtree plan", all other regions
-  /// untouched); the first non-spilling candidate becomes U's choice.
+  /// optimal DP values and plans.
   static RegionGroupingNodeResult solveNode(
       Function &F, BasicBlock *NodeBB, DominatorTree &DT,
       PostDominatorTree &PDT, LoopInfo &LI, const TargetTransformInfo &TTI,
@@ -101,15 +87,7 @@ public:
       const DenseMap<BasicBlock *, SmallVector<TreePlanStep, 16>> &NodeBestPlan,
       const SmallVectorImpl<BasicBlock *> &DirectChildren,
       const DenseMap<BasicBlock *, SmallVector<BasicBlock *, 4>> &AllChildren,
-      RegionGroupingDPStats &Stats, SpillChecker *SpillCheck = nullptr);
-
-  /// Execute Plan in an isolated sandbox clone of F and verify
-  /// Spill(sandbox) <= SpillCheck.getBaselineSpill().
-  static bool checkPlanFeasibleInSandbox(
-      Function &F, ArrayRef<TreePlanStep> Plan, const TargetTransformInfo &TTI,
-      bool ForceMerging, bool SkipUniformBranch,
-      bool NoSimplifyCFG, SpillChecker &SpillCheck,
-      uint64_t *OutSpill = nullptr);
+      RegionGroupingDPStats &Stats);
 
   /// Execute a single TreePlanStep inside TargetF (real function or sandbox
   /// clone), updating DT/PDT/LI and optionally running SimplifyCFG.

@@ -219,6 +219,7 @@ def generate_all_irs(
         "v43_greedy":   ("v43",       False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false", "-darm-audit-spill"], False),
         "v43_tier_l1":  ("v43",       False, MAIN_FLAGS + ["-darm-global-load-tier=l1", "-darm-audit-spill"], False),
         "v43_tier_hbm": ("v43",       False, MAIN_FLAGS + ["-darm-global-load-tier=hbm", "-darm-audit-spill"], False),
+        "v5_core":      ("v43",       False, MAIN_FLAGS, False),
     }
 
     active_variants = selected_variants or [
