@@ -469,3 +469,70 @@ The prebuilt `bench_hip` runner does not instrument hardware per-branch dynamic 
 | `Boost-SasPoint5 (65K unif01)` | `0.8552x (S)` / `0.8493x (S)` | **0% on sign (`x < 0`) & outer (`|x| >= 1`) branches** (18 of 22 intervals dead); ~100% only within the 4 sub-intervals of `[0, 1)` | Uniform random `x ∈ [0, 1)` never enters `x < 0` or `|x| >= 1`. Static `p = 1.0` merges across dead intervals that `Base_c` skips for free via `s_cbranch_execz`. |
 
 On all 4 OOD kernels where fixed `O = 2.0` produced distinct `.hsaco` binaries (`MapAiry`, `SasPoint5`, `vLLM`, `SW2D`), `v5_main` achieves **`1.0038x`** geomean over `v43_static` (`4 FASTER / 2 NOISE / 2 SLOWER`), independently validating fixed `O = 2.0`.
+
+---
+
+## Round 5 (`c13`–`c18`): Structural Simplification (Zero Behavior Change)
+
+All six commits (`c13`–`c18`) preserve **100% byte-identical IR** to `c11` across all 41 inputs (32 dev configs + 9 OOD kernels) on every active variant (`v5_main`, `v5_insts`, `v5_lagflow`, `v5_occ1`, `v5_occ4`, `v5_tier_l1`, `v5_tier_hbm`; plus `v5_greedy` through `c16`), pass all 78 unit tests, and pass 24/24 under-load determinism checks (8-way parallel + 4 CPU-burn stress processes).
+
+### 1. Per-Commit Metrics (`c11` → `c18`)
+
+| Commit | SHA | Summary | Files | LOC | `cl::opt` (incl. `extern`) | Byte-Identity Gate | Unit / Stress-Det |
+|---|---|---|---:|---:|---:|---|---|
+| `c11` *(base)* | `daa4d8f2c` | Round 4 baseline (fixed `O=2.0`, 0 subprocesses) | 25 | 20,043 | 35 | golden ref (328 hashes) | 78/78 / 96/96 |
+| `c13` | `fef1f949c` | Deduplicate utilities into `CFMelderUtils`; eliminate global mutable state (`DDGPassState`, by-value `getDARMCostModel()`, `constexpr IdenticalTypesOnly`) | 25 | 20,006 (`-37`) | 35 | **328/328** (41×8) | 78/78 / 24/24 |
+| `c14` | `ec0067f4b` | Split `DDGB2BMelder::planBlockPair` (1,754 → 115 lines) into 11 explicit stage functions | 25 | 20,097 (`+91`) | 35 | **328/328** (41×8) | 78/78 / 24/24 |
+| `c15` | `92c271518` | Split `meldMultiWayPattern` (1,467 → 160 lines) into stage helpers; deduplicate dispatch-block hoisting | 25 | 20,064 (`-33`) | 35 | **328/328** (41×8) | 78/78 / 24/24 |
+| `c16` | `30ec0d710` | Unify ILP & LagFlow behind `darm_stage1::Stage1Solver`; delete unreachable `ForceNonSpec` paths & unused `isAMDGPUInlineConst` / `solveLagrangianFlowOnInstance` | 25 | 19,934 (`-130`) | 35 | **328/328** (41×8) | 78/78 / 24/24 |
+| `c17` *(revertible)* | `e42275b1a` | Remove greedy mode (`-darm-region-tree-dp=false`, `MultiWayMelder::run`, `v5_greedy`) | 25 | 19,765 (`-169`) | 34 (`-1`) | **287/287** (41×7) | 78/78 / 24/24 |
+| `c18` *(revertible)* | `eed265535` | Remove SW mode (`-cfmelder-b2b-mode`, `-dump-seq-align-stats`, `NeedlemanWunsch.h`, `InstrMeldingProfitabilityModel`, `linearizeBb`, SW branches; keep `SmithWaterman.h` for `RegionAnalyzer`) | **24** | **19,385** (`-380`, `-658` vs `c11`, **`-4,134` vs `v4.3`**) | **31** (`-3`, 29 defs + 2 `extern`) | **287/287** (41×7) | 78/78 / 24/24 |
+
+### 2. Top-10 Largest Functions Progression (`c11` → `c18`)
+
+| Rank | `c11` (Baseline) | `c14` (after splitting `planBlockPair`) | `c15`–`c16` (after splitting `meldMultiWayPattern`) | `c18` (Final) |
+|---:|---|---|---|---|
+| 1 | `DDGB2BMelder::planBlockPair` (**1,751**) | `meldMultiWayPattern` (**1,467**) | `solveFullILP2Way` (**855**) | `solveFullILP2Way` (**855**) |
+| 2 | `meldMultiWayPattern` (**1,466**) | `solveFullILP2Way` (855) | `RegionGroupingDP::solveNode` (556) | `RegionGroupingDP::solveNode` (556) |
+| 3 | `solveFullILP2Way` (855) | `RegionGroupingDP::solveNode` (556) | `CFMelder.cpp:runImpl` (493) | `RegionMelder::evaluateMergeGainImpl` (479) |
+| 4 | `RegionGroupingDP::solveNode` (556) | `CFMelder.cpp:runImpl` (493) | `RegionMelder::evaluateMergeGainImpl` (481) | `CFMelder.cpp:runImpl` (**369**) |
+| 5 | `CFMelder.cpp:runImpl` (491) | `RegionMelder::evaluateMergeGainImpl` (481) | `MultiWayMelder::applyIntervalGrouping` (364) | `MultiWayMelder::applyIntervalGrouping` (364) |
+| 6 | `RegionMelder::evaluateMergeGainImpl` (481) | `MultiWayMelder::applyIntervalGrouping` (364) | `RegionComparator::compare` (346) | `getGFX906CycleWeight` (317) |
+| 7 | `MultiWayMelder::applyIntervalGrouping` (364) | `RegionComparator::compare` (346) | `getGFX906CycleWeight` (317) | `tryMeldOpaqueTailElseIfPair` (314) |
+| 8 | `RegionComparator::compare` (346) | `getGFX906CycleWeight` (317) | `tryMeldOpaqueTailElseIfPair` (314) | `planMultiWaySandboxTrajectory` (313) |
+| 9 | `getGFX906CycleWeight` (317) | `tryMeldOpaqueTailElseIfPair` (314) | `planMultiWaySandboxTrajectory` (313) | `RegionComparator::compare` (**298**) |
+| 10 | `tryMeldOpaqueTailElseIfPair` (314) | `DARMCostModel::getInstructionWeight` (274) | `DARMCostModel::getInstructionWeight` (274) | `DARMCostModel::getInstructionWeight` (274) |
+
+### 3. Global Mutable State Audit (`c13`)
+
+- **Eliminated in `c13`:**
+  1. `DARMCostModel.cpp:93` (`static DARMCostModel M;`) → replaced with by-value `DARMCostModel getDARMCostModel()`.
+  2. `InstructionMatch.h:15` (`static bool IdenticalTypesOnly;`) → never mutated; changed to `static constexpr bool IdenticalTypesOnly = true;`.
+  3. `DDGB2BMelder.cpp:94` (`static thread_local int64_t *ActiveFnILPBudget`) & `DDGB2BMelder.cpp:1128` (`static std::map<...> ILPCache`) → replaced with stack-local `DDGPassState` created in `runImpl` and passed explicitly through `RegionGroupingDP`, `MultiWayMelder`, `RegionMelder`, and `DDGB2BMelder`.
+- **Remaining globals (cannot be removed due to LLVM pass ABI):**
+  1. `CFMelder.cpp:113`: `static char CFMelderLegacyPass::ID` — required by LLVM Legacy `FunctionPass` registration (`PassRegistry`).
+  2. `RegionMelder.cpp:32–36`: 5 `STATISTIC(...)` counters — standard LLVM pass statistics (read only by `opt -stats`, never read by optimization logic).
+  3. 29 `cl::opt<...>` flag definitions — LLVM command-line options (immutable after `cl::ParseCommandLineOptions`).
+
+### 4. Reachability Audit & Deleted Unreachable Paths (`c14`–`c16`, `c18`)
+
+- **`c14` (`planBlockPair` scheduling paths — BOTH retained):**
+  - Audited with `-darm-audit-ddg` across all 41 inputs (32 dev + 9 OOD):
+    - `v5_main`: **ILP direct path (`scheduleILPDirect`) hit 1,117 times across 39/41 inputs**; **Stage-2 default path (`scheduleStage2Default`) hit 392 times across 25/41 inputs** (via LagFlow fallback on `max_cands`/`fn_budget`/`lp_iters`, empty candidates, and all-speculative competition).
+    - `v5_lagflow`: **Stage-2 default path hit 1,556 times across 40/41 inputs** (`ilp-direct = 0`).
+  - Because both paths are actively reached in production, both are retained as clean, separate stage functions.
+- **`c16` (unreachable paths deleted with static proof):**
+  - `Stage1LagConfig::ForceNonSpec` and `LagrangianFlowConfig::ForceNonSpec` (branchless equality mode in `LagrangianFlowMatcher.h`): initialized to `false` and **never set to `true` anywhere in the repository** (0 callers). Deleted all `ForceNonSpec` branches, the `NonSpecL`/`NonSpecR` Dinic cardinality pre-check, `coversAllNonSpec`, and `DivergedInfeasible` guard.
+  - `darm_qap::isAMDGPUInlineConst` (0 callers, superseded by `DARMCostModel::isAMDGPUInline32bWord`) and `darm_qap::solveLagrangianFlowOnInstance` (replaced by `darm_stage1::LagFlowStage1Solver::solve`).
+- **`c18` (SW-only files/code audit):**
+  - Deleted `NeedlemanWunsch.h` (0 callers across the repo), `InstrMeldingProfitabilityModel`, `linearizeBb`, `-cfmelder-b2b-mode`, `-dump-seq-align-stats`, and all SW-only branches.
+  - Retained `SmithWaterman.h` and `SeqAlignmentUtils.h` because `RegionAnalyzer::computeSARegionMatch` (`RegionAnalyzer.cpp:435`) uses `SmithWaterman<Region *>` for sub-region sequence alignment in R2R melding.
+
+### 5. Simplification Candidates Deferred (Would Change Behavior)
+
+Per Round 5 zero-behavior-change rules, the following opportunities were identified and **intentionally left untouched**:
+1. **`MultiWayMelder::evaluateIntervalRowInSandbox` / `applyIntervalGrouping` vs `MultiWayPredSynthesizer`:** `applyIntervalGrouping` and `evaluateIntervalRowInSandbox` synthesize interval predicates (`mw.int.pref`, `mw.int.arm`) in slightly different SSA emission order than `MultiWayPredSynthesizer`; unifying them would rename/reorder IR instructions and break byte-identity.
+2. **Dead `MultiWayMode` (`-darm-multiway-mode`) enum values (`LeftToRight`, `RightToLeft`, `Off`):** `MultiWayMode` defaults to `Auto` and is never changed in any paper/v5 variant, but deleting the flag or unused branches would change CLI surface.
+3. **`RegionAnalyzer` `SimilarityThreshold` (`-cfmelder-similarity-threshold`):** still gates B2R post-dominator preference (`+0.05` bonus at `RegionAnalyzer.cpp:600`); removing it could alter B2R target selection on multi-candidate blocks.
+4. **Unused private fields `TTI`, `DT`, `LI` in `DDGB2BMelder`:** left for API stability with existing constructor call sites (purely cosmetic; zero runtime impact).
+5. **Coherent-input static `p = 1.0` over-merging:** static `p = 1.0` assumes every divergent branch diverges on every wavefront; avoiding regressions on 0%-divergence coherent inputs (see `KNOWN_ISSUES.md §3.11`) requires either dynamic profiling or runtime divergence guarding, which changes optimization behavior.
