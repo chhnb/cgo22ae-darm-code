@@ -255,9 +255,15 @@ public:
     HashFnNameOverride = OrigFnName.str();
   }
 
-  /// Reset the deterministic per-function ILP LP-iteration budget counter at
-  /// the start of processing a function in CFMelder.
-  static void resetFunctionILPBudget(StringRef FnName);
+  /// RAII per-runImpl local function ILP LP-iteration budget counter.
+  struct ScopedFnILPBudget {
+    int64_t Used = 0;
+    int64_t *Prev = nullptr;
+    ScopedFnILPBudget();
+    ~ScopedFnILPBudget();
+    ScopedFnILPBudget(const ScopedFnILPBudget &) = delete;
+    ScopedFnILPBudget &operator=(const ScopedFnILPBudget &) = delete;
+  };
 
 private:
   const TargetTransformInfo *TTI;

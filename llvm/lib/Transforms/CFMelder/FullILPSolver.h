@@ -44,16 +44,12 @@ struct FullILPConfig {
   double OuterBranchCredit = -1.0;
   unsigned MaxBranchSplits = 16;
   unsigned LagMaxIters = 50;
-  /// Primary deterministic budget: base cumulative LP simplex iterations per
-  /// block, scaled inversely with block size NL+NR:
-  ///   EffMaxLpIters = clamp(MaxLpIters * 100 / max(100, NL + NR), 8000, MaxLpIters)
-  /// Enforced via HiGHS interrupt callbacks so root-node LP/cut loops also
-  /// stop deterministically before any wall-clock limit. 0 = unlimited.
+  /// Deterministic per-block LP simplex iteration limit (0 = unlimited).
   int64_t MaxLpIters = 120000;
-  /// Secondary deterministic MIP node limit per block (0 = unlimited).
+  /// Deterministic MIP node limit per block (0 = unlimited).
   int64_t MaxMipNodes = 2000;
-  /// Wall-clock safety net in seconds (logged explicitly whenever triggered).
-  double TimeLimitSec = 60.0;
+  /// Hard wall-clock safety cap in seconds (aborts via report_fatal_error).
+  double SafetyTimeoutSec = 600.0;
   unsigned MaxCompatPairs = 25000;
   bool AuditLagCert = false;
 };

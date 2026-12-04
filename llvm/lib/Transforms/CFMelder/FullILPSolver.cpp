@@ -8,6 +8,7 @@
 
 #include "FullILPSolver.h"
 #include "DARMCostModel.h"
+#include "llvm/Support/ErrorHandling.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -550,8 +551,7 @@ static FullILPResult makeResultFromDerived(const Stage1Instance &Inst,
 
 #ifdef DARM_HAVE_HIGHS
 
-static void configureDeterministicHiGHS(Highs &H, int64_t MaxNodes,
-                                        double TimeLimitSec) {
+static void configureDeterministicHiGHS(Highs &H, int64_t MaxNodes) {
   H.setOptionValue("output_flag", false);
   H.setOptionValue("threads", 1);
   H.setOptionValue("random_seed", 0);
@@ -559,67 +559,82 @@ static void configureDeterministicHiGHS(Highs &H, int64_t MaxNodes,
   H.setOptionValue("mip_abs_gap", 1e-6);
   if (MaxNodes > 0)
     H.setOptionValue("mip_max_nodes", static_cast<HighsInt>(MaxNodes));
-  H.setOptionValue("time_limit", std::max(0.1, TimeLimitSec));
   H.changeObjectiveSense(ObjSense::kMaximize);
 }
 
-/// Run HiGHS under a deterministic cumulative LP simplex-iteration budget via
-/// interrupt callbacks so root-node LP/cut loops also terminate deterministically
-/// before the wall-clock safety net.
-static HighsModelStatus runHiGHSWithIterBudget(Highs &H, int64_t MaxLpIters,
-                                               bool IsMIP,
-                                               int64_t &ConsumedIters,
-                                               bool &HitIterLimit) {
+/// Run HiGHS under purely deterministic budgets:
+///   - LP  (!IsMIP): bounded by `simplex_iteration_limit`.
+///   - MIP (IsMIP):  bounded by `mip_max_nodes` (configured by caller).
+/// A large hard wall-clock safety cap (default 600s) aborts via
+/// `report_fatal_error` if ever hit, so wall-clock timing can never silently
+/// alter the returned solution.
+static HighsModelStatus runHiGHSWithDeterministicBudget(
+    Highs &H, int64_t MaxLpIters, bool IsMIP, double SafetyTimeoutSec,
+    int64_t &ConsumedIters, bool &HitIterLimit) {
   HitIterLimit = false;
   ConsumedIters = 0;
+  double HardCap = std::max(600.0, SafetyTimeoutSec);
+  H.setOptionValue("time_limit", HardCap);
   if (MaxLpIters > 0) {
-    bool Triggered = false;
-    int64_t CumSimplex = 0;
-    int64_t PrevSimplex = 0;
-    HighsCallbackFunctionType CB =
-        [MaxLpIters, &Triggered, &CumSimplex, &PrevSimplex](
-            int CbType, const std::string &, const HighsCallbackOutput *DataOut,
-            HighsCallbackInput *DataIn, void *) {
-          if (!DataOut || !DataIn)
-            return;
-          if (CbType == kCallbackMipInterrupt) {
-            if (DataOut->mip_total_lp_iterations >= MaxLpIters ||
-                CumSimplex >= MaxLpIters) {
-              Triggered = true;
-              DataIn->user_interrupt = true;
+    H.setOptionValue(
+        "simplex_iteration_limit",
+        static_cast<HighsInt>(std::min<int64_t>(MaxLpIters, 2000000000LL)));
+    if (IsMIP) {
+      bool Triggered = false;
+      int64_t CumSimplex = 0;
+      int64_t PrevSimplex = 0;
+      HighsCallbackFunctionType CB =
+          [MaxLpIters, &Triggered, &CumSimplex, &PrevSimplex](
+              int CbType, const std::string &,
+              const HighsCallbackOutput *DataOut, HighsCallbackInput *DataIn,
+              void *) {
+            if (!DataOut || !DataIn)
+              return;
+            if (CbType == kCallbackMipInterrupt) {
+              if (DataOut->mip_total_lp_iterations >= MaxLpIters ||
+                  CumSimplex >= MaxLpIters) {
+                Triggered = true;
+                DataIn->user_interrupt = true;
+              }
+            } else if (CbType == kCallbackSimplexInterrupt) {
+              int64_t Cur =
+                  std::max<int64_t>(0, DataOut->simplex_iteration_count);
+              if (Cur >= PrevSimplex)
+                CumSimplex += (Cur - PrevSimplex);
+              else
+                CumSimplex += Cur;
+              PrevSimplex = Cur;
+              if (CumSimplex >= MaxLpIters) {
+                Triggered = true;
+                DataIn->user_interrupt = true;
+              }
             }
-          } else if (CbType == kCallbackSimplexInterrupt) {
-            int64_t Cur =
-                std::max<int64_t>(0, DataOut->simplex_iteration_count);
-            if (Cur >= PrevSimplex)
-              CumSimplex += (Cur - PrevSimplex);
-            else
-              CumSimplex += Cur;
-            PrevSimplex = Cur;
-            if (CumSimplex >= MaxLpIters) {
-              Triggered = true;
-              DataIn->user_interrupt = true;
-            }
-          }
-        };
-    H.setOptionValue("simplex_iteration_limit",
-                     static_cast<HighsInt>(std::min<int64_t>(MaxLpIters, 2000000000LL)));
-    H.setCallback(CB, nullptr);
-    H.startCallback(kCallbackSimplexInterrupt);
-    if (IsMIP)
+          };
+      H.setCallback(CB, nullptr);
+      H.startCallback(kCallbackSimplexInterrupt);
       H.startCallback(kCallbackMipInterrupt);
-    H.run();
-    H.stopCallback(kCallbackSimplexInterrupt);
-    if (IsMIP)
+      H.run();
+      H.stopCallback(kCallbackSimplexInterrupt);
       H.stopCallback(kCallbackMipInterrupt);
-    HitIterLimit =
-        Triggered || (H.getModelStatus() == HighsModelStatus::kInterrupt);
+      HitIterLimit =
+          Triggered || (H.getModelStatus() == HighsModelStatus::kInterrupt);
+    } else {
+      H.run();
+      if (H.getModelStatus() == HighsModelStatus::kIterationLimit)
+        HitIterLimit = true;
+    }
   } else {
     H.run();
   }
+  HighsModelStatus St = H.getModelStatus();
+  if (St == HighsModelStatus::kTimeLimit) {
+    llvm::report_fatal_error(
+        "FullILPSolver: HiGHS exceeded hard wall-clock safety cap (" +
+        std::to_string(static_cast<int>(HardCap)) + "s)");
+  }
   const HighsInfo &Info = H.getInfo();
   ConsumedIters = std::max<int64_t>(0, Info.simplex_iteration_count);
-  return H.getModelStatus();
+  return St;
 }
 
 static void addCliqueAggregatedSelectRows(
@@ -760,11 +775,11 @@ static Stage1OldRes solveStage1OldILP(
     if (S.IsExit)
       ExitConst += S.Sigma;
 
-  auto buildModel = [&](bool WithTopo, double RemSec,
+  auto buildModel = [&](bool WithTopo,
                         int64_t RemNodes) -> std::unique_ptr<Highs> {
     auto HP = std::make_unique<Highs>();
     Highs &H = *HP;
-    configureDeterministicHiGHS(H, RemNodes, RemSec);
+    configureDeterministicHiGHS(H, RemNodes);
     std::vector<double> Lo(TotalVars, 0.0), Hi(TotalVars, 1.0);
     H.addVars(static_cast<HighsInt>(TotalVars), Lo.data(), Hi.data());
     for (unsigned M = 0; M < NumC; ++M) {
@@ -838,21 +853,15 @@ static Stage1OldRes solveStage1OldILP(
     return HP;
   };
 
-  double RemSec = Cfg.TimeLimitSec - elapsedMs(T0) / 1000.0;
   int64_t RemNodes = Cfg.MaxMipNodes;
   int64_t RemIters = MaxLpIters;
-  auto HP = buildModel(/*WithTopo=*/false, std::max(0.1, RemSec), RemNodes);
+  auto HP = buildModel(/*WithTopo=*/false, RemNodes);
   bool UsedTopo = false;
   unsigned Cuts = 0;
   std::vector<unsigned> Chosen;
 
   for (unsigned Iter = 0; Iter < 32; ++Iter) {
     Highs &H = *HP;
-    RemSec = Cfg.TimeLimitSec - elapsedMs(T0) / 1000.0;
-    if (RemSec <= 0.05 && Iter > 0) {
-      Out.LimitHit = "time_limit";
-      break;
-    }
     if (MaxLpIters > 0 && RemIters <= 0 && Iter > 0) {
       Out.LimitHit = "lp_iters";
       break;
@@ -861,15 +870,14 @@ static Stage1OldRes solveStage1OldILP(
       Out.LimitHit = "node_limit";
       break;
     }
-    H.setOptionValue("time_limit", std::max(0.1, RemSec));
     if (Cfg.MaxMipNodes > 0)
       H.setOptionValue("mip_max_nodes",
                        static_cast<HighsInt>(std::max<int64_t>(1, RemNodes)));
     int64_t CallIters = 0;
     bool HitIter = false;
-    HighsModelStatus St = runHiGHSWithIterBudget(
+    HighsModelStatus St = runHiGHSWithDeterministicBudget(
         H, MaxLpIters > 0 ? std::max<int64_t>(1, RemIters) : 0, /*IsMIP=*/true,
-        CallIters, HitIter);
+        Cfg.SafetyTimeoutSec, CallIters, HitIter);
     const HighsInfo &Info = H.getInfo();
     int64_t Nodes = std::max<int64_t>(0, Info.mip_node_count);
     Out.MipNodes += Nodes;
@@ -893,8 +901,6 @@ static Stage1OldRes solveStage1OldILP(
     if (ColVal.size() < TotalVars) {
       if (HitIter)
         Out.LimitHit = "lp_iters";
-      else if (St == HighsModelStatus::kTimeLimit)
-        Out.LimitHit = "time_limit";
       else if (St != HighsModelStatus::kOptimal)
         Out.LimitHit = "node_limit";
       break;
@@ -915,18 +921,12 @@ static Stage1OldRes solveStage1OldILP(
         Out.Optimal = true;
       else if (HitIter)
         Out.LimitHit = "lp_iters";
-      else if (St == HighsModelStatus::kTimeLimit)
-        Out.LimitHit = "time_limit";
       else
         Out.LimitHit = "node_limit";
       break;
     }
     if (HitIter) {
       Out.LimitHit = "lp_iters";
-      break;
-    }
-    if (St == HighsModelStatus::kTimeLimit) {
-      Out.LimitHit = "time_limit";
       break;
     }
     if (St != HighsModelStatus::kOptimal) {
@@ -936,8 +936,8 @@ static Stage1OldRes solveStage1OldILP(
 
     Cuts++;
     if (Cuts >= 3 && !UsedTopo && (NL + NR) <= 120) {
-      RemSec = std::max(0.1, Cfg.TimeLimitSec - elapsedMs(T0) / 1000.0);
-      HP = buildModel(/*WithTopo=*/true, RemSec, std::max<int64_t>(1, RemNodes));
+      HP = buildModel(/*WithTopo=*/true,
+                      Cfg.MaxMipNodes > 0 ? std::max<int64_t>(1, RemNodes) : 0);
       UsedTopo = true;
       continue;
     }
@@ -1215,11 +1215,11 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
   if (!BestWS)
     considerWS(&EmptyDer);
 
-  auto build2WayModel = [&](bool IsMIP, bool WithTopo, double RemSec,
+  auto build2WayModel = [&](bool IsMIP, bool WithTopo,
                             int64_t RemNodes) -> std::unique_ptr<Highs> {
     auto HP = std::make_unique<Highs>();
     Highs &H = *HP;
-    configureDeterministicHiGHS(H, IsMIP ? RemNodes : 0, RemSec);
+    configureDeterministicHiGHS(H, IsMIP ? RemNodes : 0);
 
     std::vector<double> Lo(TotalVars, 0.0), Hi(TotalVars, 1.0);
     for (unsigned U = 0; U < NL; ++U) {
@@ -1574,14 +1574,12 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
   }
 
   // A4: LP relaxation fast cutoff (under deterministic LP-iter budget)
-  double RemSec = Cfg.TimeLimitSec - elapsedMs(T0) / 1000.0;
-  auto HLP = build2WayModel(/*IsMIP=*/false, /*WithTopo=*/false,
-                            std::max(0.1, RemSec), 0);
+  auto HLP = build2WayModel(/*IsMIP=*/false, /*WithTopo=*/false, 0);
   int64_t LPIters = 0;
   bool HitLPIter = false;
-  HighsModelStatus LPSt = runHiGHSWithIterBudget(
+  HighsModelStatus LPSt = runHiGHSWithDeterministicBudget(
       *HLP, Cfg.MaxLpIters > 0 ? std::max<int64_t>(1, remLpIters()) : 0,
-      /*IsMIP=*/false, LPIters, HitLPIter);
+      /*IsMIP=*/false, Cfg.SafetyTimeoutSec, LPIters, HitLPIter);
   TotalLpIters += LPIters;
   if (A1Active && LPSt == HighsModelStatus::kInfeasible) {
     return makeResultFromDerived(Inst, *A1Inc, "Optimal(cutoff)",
@@ -1606,9 +1604,8 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
   int64_t RemNodes =
       Cfg.MaxMipNodes > 0 ? std::max<int64_t>(1, Cfg.MaxMipNodes - TotalNodes)
                           : 0;
-  RemSec = std::max(0.1, Cfg.TimeLimitSec - elapsedMs(T0) / 1000.0);
   auto HMIPP = build2WayModel(/*IsMIP=*/true, /*WithTopo=*/StartWithTopo,
-                              RemSec, RemNodes);
+                              RemNodes);
   bool UsedTopo = StartWithTopo;
   unsigned Cuts = 0;
   bool SubInfeasible = false;
@@ -1620,11 +1617,6 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
 
   for (unsigned Iter = 0; Iter < 32; ++Iter) {
     Highs &HMIP = *HMIPP;
-    RemSec = Cfg.TimeLimitSec - elapsedMs(T0) / 1000.0;
-    if (RemSec <= 0.05 && Iter > 0) {
-      LimitHit = "time_limit";
-      break;
-    }
     if (Cfg.MaxLpIters > 0 && remLpIters() <= 0) {
       LimitHit = "lp_iters";
       break;
@@ -1633,16 +1625,15 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
       LimitHit = "node_limit";
       break;
     }
-    HMIP.setOptionValue("time_limit", std::max(0.1, RemSec));
     if (Cfg.MaxMipNodes > 0)
       HMIP.setOptionValue(
           "mip_max_nodes",
           static_cast<HighsInt>(std::max<int64_t>(1, RemNodes)));
     int64_t CallIters = 0;
     bool HitIter = false;
-    HighsModelStatus St = runHiGHSWithIterBudget(
+    HighsModelStatus St = runHiGHSWithDeterministicBudget(
         HMIP, Cfg.MaxLpIters > 0 ? std::max<int64_t>(1, remLpIters()) : 0,
-        /*IsMIP=*/true, CallIters, HitIter);
+        /*IsMIP=*/true, Cfg.SafetyTimeoutSec, CallIters, HitIter);
     const HighsInfo &Info = HMIP.getInfo();
     int64_t Nodes = std::max<int64_t>(0, Info.mip_node_count);
     TotalNodes += Nodes;
@@ -1660,8 +1651,6 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
     if (ColVal.size() < TotalVars) {
       if (HitIter)
         LimitHit = "lp_iters";
-      else if (St == HighsModelStatus::kTimeLimit)
-        LimitHit = "time_limit";
       else
         LimitHit = "node_limit";
       break;
@@ -1681,18 +1670,12 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
         MipOptimal = true;
       else if (HitIter)
         LimitHit = "lp_iters";
-      else if (St == HighsModelStatus::kTimeLimit)
-        LimitHit = "time_limit";
       else
         LimitHit = "node_limit";
       break;
     }
     if (HitIter) {
       LimitHit = "lp_iters";
-      break;
-    }
-    if (St == HighsModelStatus::kTimeLimit) {
-      LimitHit = "time_limit";
       break;
     }
     if (St != HighsModelStatus::kOptimal) {
@@ -1702,8 +1685,7 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
 
     Cuts++;
     if (Cuts >= 3 && !UsedTopo && (NL + NR) <= 120) {
-      RemSec = std::max(0.1, Cfg.TimeLimitSec - elapsedMs(T0) / 1000.0);
-      HMIPP = build2WayModel(/*IsMIP=*/true, /*WithTopo=*/true, RemSec,
+      HMIPP = build2WayModel(/*IsMIP=*/true, /*WithTopo=*/true,
                              Cfg.MaxMipNodes > 0 ? std::max<int64_t>(1, RemNodes)
                                                  : 0);
       UsedTopo = true;

@@ -81,9 +81,9 @@ static cl::opt<int64_t> ILPMaxNodes(
     cl::desc("Secondary deterministic MIP node limit for built-in HiGHS solver"));
 
 static cl::opt<double> ILPTimeLimit(
-    "darm-ilp-time-limit", cl::init(60.0), cl::Hidden,
-    cl::desc("Per-block wall-clock safety-net time limit (seconds) for built-in "
-             "HiGHS solver (logged whenever triggered)"));
+    "darm-ilp-time-limit", cl::init(600.0), cl::Hidden,
+    cl::desc("Hard wall-clock safety cap (seconds, min 600s) for built-in "
+             "HiGHS solver; aborts via report_fatal_error if exceeded"));
 
 static cl::opt<unsigned> ILPMaxCands(
     "darm-ilp-max-cands", cl::init(25000), cl::Hidden,
@@ -91,13 +91,15 @@ static cl::opt<unsigned> ILPMaxCands(
 
 } // namespace llvm
 
-static std::map<std::string, int64_t> &getFnILPBudgetMap() {
-  static std::map<std::string, int64_t> Map;
-  return Map;
+static thread_local int64_t *ActiveFnILPBudget = nullptr;
+
+DDGB2BMelder::ScopedFnILPBudget::ScopedFnILPBudget()
+    : Used(0), Prev(ActiveFnILPBudget) {
+  ActiveFnILPBudget = &Used;
 }
 
-void DDGB2BMelder::resetFunctionILPBudget(StringRef FnName) {
-  getFnILPBudgetMap()[FnName.str()] = 0;
+DDGB2BMelder::ScopedFnILPBudget::~ScopedFnILPBudget() {
+  ActiveFnILPBudget = Prev;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1122,9 +1124,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
           "|" + std::to_string(static_cast<int64_t>(std::llround(OuterBrNorm * 10000.0))) +
           "|" + std::to_string(static_cast<int64_t>(std::llround(NMerged * 100.0))) +
           "|" + std::to_string(ILPMaxLpIters.getValue()) + "|" +
-          std::to_string(ILPMaxNodes.getValue()) + "|" +
-          std::to_string(
-              static_cast<int>(std::llround(ILPTimeLimit.getValue() * 10.0)));
+          std::to_string(ILPMaxNodes.getValue());
       static std::map<std::string, darm_stage1::FullILPResult> ILPCache;
       bool WasCached = false;
       auto ItC = ILPCache.find(CacheKey);
@@ -1133,7 +1133,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
         ILPRes = ItC->second;
         WasCached = true;
       } else {
-        int64_t &FnUsed = getFnILPBudgetMap()[FnKey];
+        int64_t LocalFallbackUsed = 0;
+        int64_t &FnUsed =
+            ActiveFnILPBudget ? *ActiveFnILPBudget : LocalFallbackUsed;
         const int64_t FnCap = ILPFnMaxLpIters.getValue();
         if (FnCap > 0 && FnUsed >= FnCap) {
           ILPRes.Valid = false;
@@ -1157,7 +1159,7 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
             ICfg.MaxLpIters = BlkCap;
           }
           ICfg.MaxMipNodes = ILPMaxNodes.getValue();
-          ICfg.TimeLimitSec = ILPTimeLimit.getValue();
+          ICfg.SafetyTimeoutSec = std::max(600.0, ILPTimeLimit.getValue());
           ICfg.MaxCompatPairs = ILPMaxCands.getValue();
           ICfg.AuditLagCert = AuditLagrangianCert;
           ILPRes = darm_stage1::solveFullILP2Way(S1Inst, CompatPairCount, ICfg);
