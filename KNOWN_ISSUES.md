@@ -57,3 +57,9 @@ Per the freeze discipline, the items below are **documented honestly rather than
 | **8** | **Verified TreeDP structural approximations (`2a`, `2b`, contiguous `switch` intervals)** | **已知局限（已定量核查）** (`v4.1`) | Audited on 32 dev configs: `0/39` nodes had non-trivial intermediate fold unlocking R2R (`2a`); `0/32` configs changed Round-1 TreeDP choice from Round-2 inner merges (`2b`); `RegionGroupingDP` solves exact contiguous 1D intervals ($O(n^3)$, $n \le 16$, `0` greedy fallbacks). |
 | **9** | **PHI incoming-block pointer-ordered containers (mitigated)** | **仍未解决（已缓解）** | Internal pointer-ordered containers in `RegionReplicator.cpp` / `MultiWayMelder.cpp` are fully mitigated by `canonicalizePHIIncomingOrder` in `CFMelder.cpp` (`0` diffs across 5× sequential & 8-way concurrent SHA-256 checks on all 3 frozen tags). |
 | **10** | **NVPTX cost tables unmeasured** | **仍未解决** (`U1a–v4.3`) | Cycle, instruction-weight, and select tables are empirically measured on `gfx906`; NVPTX retains unmeasured legacy estimates. |
+
+---
+
+## 4. `exp/v5-core` Simplification Notes
+
+On branch `exp/v5-core` (derived from `release/v4.3-clean`), PGO (`DARMProfile.{h,cpp}`) and sandbox register-pressure/scratch-spill feasibility constraints (`SpillChecker.{h,cpp}`, `ocml` stubs, in-DP `RankedCandidates`, root-override fallback, and pre-flatten sandbox check) have been removed, leaving only static `p = 1.0` execution frequencies and single-pass baseline occupancy measurement (`BaselineOccupancy.{h,cpp}`). See `experiments/v5_core/REPORT.md` for full V1–V4 results (`-2,542` LOC, `llc` calls `645 → 42`, 32-config geomean `1.1146x` vs `1.1155x` for `v43_static`; `su2_ausm_up` regresses `1.0000x → 0.9756x` due to unlinked `@__ocml_*` baseline $O_f$ shift without `ocml` stubs).
