@@ -289,7 +289,8 @@ def main():
     for op, bname, k, iters, occs in cases:
         out[op] = {}
         N = k * iters
-        for occ in ([args.occupancy] if args.occupancy else occs):
+        requested_occs = [args.occupancy] if args.occupancy else occs
+        for occ in requested_occs:
             mt = run_rp(exe, [op, occ, LDS_FOR_OCC[occ], iters], wdir, pmc, f"s_{op}_o{occ}")
             oe = min(occ, hw_occ(mt["vgpr"], mt["sgpr"], max(LDS_FOR_OCC[occ], mt["lds"])))
             if oe < occ:
@@ -301,7 +302,7 @@ def main():
             o_waves = mt["waves"] / 240.0
             c = max(0.0, mt["grbm"] - mb["grbm"]) / (o_waves * N)
             out[op][str(occ)] = {"o_eff": round(o_waves, 3), "vgpr": mt["vgpr"], "cyc_per_op": round(c, 3)}
-        print(f"[SUPP] {op:18s}: " + " ".join(f"O{o}={out[op][str(o)]['cyc_per_op']:.2f}" for o in occs), flush=True)
+        print(f"[SUPP] {op:18s}: " + " ".join(f"O{o}={out[op][str(o)]['cyc_per_op']:.2f}" for o in requested_occs), flush=True)
     args.out_json.write_text(json.dumps(out, indent=2))
     print("SUPP DONE")
 
