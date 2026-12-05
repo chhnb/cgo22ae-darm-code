@@ -201,27 +201,33 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     TemporaryDispatchPair::Cost Cost;
     SmallVector<uint64_t, 16> RegionIDs;
   };
+  struct StaticCost {
+    double Instructions = 0.0;
+    double Phis = 0.0;
+    double Dispatch = 0.0;
+    double total() const { return Instructions + Phis + Dispatch; }
+  };
   auto staticCost = [&](const Function &Fn) {
     const DARMCostModel CM = getDARMCostModel();
     const DataLayout &DL = F.getParent()->getDataLayout();
-    double Sum = 0.0;
+    StaticCost Cost;
     for (const BasicBlock &BB : Fn)
       for (const Instruction &I : BB) {
         if (auto *PN = dyn_cast<PHINode>(&I)) {
           if (PN->getNumIncomingValues() > 1)
             for (unsigned J = 1; J < PN->getNumIncomingValues(); ++J)
-              Sum += CM.getSelectCost(PN->getIncomingValue(0),
-                                      PN->getIncomingValue(J), DL);
+              Cost.Phis += CM.getSelectCost(PN->getIncomingValue(0),
+                                            PN->getIncomingValue(J), DL);
         } else if (auto *BI = dyn_cast<BranchInst>(&I)) {
           if (BI->isConditional())
-            Sum += CM.CostSplit2Way;
+            Cost.Dispatch += CM.CostSplit2Way;
         } else if (auto *SI = dyn_cast<SwitchInst>(&I)) {
-          Sum += SI->getNumCases() * CM.CostSplit2Way;
+          Cost.Dispatch += SI->getNumCases() * CM.CostSplit2Way;
         } else if (!I.isTerminator()) {
-          Sum += CM.getInstructionWeight(&I, DL);
+          Cost.Instructions += CM.getInstructionWeight(&I, DL);
         }
       }
-    return Sum;
+    return Cost;
   };
   auto instructionCount = [](const Function &Fn) {
     unsigned Count = 0;
@@ -441,7 +447,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
                                     DispatchK2Only))
       report_fatal_error("CFMelder v7 lost selected dispatch point");
     collectRegionIDs(Best.Root, DP.Join, Touched);
-    double BeforeCost = 0.0;
+    StaticCost BeforeCost;
     if (AuditGain) {
       ValueToValueMapTy VMap;
       Function *AuditBefore = CloneFunction(&F, VMap);
@@ -460,6 +466,8 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     TemporaryDispatchPair Prepared(DT, PDT, &PassState);
     if (!Gate) {
       if (!Prepared.prepare(DP, Best.Left, Best.Right, Divergent)) {
+        if (AuditGain)
+          report_fatal_error("CFMelder v7 selected pair could not prepare");
         FailedCommits.insert(Best.CacheKey);
         ++CommitFailures;
         continue;
@@ -513,6 +521,8 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     }
     if (!Applied) {
       Prepared.rollback();
+      if (AuditGain)
+        report_fatal_error("CFMelder v7 selected pair failed to commit");
       FailedCommits.insert(Best.CacheKey);
       ++CommitFailures;
       continue;
@@ -530,14 +540,19 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     if (TTI.hasBranchDivergence())
       GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
     if (AuditGain) {
-      double Actual = BeforeCost - staticCost(F);
+      StaticCost AfterCost = staticCost(F);
+      double Actual = BeforeCost.total() - AfterCost.total();
       double Error = Best.Gain - Actual;
       AuditErrorSum += Error;
       AuditErrorMax = std::max(AuditErrorMax, std::abs(Error));
       AuditSignFlips += Actual <= 0.0;
       AuditOverestimates += Error > 1e-9;
       errs() << "AUDIT_GAIN fn=" << F.getName() << " estimate=" << Best.Gain
-             << " actual=" << Actual << " error=" << Error << "\n";
+             << " actual=" << Actual << " error=" << Error
+             << " delta_insts=" << BeforeCost.Instructions - AfterCost.Instructions
+             << " delta_phis=" << BeforeCost.Phis - AfterCost.Phis
+             << " delta_dispatch=" << BeforeCost.Dispatch - AfterCost.Dispatch
+             << "\n";
     }
     rebuildIDs();
     auto After = captureSnaps();

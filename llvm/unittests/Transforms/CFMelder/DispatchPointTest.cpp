@@ -532,6 +532,23 @@ TEST(DispatchPointTest, TemporaryGateBridgesAndRestoresIRExactly) {
   ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
   ASSERT_TRUE(Pair.getGate());
   EXPECT_TRUE(State.FreshDivergentBBs.count(Pair.getGate()));
+  BasicBlock *L2 = nullptr;
+  for (BasicBlock &BB : F)
+    if (BB.getName() == "l2")
+      L2 = &BB;
+  ASSERT_TRUE(L2);
+  bool FoundBridge = false;
+  for (PHINode &PN : Pair.getGate()->phis()) {
+    if (!PN.getType()->isIntegerTy(32))
+      continue;
+    FoundBridge = true;
+    EXPECT_EQ(PN.getIncomingValueForBlock(L2)->getName(), "x");
+    auto *Filler = dyn_cast<ConstantInt>(
+        PN.getIncomingValueForBlock(&F.getEntryBlock()));
+    ASSERT_TRUE(Filler);
+    EXPECT_TRUE(Filler->isZero());
+  }
+  EXPECT_TRUE(FoundBridge);
   EXPECT_FALSE(verifyFunction(F, &errs()));
   Pair.rollback();
   EXPECT_TRUE(State.FreshDivergentBBs.empty());
@@ -588,6 +605,47 @@ TEST(DispatchPointTest, TemporarySwitchGateRestoresDuplicateEdgesAndPhis) {
   M->print(AfterOS, nullptr);
   AfterOS.flush();
   EXPECT_EQ(Before, After);
+}
+
+TEST(DispatchPointTest, TemporarySwitchSelectorUsesSignedNegativeHull) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define i32 @f(i32 %x) {
+    entry:
+      switch i32 %x, label %def [
+        i32 -5, label %a
+        i32 -3, label %a
+        i32 1, label %b
+      ]
+    a:
+      br label %join
+    b:
+      br label %join
+    def:
+      br label %join
+    join:
+      %r = phi i32 [ 1, %a ], [ 2, %b ], [ 0, %def ]
+      ret i32 %r
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  DDGPassState State;
+  TemporaryDispatchPair Pair(DT, PDT, &State);
+  ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
+  std::string IR;
+  raw_string_ostream OS(IR);
+  F.print(OS);
+  OS.flush();
+  EXPECT_NE(IR.find("sub i32 %x, -5"), std::string::npos);
+  EXPECT_NE(IR.find("icmp ule i32"), std::string::npos);
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+  Pair.rollback();
+  EXPECT_FALSE(verifyFunction(F, &errs()));
 }
 
 TEST(DispatchPointTest, TemporaryGatePreservesLoopHeaderBackedgePhi) {
