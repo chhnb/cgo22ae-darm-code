@@ -3,12 +3,22 @@
 ; CHECK-COUNT-2: = select i1
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @ladder_4way_prefix_or(
-; CHECK: br i1 %c0, label %[[SHARED:merged.bb[0-9]*]], label %disp1
-; CHECK: br i1 %c1, label %[[SHARED]], label %disp2
-; CHECK: br i1 %c2, label %[[SHARED]], label %join
-; CHECK-DAG: ret void
-; CHECK-DAG: [[SHARED]]:
-; CHECK: = phi i1 [ true, %entry ], [ true, %disp1 ], [ false, %disp2 ]
+; CHECK: %m = and i32 %tid, 3
+; CHECK-NEXT: %c0 = icmp eq i32 %m, 0
+; CHECK-NEXT: %c1 = icmp eq i32 %m, 1
+; CHECK-NEXT: %[[AB:[0-9]+]] = select i1 %c0, i1 true, i1 %c1
+; CHECK-NEXT: %c2 = icmp eq i32 %m, 2
+; CHECK-NEXT: %[[ANY:[0-9]+]] = select i1 %[[AB]], i1 true, i1 %c2
+; CHECK-NEXT: br i1 %[[ANY]], label %[[SHARED:b2b.shared[0-9]*]], label %join
+; CHECK: [[SHARED]]: {{.*}}preds = %entry
+; CHECK-NEXT: %[[ADDR_AB:[0-9]+]] = select i1 %c0, float addrspace(1)* %A, float addrspace(1)* %B
+; CHECK-NEXT: {{.*}} = select i1 %[[AB]], float addrspace(1)* %[[ADDR_AB]], float addrspace(1)* %C
+; CHECK-NOT: br i1
+; CHECK: br label %join
+; CHECK: join:
+; CHECK-NEXT: %res = phi float [ 0.000000e+00, %entry ], [ {{.*}}, %[[SHARED]] ]
+; CHECK-NOT: br
+; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @r2r_flipped_negated_cond(
 ; CHECK: merged.bb
 ; CHECK: ret void
@@ -17,7 +27,7 @@
 ;  1) Divergent diamond with negated condition (`xor i1 %cmp, true`):
 ;     must emit `select %cmp, R, L` with ZERO `select(xor(...))` and ZERO dead `xor`.
 ;  2) 4-way non-monotonic prefix ladder (`if c0 ... else if c1 ... else if c2 ... else`):
-;     must route all three prefix arms to the same merged block.
+;     must combine the three prefix tests and branch to the merged block once.
 ;  3) Flipped-branch R2R with negated inner condition:
 ;     must unwrap double negation instead of emitting `xor(xor(c, true), true)`.
 target datalayout = "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-ni:7"

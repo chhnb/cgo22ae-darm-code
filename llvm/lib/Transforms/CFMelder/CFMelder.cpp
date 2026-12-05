@@ -544,8 +544,9 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     if (AuditGain && Prepared.getGate()) {
       const auto Actual = Prepared.getCost(F.getParent()->getDataLayout());
       auto equal = [](double A, double B) { return std::abs(A - B) <= 1e-9; };
-      if (instructionCount(F) - BeforeInstCount !=
-              Prepared.createdInstructionCount() ||
+      if (!Gate->getUniquePredecessor() ||
+          instructionCount(F) - BeforeInstCount !=
+              Prepared.netInstructionIncrease() ||
           (DP.K == DispatchPoint::Switch &&
            switchTargetCount(*cast<SwitchInst>(
                DP.DispatchBlocks[0]->getTerminator())) + 1 !=

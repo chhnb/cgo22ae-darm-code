@@ -11,9 +11,12 @@ namespace llvm {
 
 class PostDominatorTree;
 class DominatorTree;
+class Loop;
 class LoopInfo;
 struct DDGPassState;
 class PHINode;
+class BranchInst;
+class MDNode;
 class Use;
 class DataLayout;
 
@@ -79,6 +82,18 @@ class TemporaryDispatchPair {
   LoopInfo &LI;
   DDGPassState *PassState;
   BasicBlock *Gate = nullptr;
+  BasicBlock *ChainJoin = nullptr;
+  BasicBlock *SecondDispatch = nullptr;
+  BranchInst *OriginalBranch = nullptr;
+  SmallVector<Value *, 3> OriginalBranchOperands;
+  BasicBlock *SecondDispatchNext = nullptr;
+  Value *OriginalFirstCondition = nullptr;
+  MDNode *OriginalFirstProfile = nullptr;
+  MDNode *OriginalFirstLoopMD = nullptr;
+  Loop *OriginalSecondLoop = nullptr;
+  SmallVector<unsigned, 4> OriginalLoopPositions;
+  SmallVector<Instruction *, 8> Hoisted;
+  SmallVector<std::pair<PHINode *, unsigned>, 4> ContinuationPhis;
   SmallVector<DispatchEdge, 8> Edges;
   SmallVector<BasicBlock *, 8> OriginalTargets;
   SmallVector<PhiState, 8> Phis;
@@ -86,11 +101,22 @@ class TemporaryDispatchPair {
   DenseMap<Value *, DenseMap<std::pair<const User *, unsigned>, unsigned>> UseOrders;
   void rememberUseOrder(Value *V);
   PHINode *TakePhi = nullptr;
+  PHINode *TestPhi = nullptr;
   SmallVector<PHINode *, 8> EntryPhis;
   SmallVector<PHINode *, 8> BridgePhis;
   SmallVector<Instruction *, 8> Predicates;
   SmallVector<std::pair<Use *, Value *>, 8> RewrittenUses;
   bool MarkedDivergent = false;
+
+  void prepareChain(const DispatchArm &L, const DispatchArm &R);
+  void prepareSpeculativeChain(BranchInst *PBranch, BasicBlock *Rest,
+                               Value *ToLeft, Value *ToRight);
+  void restoreSpeculativeChain();
+  void prepareSwitch(const DispatchArm &L, const DispatchArm &R,
+                     bool UseLeftHull);
+  void moveEntryPhis(BasicBlock *PhiBlock);
+  void bridgeChainUses();
+  void clear();
 
 public:
   struct Cost {
@@ -111,7 +137,7 @@ public:
   void rollback();
   void releaseAfterCommit();
   Cost getCost(const DataLayout &DL) const;
-  unsigned createdInstructionCount() const;
+  unsigned netInstructionIncrease() const;
   BasicBlock *getGate() const { return Gate; }
 };
 

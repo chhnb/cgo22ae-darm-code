@@ -4,11 +4,13 @@
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "gtest/gtest.h"
 
 namespace llvm {
@@ -558,7 +560,7 @@ TEST(DispatchPointTest, ChainStopsAtTwoExtendableSuccessors) {
   }
 }
 
-TEST(DispatchPointTest, ChainKeepsMergedArmWithTwoIncomingEdges) {
+TEST(DispatchPointTest, ChainRecognizesRepeatedEntryWithoutPairingIt) {
   LLVMContext Ctx;
   auto M = parse(R"(
     define void @f(i1 %c0, i1 %c1) {
@@ -586,9 +588,7 @@ TEST(DispatchPointTest, ChainKeepsMergedArmWithTwoIncomingEdges) {
   EXPECT_EQ(DP.Arms[1].Entry->getName(), "c");
   SmallVector<DispatchPoint::Candidate, 4> Candidates;
   DP.candidates(Candidates);
-  ASSERT_EQ(Candidates.size(), 1u);
-  EXPECT_EQ(Candidates[0].Left, 0u);
-  EXPECT_EQ(Candidates[0].Right, 1u);
+  EXPECT_TRUE(Candidates.empty());
 }
 
 TEST(DispatchPointTest, DivergenceStopsAtLeftArm) {
@@ -630,6 +630,7 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
     head:
       br i1 %p, label %a.entry, label %l2
     l2:
+      store i32 %v, i32* %out
       br i1 %q, label %b.entry, label %latch
     a.entry:
       br label %a
@@ -670,6 +671,8 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
   BasicBlock *Gate = Pair.getGate();
   ASSERT_NE(LI.getLoopFor(Head), nullptr);
   EXPECT_EQ(LI.getLoopFor(Gate), LI.getLoopFor(Head));
+  ASSERT_TRUE(Gate->getSinglePredecessor());
+  EXPECT_EQ(LI.getLoopFor(Gate->getSinglePredecessor()), LI.getLoopFor(Head));
   EXPECT_FALSE(verifyFunction(F, &errs()));
 
   auto Existing = parse(R"(
@@ -677,9 +680,10 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
     entry:
       br label %head
     head:
-      br i1 %p, label %gate, label %l2
+      br i1 %p, label %dispatch.join, label %l2
     l2:
-      br i1 %q, label %gate, label %latch
+      store i32 %v, i32* %out
+      br label %dispatch.join
     a.entry:
       br label %a
     a:
@@ -698,8 +702,11 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
       br label %b.end
     b.end:
       br label %latch
-    gate:
+    dispatch.join:
+      %tested = phi i1 [ true, %head ], [ %q, %l2 ]
       %take = phi i1 [ true, %head ], [ false, %l2 ]
+      br i1 %tested, label %gate, label %latch
+    gate:
       br i1 %take, label %a.entry, label %b.entry
     latch:
       br i1 %again, label %head, label %exit
@@ -714,7 +721,7 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
   LoopInfo ExistingLI(ExistingDT);
   BasicBlock *ExistingGate = ExistingF.getEntryBlock()
                                  .getSingleSuccessor()->getTerminator()
-                                 ->getSuccessor(0);
+                                 ->getSuccessor(0)->getTerminator()->getSuccessor(0);
   DDGPassState ExistingState;
   ExistingState.markFreshDivergentBlock(ExistingGate);
   auto evaluate = [](BasicBlock *Block, DominatorTree &D,
@@ -732,6 +739,19 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
                        ExistingState, ExistingGain));
   EXPECT_DOUBLE_EQ(Gain, ExistingGain);
   Pair.rollback();
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+
+  BasicBlock *Second = DP.DispatchBlocks.back();
+  ASSERT_TRUE(isa<StoreInst>(Second->front()));
+  Second->front().eraseFromParent();
+  Loop *L = LI.getLoopFor(Head);
+  auto Before = L->getBlocksVector();
+  ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
+  EXPECT_EQ(Pair.getGate()->getSinglePredecessor(), Head);
+  EXPECT_FALSE(L->contains(Second));
+  Pair.rollback();
+  EXPECT_EQ(LI.getLoopFor(Second), L);
+  EXPECT_EQ(L->getBlocksVector(), Before);
   EXPECT_FALSE(verifyFunction(F, &errs()));
 }
 
@@ -765,24 +785,147 @@ TEST(DispatchPointTest, K2ModeTreatsChainHeadAsOrdinaryBranch) {
   EXPECT_EQ(DP.reusableBranch(0, 1), &F.getEntryBlock());
 }
 
+TEST(DispatchPointTest, SpeculativeChainCombinesConditionsAndRestoresIR) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %p, i32 noundef %v, i32* %out) {
+    entry:
+      br i1 %p, label %a, label %q, !prof !0
+    q:
+      %cmp = icmp eq i32 %v, 3
+      br i1 %cmp, label %b, label %c
+    a:
+      store i32 %v, i32* %out
+      br label %exit
+    b:
+      store i32 %v, i32* %out
+      br label %exit
+    c:
+      %rest = phi i32 [ %v, %q ]
+      store i32 %rest, i32* %out
+      br label %exit
+    exit:
+      ret void
+    }
+    !0 = !{!"branch_weights", i32 1, i32 2}
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  LoopInfo LI(DT);
+  DispatchPoint DP;
+  BasicBlock *P = &F.getEntryBlock();
+  ASSERT_TRUE(DispatchPoint::recognizeAt(P, DT, PDT, DP));
+  ASSERT_EQ(DP.Arms.size(), 3u);
+  ASSERT_EQ(DP.DispatchBlocks.size(), 2u);
+  BasicBlock *Q = DP.DispatchBlocks.back();
+  auto print = [&]() {
+    std::string IR;
+    raw_string_ostream OS(IR);
+    M->print(OS, nullptr, /*ShouldPreserveUseListOrder=*/true);
+    return OS.str();
+  };
+  std::string Before = print();
+  DDGPassState State;
+  TemporaryDispatchPair Pair(DT, PDT, LI, &State);
+  ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
+  BasicBlock *Gate = Pair.getGate();
+  EXPECT_EQ(Gate->getSinglePredecessor(), P);
+  EXPECT_FALSE(Q->getParent());
+  auto *Combined = dyn_cast<BinaryOperator>(
+      cast<BranchInst>(P->getTerminator())->getCondition());
+  ASSERT_TRUE(Combined);
+  EXPECT_EQ(Combined->getOpcode(), Instruction::Or);
+  EXPECT_EQ(Combined->getOperand(0), F.getArg(0));
+  auto *Cmp = dyn_cast<ICmpInst>(Combined->getOperand(1));
+  ASSERT_TRUE(Cmp);
+  EXPECT_EQ(Cmp->getParent(), P);
+  EXPECT_EQ(cast<BranchInst>(Gate->getTerminator())->getCondition(),
+            F.getArg(0));
+  EXPECT_EQ(DP.Arms.back().Entry->getSinglePredecessor(), P);
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+  Pair.rollback();
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+  EXPECT_EQ(print(), Before);
+
+  ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
+  Gate = Pair.getGate();
+  RegionAnalyzer RA(Gate, DT, PDT);
+  RA.computeRegionMatch();
+  ASSERT_TRUE(RA.hasAnyProfitableMatch());
+  RegionMelder RM(RA, nullptr, nullptr, nullptr, &LI, &State);
+  RM.setAllowNegativeGain(true);
+  ASSERT_TRUE(RM.merge(0));
+  Pair.releaseAfterCommit();
+  DT.recalculate(F);
+  PDT.recalculate(F);
+  DispatchPoint Remaining;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(P, DT, PDT, Remaining));
+  EXPECT_EQ(Remaining.reusableBranch(0, 1), P);
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+}
+
+TEST(DispatchPointTest, SpeculativeChainMasksPoisonOnBypass) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %p, i32 %v) {
+    entry:
+      br i1 %p, label %a, label %q
+    q:
+      %cmp = icmp eq i32 %v, 3
+      br i1 %cmp, label %b, label %c
+    a:
+      br label %exit
+    b:
+      br label %exit
+    c:
+      br label %exit
+    exit:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  LoopInfo LI(DT);
+  DispatchPoint DP;
+  BasicBlock *P = &F.getEntryBlock();
+  ASSERT_TRUE(DispatchPoint::recognizeAt(P, DT, PDT, DP));
+  TemporaryDispatchPair Pair(DT, PDT, LI, nullptr);
+  ASSERT_TRUE(Pair.prepare(DP, 0, 1, false));
+  auto *Condition = cast<BranchInst>(P->getTerminator())->getCondition();
+  auto *LogicalOr = dyn_cast<SelectInst>(Condition);
+  ASSERT_TRUE(LogicalOr);
+  EXPECT_EQ(LogicalOr->getCondition(), F.getArg(0));
+  EXPECT_TRUE(cast<ConstantInt>(LogicalOr->getTrueValue())->isOne());
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+  Pair.rollback();
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+}
+
 TEST(DispatchPointTest, TemporaryGateBridgesAndRestoresIRExactly) {
   LLVMContext Ctx;
   auto M = parse(R"(
-    define i32 @f(i1 %c1, i1 %c2, i32 %n) {
+    define i32 @f(i1 %c1, i1 %c2, i32 %n, i32* %in, i32* %out) {
     entry:
       br i1 %c1, label %a, label %l2
     a:
+      store i32 %n, i32* %out
       br label %join
     l2:
-      %x = add i32 %n, 1
+      %x = load i32, i32* %in
       br i1 %c2, label %b, label %c
     b:
       %y = add i32 %x, 2
+      store i32 %y, i32* %out
       br label %join
     c:
+      %z = phi i32 [ %x, %l2 ]
       br label %join
     join:
-      %r = phi i32 [ 0, %a ], [ %x, %b ], [ 3, %c ]
+      %r = phi i32 [ 0, %a ], [ %x, %b ], [ %z, %c ]
       ret i32 %r
     }
   )", Ctx);
@@ -808,11 +951,29 @@ TEST(DispatchPointTest, TemporaryGateBridgesAndRestoresIRExactly) {
     if (BB.getName() == "l2")
       L2 = &BB;
   ASSERT_TRUE(L2);
+  BasicBlock *Gate = Pair.getGate();
+  BasicBlock *ChainJoin = Gate->getSinglePredecessor();
+  ASSERT_TRUE(ChainJoin);
+  EXPECT_EQ(L2->getSingleSuccessor(), ChainJoin);
+  EXPECT_EQ(PDT.getNode(&F.getEntryBlock())->getIDom()->getBlock(), ChainJoin);
+  auto *JBranch = cast<BranchInst>(ChainJoin->getTerminator());
+  auto *Test = cast<PHINode>(JBranch->getCondition());
+  EXPECT_TRUE(cast<ConstantInt>(
+      Test->getIncomingValueForBlock(&F.getEntryBlock()))->isOne());
+  EXPECT_EQ(Test->getIncomingValueForBlock(L2)->getName(), "c2");
+  auto *Select = cast<PHINode>(cast<BranchInst>(Gate->getTerminator())
+                                  ->getCondition());
+  EXPECT_TRUE(cast<ConstantInt>(
+      Select->getIncomingValueForBlock(&F.getEntryBlock()))->isOne());
+  EXPECT_TRUE(cast<ConstantInt>(Select->getIncomingValueForBlock(L2))->isZero());
+  PHINode &RestPhi = *JBranch->getSuccessor(1)->phis().begin();
+  EXPECT_EQ(RestPhi.getIncomingBlock(0), ChainJoin);
   bool FoundBridge = false;
-  for (PHINode &PN : Pair.getGate()->phis()) {
+  for (PHINode &PN : ChainJoin->phis()) {
     if (!PN.getType()->isIntegerTy(32))
       continue;
     FoundBridge = true;
+    EXPECT_EQ(RestPhi.getIncomingValue(0), &PN);
     EXPECT_EQ(PN.getIncomingValueForBlock(L2)->getName(), "x");
     auto *Filler = dyn_cast<ConstantInt>(
         PN.getIncomingValueForBlock(&F.getEntryBlock()));
@@ -820,6 +981,11 @@ TEST(DispatchPointTest, TemporaryGateBridgesAndRestoresIRExactly) {
     EXPECT_TRUE(Filler->isZero());
   }
   EXPECT_TRUE(FoundBridge);
+  DispatchPoint Head;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, Head));
+  SmallVector<DispatchPoint::Candidate, 4> Candidates;
+  Head.candidates(Candidates);
+  EXPECT_TRUE(Candidates.empty());
   EXPECT_FALSE(verifyFunction(F, &errs()));
   Pair.rollback();
   EXPECT_TRUE(State.FreshDivergentBBs.empty());
@@ -829,6 +995,105 @@ TEST(DispatchPointTest, TemporaryGateBridgesAndRestoresIRExactly) {
   M->print(AfterOS, nullptr, /*ShouldPreserveUseListOrder=*/true);
   AfterOS.flush();
   EXPECT_EQ(Before, After);
+
+  ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
+  Gate = Pair.getGate();
+  ChainJoin = Gate->getSinglePredecessor();
+  RegionAnalyzer RA(Gate, DT, PDT);
+  RA.computeRegionMatch();
+  ASSERT_TRUE(RA.hasAnyProfitableMatch());
+  RegionMelder RM(RA, nullptr, nullptr, nullptr, &LI, &State);
+  RM.setAllowNegativeGain(true);
+  ASSERT_TRUE(RM.merge(0));
+  Pair.releaseAfterCommit();
+  ASSERT_FALSE(verifyFunction(F, &errs()));
+  DT.recalculate(F);
+  PDT.recalculate(F);
+  DispatchPoint Remaining;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(ChainJoin, DT, PDT, Remaining));
+  EXPECT_EQ(Remaining.reusableBranch(0, 1), ChainJoin);
+}
+
+TEST(DispatchPointTest, StructuredChainCascade) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %p, i1 %q, i1 %r, i1 %s, i32* %out,
+                   i32 %v) {
+    entry:
+      br i1 %p, label %a.arm, label %next
+    next:
+      store i32 %v, i32* %out
+      br i1 %q, label %third, label %b.arm
+    third:
+      store i32 %v, i32* %out
+      br i1 %r, label %c.arm, label %last
+    last:
+      store i32 %v, i32* %out
+      br i1 %s, label %d.arm, label %e.arm
+    a.arm:
+      store i32 %v, i32* %out
+      br label %exit
+    b.arm:
+      store i32 %v, i32* %out
+      br label %exit
+    c.arm:
+      store i32 %v, i32* %out
+      br label %exit
+    d.arm:
+      store i32 %v, i32* %out
+      br label %exit
+    e.arm:
+      store i32 %v, i32* %out
+      br label %exit
+    exit:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  LoopInfo LI(DT);
+  DDGPassState State;
+  BasicBlock *Root = &F.getEntryBlock();
+  for (unsigned I = 0; I < 3; ++I) {
+    DispatchPoint DP;
+    ASSERT_TRUE(DispatchPoint::recognizeAt(Root, DT, PDT, DP));
+    ASSERT_EQ(DP.Arms.size(), 5u - I);
+    TemporaryDispatchPair Pair(DT, PDT, LI, &State);
+    ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
+    BasicBlock *Gate = Pair.getGate();
+    BasicBlock *Next = Gate->getSinglePredecessor();
+    ASSERT_TRUE(Next);
+    RegionAnalyzer RA(Gate, DT, PDT);
+    RA.computeRegionMatch();
+    ASSERT_TRUE(RA.hasAnyProfitableMatch());
+    RegionMelder RM(RA, nullptr, nullptr, nullptr, &LI, &State);
+    RM.setAllowNegativeGain(true);
+    ASSERT_TRUE(RM.merge(0));
+    Pair.releaseAfterCommit();
+    // Fold the unconditional edge left by the melder, as the driver does.
+    ASSERT_TRUE(Gate->getSingleSuccessor());
+    ASSERT_TRUE(MergeBlockIntoPredecessor(Gate->getSingleSuccessor()));
+    ASSERT_FALSE(verifyFunction(F, &errs()));
+    DT.recalculate(F);
+    PDT.recalculate(F);
+    LI.releaseMemory();
+    LI.analyze(DT);
+    EXPECT_EQ(PDT.getNode(Root)->getIDom()->getBlock(), Next);
+    Root = Next;
+  }
+  DispatchPoint Tail;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(Root, DT, PDT, Tail));
+  ASSERT_EQ(Tail.Arms.size(), 2u);
+  EXPECT_EQ(Tail.reusableBranch(0, 1), Root);
+  for (BasicBlock &BB : F) {
+    unsigned DispatchPreds = 0;
+    for (BasicBlock *Pred : predecessors(&BB))
+      if (auto *Branch = dyn_cast<BranchInst>(Pred->getTerminator()))
+        DispatchPreds += Branch->isConditional();
+    EXPECT_LE(DispatchPreds, 1u);
+  }
 }
 
 TEST(DispatchPointTest, TemporarySwitchGateRestoresDuplicateEdgesAndPhis) {

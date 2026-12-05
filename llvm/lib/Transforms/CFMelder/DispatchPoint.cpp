@@ -5,6 +5,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/PostDominators.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
@@ -295,11 +296,25 @@ bool DispatchPoint::selectHull(unsigned Left, unsigned Right,
   return false;
 }
 
+// The structured rewrite has one exit edge per arm and one continuation
+// edge between the two dispatch blocks. A repeated entry can still be
+// recognized as an arm, but cannot participate in this rewrite.
+static bool canPairChainArms(const DispatchArm &L, const DispatchArm &R) {
+  if (L.InEdges.size() != 1 || R.InEdges.size() != 1)
+    return false;
+  const DispatchEdge &P = L.InEdges.front(), &Q = R.InEdges.front();
+  return P.From == Q.From ||
+         (P.From->getTerminator()->getSuccessor(1 - P.SuccessorIndex) ==
+              Q.From &&
+          Q.From->getSinglePredecessor() == P.From);
+}
+
 void DispatchPoint::candidates(SmallVectorImpl<Candidate> &Out) const {
   Out.clear();
   if (K == Chain) {
     for (unsigned I = 1; I < Arms.size(); ++I)
-      if (Arms[I - 1].Entry != Join && Arms[I].Entry != Join)
+      if (Arms[I - 1].Entry != Join && Arms[I].Entry != Join &&
+          canPairChainArms(Arms[I - 1], Arms[I]))
         Out.push_back({I - 1, I});
     return;
   }
@@ -368,15 +383,10 @@ bool TemporaryDispatchPair::prepare(const DispatchPoint &DP, unsigned Left,
   if (Gate || Left >= DP.Arms.size() || Right >= DP.Arms.size() ||
       Left == Right || DP.reusableBranch(Left, Right) || !DP.Join)
     return false;
-  Edges.clear();
-  OriginalTargets.clear();
-  Phis.clear();
-  UseOrders.clear();
-  EntryPhis.clear();
-  BridgePhis.clear();
-  TakePhi = nullptr;
+  clear();
   const DispatchArm &L = DP.Arms[Left], &R = DP.Arms[Right];
-  if (L.Entry == DP.Join || R.Entry == DP.Join)
+  if (L.Entry == DP.Join || R.Entry == DP.Join ||
+      (DP.K == DispatchPoint::Chain && !canPairChainArms(L, R)))
     return false;
   bool UseLeftHull = false;
   if (DP.K == DispatchPoint::Switch &&
@@ -443,88 +453,222 @@ bool TemporaryDispatchPair::prepare(const DispatchPoint &DP, unsigned Left,
     for (const auto &Incoming : S.Incoming)
       rememberUseOrder(Incoming.first);
 
-  // A bridge may replace existing uses. Save their order before adding any
-  // selector or PHI operands to the same definitions.
-  for (BasicBlock *Block : DP.DispatchBlocks)
-    for (Instruction &I : *Block)
-      if (!I.use_empty() && !I.isTerminator())
-        rememberUseOrder(&I);
-
   Gate = BasicBlock::Create(Ctx, "", F, DP.Join);
   if (Loop *Lp = LI.getLoopFor(DP.DispatchBlocks.front()))
     Lp->addBasicBlockToLoop(Gate, LI);
+  if (DP.K == DispatchPoint::Chain)
+    prepareChain(L, R);
+  else
+    prepareSwitch(L, R, UseLeftHull);
+  moveEntryPhis(SecondDispatch ? ChainJoin : Gate);
+  DT.recalculate(*F);
+  PDT.recalculate(*F);
+  if (ChainJoin)
+    bridgeChainUses();
+
+  assert(Gate->getUniquePredecessor() && "gate must have one predecessor");
+  if (IsDivergent && PassState) {
+    PassState->markFreshDivergentBlock(Gate);
+    if (ChainJoin)
+      PassState->markFreshDivergentBlock(ChainJoin);
+    MarkedDivergent = true;
+  }
+  return true;
+}
+
+void TemporaryDispatchPair::prepareChain(const DispatchArm &L,
+                                         const DispatchArm &R) {
+  const DispatchEdge &PE = Edges[0], &QE = Edges[1];
+  BasicBlock *P = PE.From, *Q = QE.From;
+  SecondDispatch = Q;
+  auto *PBranch = cast<BranchInst>(P->getTerminator());
+  OriginalBranch = cast<BranchInst>(Q->getTerminator());
+  BasicBlock *Rest = OriginalBranch->getSuccessor(1 - QE.SuccessorIndex);
+  for (Value *V : OriginalBranch->operands()) {
+    OriginalBranchOperands.push_back(V);
+    rememberUseOrder(V);
+  }
+  for (Instruction &I : *Q)
+    if (!I.isTerminator() && !I.use_empty())
+      rememberUseOrder(&I);
+
+  auto savePredicate = [&](Value *V) {
+    if (auto *I = dyn_cast<Instruction>(V))
+      Predicates.push_back(I);
+    return V;
+  };
+  LLVMContext &Ctx = P->getContext();
+  Value *ToRight = OriginalBranch->getCondition();
+  bool CanHoist = !Q->hasAddressTaken() &&
+                  llvm::all_of(*Q, [&](const Instruction &I) {
+                    return &I == OriginalBranch ||
+                           (!I.mayHaveSideEffects() &&
+                            isSafeToSpeculativelyExecute(&I));
+                  });
+  if (QE.SuccessorIndex == 1)
+    ToRight = savePredicate(IRBuilder<>(OriginalBranch).CreateNot(ToRight));
+
+  BasicBlock *Dispatch;
+  Value *Selector;
+  if (CanHoist) {
+    OriginalFirstCondition = PBranch->getCondition();
+    rememberUseOrder(OriginalFirstCondition);
+    rememberUseOrder(Q);
+    Selector = OriginalFirstCondition;
+    if (PE.SuccessorIndex == 1)
+      Selector = savePredicate(IRBuilder<>(PBranch).CreateNot(Selector));
+    prepareSpeculativeChain(PBranch, Rest, Selector, ToRight);
+    Dispatch = P;
+  } else {
+    ChainJoin = BasicBlock::Create(Ctx, "", Gate->getParent(), Gate);
+    if (Loop *Lp = LI.getLoopFor(Gate))
+      Lp->addBasicBlockToLoop(ChainJoin, LI);
+    Type *I1 = Type::getInt1Ty(Ctx);
+    Value *True = ConstantInt::getTrue(Ctx);
+    TestPhi = PHINode::Create(I1, 2, "", ChainJoin);
+    TestPhi->addIncoming(True, P);
+    TestPhi->addIncoming(ToRight, Q);
+    TakePhi = PHINode::Create(I1, 2, "", ChainJoin);
+    TakePhi->addIncoming(True, P);
+    TakePhi->addIncoming(ConstantInt::getFalse(Ctx), Q);
+    auto *JoinBranch = BranchInst::Create(Gate, Rest, TestPhi, ChainJoin);
+    JoinBranch->setDebugLoc(OriginalBranch->getDebugLoc());
+    if (auto *LoopMD = OriginalBranch->getMetadata(LLVMContext::MD_loop))
+      JoinBranch->setMetadata(LLVMContext::MD_loop, LoopMD);
+
+    PBranch->setSuccessor(PE.SuccessorIndex, ChainJoin);
+    OriginalBranch->removeFromParent();
+    OriginalBranch->dropAllReferences();
+    BranchInst::Create(ChainJoin, Q)->setDebugLoc(JoinBranch->getDebugLoc());
+    Dispatch = ChainJoin;
+    Selector = TakePhi;
+  }
+  BranchInst::Create(L.Entry, R.Entry, Selector, Gate);
+  for (PHINode &PN : Rest->phis())
+    for (unsigned I = 0; I < PN.getNumIncomingValues(); ++I)
+      if (PN.getIncomingBlock(I) == Q) {
+        ContinuationPhis.push_back({&PN, I});
+        PN.setIncomingBlock(I, Dispatch);
+      }
+}
+
+void TemporaryDispatchPair::prepareSpeculativeChain(
+    BranchInst *PBranch, BasicBlock *Rest, Value *ToLeft, Value *ToRight) {
+  BasicBlock *Q = SecondDispatch;
+  for (Instruction &I : make_early_inc_range(*Q)) {
+    if (&I == OriginalBranch)
+      break;
+    // A synthesized negation belongs to the predicate rollback, not to Q.
+    if (!llvm::is_contained(Predicates, &I))
+      Hoisted.push_back(&I);
+    I.moveBefore(PBranch);
+  }
+  OriginalBranch->removeFromParent();
+  OriginalBranch->dropAllReferences();
+  IRBuilder<> B(PBranch);
+  // A plain OR would expose poison on lanes that bypassed Q. A select
+  // expresses logical OR without observing the unchosen operand.
+  Value *Take = isGuaranteedNotToBeUndefOrPoison(ToRight)
+                    ? B.CreateOr(ToLeft, ToRight)
+                    : B.CreateSelect(ToLeft, B.getTrue(), ToRight);
+  if (Take != ToLeft && Take != ToRight)
+    if (auto *I = dyn_cast<Instruction>(Take))
+      Predicates.push_back(I);
+
+  OriginalFirstProfile = PBranch->getMetadata(LLVMContext::MD_prof);
+  OriginalFirstLoopMD = PBranch->getMetadata(LLVMContext::MD_loop);
+  PBranch->setMetadata(LLVMContext::MD_prof, nullptr);
+  if (auto *LoopMD = OriginalBranch->getMetadata(LLVMContext::MD_loop))
+    PBranch->setMetadata(LLVMContext::MD_loop, LoopMD);
+  PBranch->setCondition(Take);
+  PBranch->setSuccessor(0, Gate);
+  PBranch->setSuccessor(1, Rest);
+
+  SecondDispatchNext = Q->getNextNode();
+  OriginalSecondLoop = LI.getLoopFor(Q);
+  for (Loop *L = OriginalSecondLoop; L; L = L->getParentLoop())
+    OriginalLoopPositions.push_back(
+        llvm::find(L->getBlocks(), Q) - L->getBlocks().begin());
+  LI.removeBlock(Q);
+  Q->removeFromParent();
+}
+
+void TemporaryDispatchPair::restoreSpeculativeChain() {
+  auto *PBranch = cast<BranchInst>(Edges[0].From->getTerminator());
+  BasicBlock *Q = SecondDispatch;
+  Q->insertInto(Gate->getParent(), SecondDispatchNext);
+  PBranch->setSuccessor(1 - Edges[0].SuccessorIndex, Q);
+  PBranch->setCondition(OriginalFirstCondition);
+  PBranch->setMetadata(LLVMContext::MD_prof, OriginalFirstProfile);
+  PBranch->setMetadata(LLVMContext::MD_loop, OriginalFirstLoopMD);
+  if (OriginalSecondLoop) {
+    OriginalSecondLoop->addBasicBlockToLoop(Q, LI);
+    unsigned I = 0;
+    for (Loop *L = OriginalSecondLoop; L; L = L->getParentLoop()) {
+      auto &Blocks = L->getBlocksVector();
+      std::rotate(Blocks.begin() + OriginalLoopPositions[I++],
+                  std::prev(Blocks.end()), Blocks.end());
+    }
+  }
+}
+
+void TemporaryDispatchPair::prepareSwitch(const DispatchArm &L,
+                                          const DispatchArm &R,
+                                          bool UseLeftHull) {
+  auto *SI = cast<SwitchInst>(Edges.front().From->getTerminator());
+  LLVMContext &Ctx = SI->getContext();
   auto *Take = PHINode::Create(Type::getInt1Ty(Ctx), Edges.size(), "", Gate);
   TakePhi = Take;
   BranchInst::Create(L.Entry, R.Entry, Take, Gate);
-  DenseMap<BasicBlock *, Value *> Selectors;
-  for (unsigned I = 0; I < Edges.size(); ++I) {
-    BasicBlock *P = Edges[I].From;
-    Value *Sel = Selectors.lookup(P);
-    if (!Sel) {
-      bool HasLeft = false, HasRight = false;
-      for (unsigned J = 0; J < Edges.size(); ++J)
-        if (Edges[J].From == P) {
-          HasLeft |= OriginalTargets[J] == L.Entry;
-          HasRight |= OriginalTargets[J] == R.Entry;
-        }
-      if (!HasRight)
-        Sel = ConstantInt::getTrue(Ctx);
-      else if (!HasLeft)
-        Sel = ConstantInt::getFalse(Ctx);
-      else if (auto *BI = dyn_cast<BranchInst>(P->getTerminator())) {
-        if (BI->getSuccessor(0) == L.Entry)
-          Sel = BI->getCondition();
-        else {
-          IRBuilder<> B(BI);
-          Sel = B.CreateNot(BI->getCondition());
-          if (auto *Inst = dyn_cast<Instruction>(Sel))
-            Predicates.push_back(Inst);
-        }
-      } else {
-        auto *SI = cast<SwitchInst>(P->getTerminator());
-        const DispatchArm &HullArm = UseLeftHull ? L : R;
-        auto Bounds = std::minmax_element(HullArm.Values.begin(),
-                                          HullArm.Values.end(), signedLess);
-        const APInt &Lo = (*Bounds.first)->getValue();
-        const APInt &Hi = (*Bounds.second)->getValue();
-        IRBuilder<> B(SI);
-        Value *Offset = B.CreateSub(
-            SI->getCondition(), ConstantInt::get(SI->getCondition()->getType(), Lo));
-        Value *InHull = B.CreateICmpULE(
-            Offset, ConstantInt::get(SI->getCondition()->getType(), Hi - Lo));
-        if (auto *Inst = dyn_cast<Instruction>(Offset))
-          Predicates.push_back(Inst);
-        if (auto *Inst = dyn_cast<Instruction>(InHull))
-          Predicates.push_back(Inst);
-        Sel = UseLeftHull ? InHull : B.CreateNot(InHull);
-        if (Sel != InHull)
-          if (auto *Inst = dyn_cast<Instruction>(Sel))
-            Predicates.push_back(Inst);
-      }
-      Selectors[P] = Sel;
-    }
-    Take->addIncoming(Sel, P);
-  }
 
-  for (unsigned I = 0; I < Edges.size(); ++I)
-    Edges[I].From->getTerminator()->setSuccessor(Edges[I].SuccessorIndex,
-                                                Gate);
+  const DispatchArm &HullArm = UseLeftHull ? L : R;
+  const APInt &Lo = HullArm.MinValue->getValue();
+  const APInt &Hi = HullArm.MaxValue->getValue();
+  IRBuilder<> B(SI);
+  Value *Offset = B.CreateSub(
+      SI->getCondition(), ConstantInt::get(SI->getCondition()->getType(), Lo));
+  Value *InHull = B.CreateICmpULE(
+      Offset, ConstantInt::get(SI->getCondition()->getType(), Hi - Lo));
+  if (auto *I = dyn_cast<Instruction>(Offset))
+    Predicates.push_back(I);
+  if (auto *I = dyn_cast<Instruction>(InHull))
+    Predicates.push_back(I);
+  Value *Sel = UseLeftHull ? InHull : B.CreateNot(InHull);
+  if (Sel != InHull)
+    if (auto *I = dyn_cast<Instruction>(Sel))
+      Predicates.push_back(I);
+  for (const DispatchEdge &E : Edges) {
+    Take->addIncoming(Sel, E.From);
+    SI->setSuccessor(E.SuccessorIndex, Gate);
+  }
+}
+
+void TemporaryDispatchPair::moveEntryPhis(BasicBlock *PhiBlock) {
   for (PhiState &S : Phis) {
-    auto *Moved = PHINode::Create(S.Phi->getType(), Edges.size(), "",
-                                  Gate->getTerminator());
-    EntryPhis.push_back(Moved);
-    for (unsigned I = 0; I < Edges.size(); ++I) {
-      Value *V = UndefValue::get(S.Phi->getType());
-      // A predecessor may have switch edges to both arms. LLVM requires all
-      // PHI entries from that predecessor to agree, including the entries on
-      // edges where this arm is not taken and the value will not be read.
-      for (unsigned J = 0; J < S.Incoming.size(); ++J)
-        if (S.Moved[J] && S.Incoming[J].second == Edges[I].From) {
-          V = S.Incoming[J].first;
+    Value *Moved = nullptr;
+    if (!PhiBlock) {
+      for (unsigned I = 0; I < S.Incoming.size(); ++I)
+        if (S.Moved[I]) {
+          Moved = S.Incoming[I].first;
           break;
         }
-      Moved->addIncoming(V, Edges[I].From);
+    } else {
+      auto *Phi = PHINode::Create(S.Phi->getType(), Edges.size(), "",
+                                  PhiBlock->getTerminator());
+      EntryPhis.push_back(Phi);
+      for (const DispatchEdge &E : Edges) {
+        Value *V = UndefValue::get(S.Phi->getType());
+        // Multiple switch edges from one predecessor need identical values.
+        for (unsigned J = 0; J < S.Incoming.size(); ++J)
+          if (S.Moved[J] && S.Incoming[J].second == E.From) {
+            V = S.Incoming[J].first;
+            break;
+          }
+        Phi->addIncoming(V, E.From);
+      }
+      Moved = Phi;
     }
+    assert(Moved && "expected an incoming value for the moved edge");
     while (S.Phi->getNumIncomingValues())
       S.Phi->removeIncomingValue(S.Phi->getNumIncomingValues() - 1, false);
     bool AddedGate = false;
@@ -539,55 +683,35 @@ bool TemporaryDispatchPair::prepare(const DispatchPoint &DP, unsigned Left,
       }
     }
   }
-  DT.recalculate(*F);
-  PDT.recalculate(*F);
+}
 
-  SmallPtrSet<BasicBlock *, 16> RegionBlocks;
-  for (BasicBlock *BB : L.RegionBlocks)
-    RegionBlocks.insert(BB);
-  for (BasicBlock *BB : R.RegionBlocks)
-    RegionBlocks.insert(BB);
-  for (BasicBlock *P : DP.DispatchBlocks) {
-    if (DT.dominates(P, Gate))
+void TemporaryDispatchPair::bridgeChainUses() {
+  BasicBlock *P = Edges[0].From, *Q = SecondDispatch;
+  for (Instruction &Def : *Q) {
+    if (Def.isTerminator() || Def.getType()->isVoidTy() ||
+        Def.getType()->isTokenTy())
       continue;
-    for (Instruction &Def : *P) {
-      if (Def.isTerminator() || Def.getType()->isVoidTy() ||
-          Def.getType()->isTokenTy())
-        continue;
-      SmallVector<Use *, 8> ArmUses;
-      for (Use &U : Def.uses())
-        if (auto *UI = dyn_cast<Instruction>(U.getUser()))
-          if (!DT.dominates(&Def, U) &&
-              (RegionBlocks.count(UI->getParent()) ||
-               (UI->getParent() == DP.Join && isa<PHINode>(UI) &&
-                RegionBlocks.count(
-                    cast<PHINode>(UI)->getIncomingBlock(U.getOperandNo())))))
-            ArmUses.push_back(&U);
-      if (ArmUses.empty())
-        continue;
-      auto *Bridge = PHINode::Create(Def.getType(), Edges.size(), "",
-                                     Gate->getTerminator());
-      BridgePhis.push_back(Bridge);
-      Value *Filler = (Def.getType()->isIntOrIntVectorTy() ||
-                       Def.getType()->isFPOrFPVectorTy() ||
-                       Def.getType()->isPointerTy())
-                          ? static_cast<Value *>(Constant::getNullValue(
-                                Def.getType()))
-                          : static_cast<Value *>(UndefValue::get(Def.getType()));
-      for (const DispatchEdge &E : Edges)
-        Bridge->addIncoming(DT.dominates(P, E.From) ? &Def : Filler,
-                            E.From);
-      for (Use *U : ArmUses) {
-        RewrittenUses.push_back({U, &Def});
-        U->set(Bridge);
-      }
+    SmallVector<Use *, 8> Uses;
+    for (Use &U : Def.uses())
+      if (isa<Instruction>(U.getUser()) && !DT.dominates(&Def, U))
+        Uses.push_back(&U);
+    if (Uses.empty())
+      continue;
+    auto *Bridge = PHINode::Create(Def.getType(), 2, "",
+                                  ChainJoin->getTerminator());
+    BridgePhis.push_back(Bridge);
+    Type *Ty = Def.getType();
+    Value *Filler = (Ty->isIntOrIntVectorTy() || Ty->isFPOrFPVectorTy() ||
+                     Ty->isPointerTy())
+                        ? static_cast<Value *>(Constant::getNullValue(Ty))
+                        : static_cast<Value *>(UndefValue::get(Ty));
+    Bridge->addIncoming(Filler, P);
+    Bridge->addIncoming(&Def, Q);
+    for (Use *U : Uses) {
+      RewrittenUses.push_back({U, &Def});
+      U->set(Bridge);
     }
   }
-  if (IsDivergent && PassState) {
-    PassState->markFreshDivergentBlock(Gate);
-    MarkedDivergent = true;
-  }
-  return true;
 }
 
 void TemporaryDispatchPair::rollback() {
@@ -597,23 +721,44 @@ void TemporaryDispatchPair::rollback() {
   for (auto &R : RewrittenUses)
     R.first->set(R.second);
   RewrittenUses.clear();
+  if (SecondDispatch) {
+    if (ChainJoin)
+      SecondDispatch->getTerminator()->eraseFromParent();
+    else
+      restoreSpeculativeChain();
+    for (unsigned I = 0; I < OriginalBranchOperands.size(); ++I)
+      OriginalBranch->setOperand(I, OriginalBranchOperands[I]);
+    SecondDispatch->getInstList().push_back(OriginalBranch);
+    OriginalBranch = nullptr;
+    for (const auto &Entry : ContinuationPhis)
+      Entry.first->setIncomingBlock(Entry.second, SecondDispatch);
+  }
   for (unsigned I = 0; I < Edges.size(); ++I)
     Edges[I].From->getTerminator()->setSuccessor(Edges[I].SuccessorIndex,
-                                                OriginalTargets[I]);
+                                               OriginalTargets[I]);
   for (PhiState &S : Phis) {
     while (S.Phi->getNumIncomingValues())
       S.Phi->removeIncomingValue(S.Phi->getNumIncomingValues() - 1, false);
     for (const auto &Incoming : S.Incoming)
       S.Phi->addIncoming(Incoming.first, Incoming.second);
   }
-  if (MarkedDivergent)
+  if (MarkedDivergent) {
     PassState->unmarkFreshDivergentBlock(Gate);
-  LI.removeBlock(Gate);
+    if (ChainJoin)
+      PassState->unmarkFreshDivergentBlock(ChainJoin);
+  }
   Gate->dropAllReferences();
+  if (ChainJoin) {
+    LI.removeBlock(ChainJoin);
+    ChainJoin->dropAllReferences();
+    ChainJoin->eraseFromParent();
+  }
+  LI.removeBlock(Gate);
   Gate->eraseFromParent();
-  Gate = nullptr;
   for (auto It = Predicates.rbegin(); It != Predicates.rend(); ++It)
     (*It)->eraseFromParent();
+  for (Instruction *I : Hoisted)
+    I->moveBefore(SecondDispatch->getTerminator());
   for (const auto &Order : UseOrders) {
     auto rank = [&](const Use &U) {
       auto ID = std::make_pair(U.getUser(), U.getOperandNo());
@@ -624,31 +769,47 @@ void TemporaryDispatchPair::rollback() {
       return rank(A) < rank(B);
     });
   }
-  Predicates.clear();
-  Edges.clear();
-  OriginalTargets.clear();
-  Phis.clear();
-  UseOrders.clear();
-  TakePhi = nullptr;
-  EntryPhis.clear();
-  BridgePhis.clear();
-  MarkedDivergent = false;
+  clear();
   DT.recalculate(*F);
   PDT.recalculate(*F);
 }
 
 void TemporaryDispatchPair::releaseAfterCommit() {
-  if (MarkedDivergent)
+  if (MarkedDivergent) {
     PassState->unmarkFreshDivergentBlock(Gate);
+    if (ChainJoin)
+      PassState->unmarkFreshDivergentBlock(ChainJoin);
+  }
+  if (OriginalBranch)
+    OriginalBranch->deleteValue();
+  if (SecondDispatch && !ChainJoin)
+    SecondDispatch->deleteValue();
+  clear();
+}
+
+void TemporaryDispatchPair::clear() {
   Gate = nullptr;
+  ChainJoin = nullptr;
+  SecondDispatch = nullptr;
+  OriginalBranch = nullptr;
+  SecondDispatchNext = nullptr;
+  OriginalFirstCondition = nullptr;
+  OriginalFirstProfile = nullptr;
+  OriginalFirstLoopMD = nullptr;
+  OriginalSecondLoop = nullptr;
+  OriginalLoopPositions.clear();
+  Hoisted.clear();
   MarkedDivergent = false;
   Edges.clear();
   OriginalTargets.clear();
+  OriginalBranchOperands.clear();
+  ContinuationPhis.clear();
   Phis.clear();
   UseOrders.clear();
   Predicates.clear();
   RewrittenUses.clear();
   TakePhi = nullptr;
+  TestPhi = nullptr;
   EntryPhis.clear();
   BridgePhis.clear();
 }
@@ -668,31 +829,25 @@ TemporaryDispatchPair::getCost(const DataLayout &DL) const {
       Result += CM.getSelectCost(First, PN->getIncomingValue(I), DL);
     return Result;
   };
-  C.Selector += phiCost(TakePhi);
+  C.Selector += phiCost(TakePhi) + phiCost(TestPhi);
   for (const Instruction *I : Predicates)
     C.Selector += CM.getInstructionWeight(I, DL);
   for (const PHINode *PN : EntryPhis)
     C.Bridge += phiCost(PN);
   for (const PHINode *PN : BridgePhis)
     C.Bridge += phiCost(PN);
-  SmallPtrSet<BasicBlock *, 8> Seen;
-  for (const DispatchEdge &E : Edges) {
-    if (!Seen.insert(E.From).second)
-      continue;
-    auto *BI = dyn_cast<BranchInst>(E.From->getTerminator());
-    if (BI && BI->isConditional() && BI->getSuccessor(0) == Gate &&
-        BI->getSuccessor(1) == Gate)
-      C.Dispatch += CM.CostSplit2Way;
-    // As in v6, each distinct switch arm counts as one dispatch branch.
-    // Redirecting the pair to Gate replaces two targets with one.
-    if (isa<SwitchInst>(E.From->getTerminator()))
-      C.Dispatch += CM.CostSplit2Way;
-  }
+  // In a chain, Q's old branch pays for the new branch in J. P becomes
+  // a one-way split. For a switch, two distinct targets become one.
+  C.Dispatch = ChainJoin ? CM.CostSplit2Way - CM.CostSplit1Way
+                         : CM.CostSplit2Way;
   return C;
 }
 
-unsigned TemporaryDispatchPair::createdInstructionCount() const {
-  return Gate ? Gate->size() + Predicates.size() : 0;
+unsigned TemporaryDispatchPair::netInstructionIncrease() const {
+  return Gate ? Gate->size() + Predicates.size() +
+                    (ChainJoin ? ChainJoin->size() : 0) -
+                    (SecondDispatch && !ChainJoin ? 1 : 0)
+              : 0;
 }
 
 } // namespace llvm

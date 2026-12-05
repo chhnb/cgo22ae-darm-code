@@ -1,15 +1,23 @@
 ; K2-CHECK: *
 ; UNIFIED-LABEL: define amdgpu_kernel void @test_b2r_safe_global_store(
-; UNIFIED: br i1 %outer_cond, label %[[SHARED:b2b.shared]], label %right.entry
+; UNIFIED: br i1 %outer_cond, label %[[JOIN:[0-9]+]], label %right.entry
 ; UNIFIED: right.entry:
 ; UNIFIED: %[[SIDE:[a-zA-Z0-9._]+]] = getelementptr {{.*}} %side_out,
 ; UNIFIED-NEXT: store float 3.500000e+00, float addrspace(1)* %[[SIDE]]
-; UNIFIED: br i1 %cR, label %[[SHARED]], label %merge
-; UNIFIED: [[SHARED]]:
+; UNIFIED-NEXT: %cR = icmp slt
+; UNIFIED-NEXT: br label %[[JOIN]]
+; UNIFIED: [[JOIN]]: {{.*}}preds = %right.entry, %entry
+; UNIFIED-NEXT: %[[TEST:[0-9]+]] = phi i1 [ true, %entry ], [ %cR, %right.entry ]
+; UNIFIED-NEXT: %[[SEL:[0-9]+]] = phi i1 [ true, %entry ], [ false, %right.entry ]
+; UNIFIED-NEXT: br i1 %[[TEST]], label %[[SHARED:b2b.shared]], label %merge
+; UNIFIED: [[SHARED]]: {{.*}}preds = %[[JOIN]]
 ; UNIFIED-NOT: %side_out
 ; UNIFIED-NOT: rr.redun.load
-; UNIFIED: store float
-; UNIFIED: ret void
+; UNIFIED: %[[VALUE:[a-zA-Z0-9._]+]] = select i1 %[[SEL]], float
+; UNIFIED-NEXT: store float %[[VALUE]]
+; UNIFIED-NEXT: br label %merge
+; UNIFIED: merge:
+; UNIFIED-NEXT: ret void
 ; B2R merge guards global store via predication.split without unsafe speculation.
 ; CHECK-LABEL: define amdgpu_kernel void @test_b2r_safe_global_store(
 ; CHECK: predication.split:
