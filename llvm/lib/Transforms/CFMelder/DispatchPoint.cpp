@@ -312,10 +312,33 @@ static bool canPairChainArms(const DispatchArm &L, const DispatchArm &R) {
 void DispatchPoint::candidates(SmallVectorImpl<Candidate> &Out) const {
   Out.clear();
   if (K == Chain) {
-    for (unsigned I = 1; I < Arms.size(); ++I)
-      if (Arms[I - 1].Entry != Join && Arms[I].Entry != Join &&
-          canPairChainArms(Arms[I - 1], Arms[I]))
-        Out.push_back({I - 1, I});
+    DenseMap<BasicBlock *, unsigned> SingleEdgeArms;
+    for (unsigned I = 0; I < Arms.size(); ++I)
+      if (Arms[I].Entry != Join && Arms[I].InEdges.size() == 1)
+        SingleEdgeArms[Arms[I].Entry] = I;
+
+    auto addPair = [&](BasicBlock *X, BasicBlock *Y) {
+      auto Left = SingleEdgeArms.find(X);
+      auto Right = SingleEdgeArms.find(Y);
+      if (Left != SingleEdgeArms.end() && Right != SingleEdgeArms.end() &&
+          Left != Right && canPairChainArms(Arms[Left->second],
+                                          Arms[Right->second]))
+        Out.push_back({Left->second, Right->second});
+    };
+
+    // Enumerate exit edges by layer. The final layer has two exits, either
+    // of which can pair with the preceding layer's exit.
+    for (unsigned I = 1; I < DispatchBlocks.size(); ++I) {
+      auto *P = DispatchBlocks[I - 1]->getTerminator();
+      BasicBlock *Q = DispatchBlocks[I];
+      BasicBlock *X = P->getSuccessor(P->getSuccessor(0) == Q ? 1 : 0);
+      for (BasicBlock *Y : successors(Q))
+        addPair(X, Y);
+    }
+    if (!DispatchBlocks.empty()) {
+      auto *Last = DispatchBlocks.back()->getTerminator();
+      addPair(Last->getSuccessor(0), Last->getSuccessor(1));
+    }
     return;
   }
   for (unsigned I = 1; I < Arms.size(); ++I) {

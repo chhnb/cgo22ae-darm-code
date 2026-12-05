@@ -53,9 +53,11 @@ struct DispatchPoint {
                           PostDominatorTree &PDT,
                           DispatchPoint &Out, bool TwoWayOnly = false);
 
-  /// Restricting candidates to adjacent arms bounds evaluation to O(K) per
-  /// dispatch point. Adjacency is a compile-time search limit, not a
-  /// correctness requirement for melding.
+  /// Enumerate the shapes the merge operators can handle directly. A chain
+  /// uses two exits of one branch or exits of consecutive dispatch blocks.
+  /// A switch uses adjacent case arms and pairs with the default arm when the
+  /// hull permits it. This bounds evaluation to O(K) per dispatch point to
+  /// control compile time, independently of whether other pairs could meld.
   void candidates(SmallVectorImpl<Candidate> &Out) const;
 
   /// Choose a side whose signed hull contains no values of the other side.

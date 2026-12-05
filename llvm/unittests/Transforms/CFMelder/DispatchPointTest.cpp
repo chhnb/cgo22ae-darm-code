@@ -239,9 +239,53 @@ TEST(DispatchPointTest, ChainKeepsConditionalLoadInDispatchBlock) {
   ASSERT_EQ(DP.Arms.size(), 3u);
   SmallVector<DispatchPoint::Candidate, 8> Candidates;
   DP.candidates(Candidates);
-  ASSERT_EQ(Candidates.size(), 2u);
+  ASSERT_EQ(Candidates.size(), 3u);
   EXPECT_EQ(Candidates[0].Left, 0u);
+  EXPECT_EQ(Candidates[0].Right, 1u);
+  EXPECT_EQ(Candidates[1].Left, 0u);
   EXPECT_EQ(Candidates[1].Right, 2u);
+  EXPECT_EQ(Candidates[2].Left, 1u);
+  EXPECT_EQ(Candidates[2].Right, 2u);
+}
+
+TEST(DispatchPointTest, ChainPairsAcrossAnEmptyFinalArm) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %p, i1 %q) {
+    entry:
+      br i1 %p, label %x, label %next
+    next:
+      br i1 %q, label %join, label %y
+    x:
+      br label %join
+    y:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  BasicBlock *P = &F.getEntryBlock();
+  auto *Q = cast<BranchInst>(P->getTerminator()->getSuccessor(1)
+                                 ->getTerminator());
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  for (unsigned Side : {1u, 0u}) {
+    DispatchPoint DP;
+    ASSERT_TRUE(DispatchPoint::recognizeAt(P, DT, PDT, DP));
+    ASSERT_EQ(DP.Arms.size(), 3u);
+    EXPECT_EQ(DP.Arms[2 - Side].Entry, DP.Join);
+    SmallVector<DispatchPoint::Candidate, 4> Candidates;
+    DP.candidates(Candidates);
+    ASSERT_EQ(Candidates.size(), 1u);
+    EXPECT_EQ(Candidates[0].Left, 0u);
+    EXPECT_EQ(Candidates[0].Right, 1 + Side);
+    EXPECT_EQ(DP.Arms[Candidates[0].Right].Entry->getName(), "y");
+    Q->swapSuccessors();
+    DT.recalculate(F);
+    PDT.recalculate(F);
+  }
 }
 
 TEST(DispatchPointTest, SwitchHolesExcludeDefaultCandidate) {
