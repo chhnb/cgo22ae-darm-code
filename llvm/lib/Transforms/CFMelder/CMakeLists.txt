@@ -41,6 +41,7 @@ add_llvm_component_library(LLVMCFMelder
   CFMelderUtils.cpp
   DARMCostModel.cpp
   DDGB2BMelder.cpp
+  DispatchPoint.cpp
   FullILPSolver.cpp
   InstructionMatch.cpp
   MultiWayMelder.cpp
@@ -56,6 +57,7 @@ add_llvm_component_library(LLVMCFMelder
 
   DEPENDS
   intrinsics_gen
+  omp_gen
 
   LINK_COMPONENTS
   Analysis
