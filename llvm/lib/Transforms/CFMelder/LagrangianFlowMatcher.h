@@ -1504,10 +1504,9 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
 }
 
 /// Compute the canonical 64-bit FNV-1a structural hash of a Stage1Instance
-/// (matching the offline Python oracle `<hash16>.json` key bit-for-bit).
+/// for the per-function solver cache.
 inline std::string
-computeStage1StructuralHash(const Stage1Instance &Inst, bool IsCanonicalDiamond,
-                            const std::string &FnNameOverride = "") {
+computeStage1StructuralHash(const Stage1Instance &Inst, bool IsCanonicalDiamond) {
   uint64_t H64 = 0xCBF29CE484222325ULL;
   auto fnvBytes = [&](const void *Ptr, size_t Len) {
     const auto *P = static_cast<const uint8_t *>(Ptr);
@@ -1526,7 +1525,7 @@ computeStage1StructuralHash(const Stage1Instance &Inst, bool IsCanonicalDiamond,
                     uint8_t((X >> 16) & 0xFF), uint8_t((X >> 24) & 0xFF)};
     fnvBytes(B, 4);
   };
-  fnvStr(FnNameOverride.empty() ? Inst.Fn : FnNameOverride);
+  fnvStr(Inst.Fn);
   fnvStr(Inst.L);
   fnvStr(Inst.R);
   fnvU32(Inst.NL);

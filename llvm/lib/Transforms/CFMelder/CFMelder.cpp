@@ -1,13 +1,8 @@
-//===- Hello.cpp - Example code from "Writing an LLVM Pass" ---------------===//
+//===- CFMelder.cpp - Greedy control-flow melding ---------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
-//
-// This file implements two versions of the LLVM "Hello World" pass described
-// in docs/WritingAnLLVMPass.html
 //
 //===----------------------------------------------------------------------===//
 #include "llvm/Transforms/CFMelder/CFMelder.h"
@@ -20,21 +15,11 @@
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/Statistic.h"
-#include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/AliasAnalysis.h"
-#include "llvm/Analysis/AssumptionCache.h"
-#include "llvm/Analysis/BasicAliasAnalysis.h"
 #include "llvm/Analysis/DivergenceAnalysis.h"
-#include "llvm/Analysis/DominanceFrontier.h"
-#include "llvm/Analysis/DominanceFrontierImpl.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/PostDominators.h"
-#include "llvm/Analysis/RegionInfo.h"
-#include "llvm/Analysis/RegionInfoImpl.h"
-#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
-#include "llvm/Frontend/OpenMP/OMP.h.inc"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/LegacyPassManager.h"
@@ -44,15 +29,11 @@
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
-#include "llvm/Support/Debug.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar.h"
-#include "llvm/Transforms/Utils/BasicBlockUtils.h"
-#include "llvm/Transforms/Utils/Local.h"
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <string>
 #include <sstream>
@@ -67,11 +48,6 @@ using namespace llvm;
 static cl::opt<bool>
     ForceMerging("force-cf-merging", cl::init(false), cl::Hidden,
                  cl::desc("Always perform merging regardless of target"));
-
-static cl::opt<bool>
-    RunCFMelderAnalysisOnly("cfmelder-analysis-only", cl::init(false),
-                            cl::Hidden,
-                            cl::desc("Run control-melding analysis only"));
 
 static cl::opt<std::string>
     RunCFMeldingOnlyOnFunction("run-cfmelding-on-function", cl::init(""), cl::Hidden,
@@ -127,42 +103,6 @@ public:
   bool runOnFunction(Function &F) override;
 };
 } // namespace
-
-static bool runAnalysisOnly(Function &F, DominatorTree &DT,
-                            PostDominatorTree &PDT, LoopInfo &LI,
-                            TargetTransformInfo &TTI) {
-
-  auto GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
-
-  INFO << "++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
-          "+++++++++++++++\n";
-  INFO << "Function name : " << F.getName() << "\n";
-  INFO << "++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
-          "+++++++++++++++\n";
-
-  // loop over BBs
-  for (auto &BB : F) {
-    // check if this BB is the enrty to a diamond shaped control-flow
-    Value *BranchI = dyn_cast<Value>(BB.getTerminator());
-    if (Utils::isValidMergeLocation(BB, PDT) &&
-        (GPUDA->isDivergent(*BranchI) || RunCFMelderAnalysisOnly)) {
-
-      // DebugLoc DebugLocation = BB.begin()->getDebugLoc();
-      INFO << "------------------------------------------------------------"
-              "-------------------\n";
-      INFO << "Valid merge location found at BB ";
-      BB.printAsOperand(errs(), false);
-      errs() << "\n";
-      RegionAnalyzer MA(&BB, DT, PDT);
-      MA.computeRegionMatch();
-      MA.printAnalysis(INFO);
-      INFO << "This merge is : " << (MA.hasAnyProfitableMatch() ? "" : "NOT")
-           << " PROFITABLE!\n";
-    }
-  }
-
-  return false;
-}
 
 static bool canonicalizeBeforeCFMelder(Function &F) {
   Module *M = F.getParent();
@@ -445,8 +385,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
       RegionAnalyzer RA(Gate, DT, PDT);
       RA.computeRegionMatch();
       if (RA.hasAnyProfitableMatch()) {
-        RegionMelder RM(RA, &TTI, GPUDA.get(), AA, &LI, &State);
-        RM.setSandboxDryRun(true, F.getName());
+        RegionMelder RM(RA, GPUDA.get(), AA, &LI, &State);
         if (Prepared.getGate())
           RM.setAllowNegativeGain(true);
         Feasible = RM.evaluateMergeGain(0, MeldGain, &OuterCredit);
@@ -563,7 +502,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
       RegionAnalyzer RA(Gate, DT, PDT);
       RA.computeRegionMatch();
       if (RA.hasAnyProfitableMatch()) {
-        RegionMelder RM(RA, &TTI, GPUDA.get(), AA, &LI, &PassState);
+        RegionMelder RM(RA, GPUDA.get(), AA, &LI, &PassState);
         if (Prepared.getGate())
           RM.setAllowNegativeGain(true);
         if (AuditGain) {
@@ -679,11 +618,6 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
   // if the target does not has branch divergence, just exit
   if (!TTI.hasBranchDivergence() && !ForceMerging)
     return false;
-
-  // analysis only
-  if (RunCFMelderAnalysisOnly) {
-    return runAnalysisOnly(F, DT, PDT, LI, TTI);
-  }
 
   bool Changed = false;
   if (EnablePreCanonicalize) {

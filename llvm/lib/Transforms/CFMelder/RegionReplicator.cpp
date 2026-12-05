@@ -102,9 +102,7 @@ BasicBlock *RegionReplicator::replicateCFG(BasicBlock *ExpandedBlock,
     }
 
     // errs() << "replicating ";
-    // Curr->printAsOperand(errs(), false);
     // errs() << " into ";
-    // ReplicatedBB->printAsOperand(errs(), false);
     // errs() << "\n";
 
     // add replaicted basic block to mapping
@@ -127,10 +125,8 @@ BasicBlock *RegionReplicator::replicateCFG(BasicBlock *ExpandedBlock,
     BasicBlock *Replicated = It.second;
 
     // errs() << "Orig : ";
-    // Orig->printAsOperand(errs(), false);
     // errs() << "\n";
     // errs() << "Replicated : ";
-    // Replicated->printAsOperand(errs(), false);
     // errs() << "\n";
 
     for (unsigned I = 0; I < Orig->getTerminator()->getNumSuccessors(); ++I) {

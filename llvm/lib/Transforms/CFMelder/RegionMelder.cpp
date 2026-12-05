@@ -9,7 +9,6 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Verifier.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
@@ -20,11 +19,6 @@ using namespace llvm;
 
 #define DEBUG_TYPE "cfmelder"
 
-static cl::opt<bool> AuditAlignmentEnum(
-    "darm-audit-alignment", cl::init(false), cl::Hidden,
-    cl::desc("Log exact B2R Match-block and R2R flip-orientation enumeration "
-             "candidate counts, prune rates, and k>6 fallbacks"));
-
 STATISTIC(NumMeldings, "Number of profitable meldings performed");
 STATISTIC(BBToBBMeldings, "Number of profitable basic block to basic block meldings");
 STATISTIC(BBToRegionMeldings, "Number of profitable basic block to region meldings");
@@ -34,8 +28,6 @@ STATISTIC(InstrAlignTime, "Time spent in instruction alignment in microseconds")
 AlignedSeq<Value *> RegionMelder::getAlignmentOfBlocks(BasicBlock *LeftBb,
                                                        BasicBlock *RightBb) {
   DDGB2BMelder Melder(GPUDA, AA, PassState);
-  if (SandboxDryRun)
-    Melder.setSilentDryRun(true, HashFnNameOverride);
   B2BPlan Plan = Melder.planBlockPair(LeftBb, RightBb, MA.getDivergentBlock(),
                                       MA.getDivergentCondition());
   for (const auto &Seg : Plan.Segments) {
@@ -79,12 +71,7 @@ void RegionMelder::computeRegionSeqAlignment(
   }
 }
 
-bool requireUnpredication(BasicBlock* Current, BasicBlock* Corresponding) {
-  // if current contains store instructions we have to unpredicate
-  // for (auto& I : *Current) {
-  //   if(isa<StoreInst>(&I))
-  //     return true;
-  // }
+static bool requireUnpredication(BasicBlock *Corresponding) {
   return Corresponding->size() > 1;
 }
 
@@ -170,9 +157,7 @@ void RegionMelder::cloneInstructions() {
             MergedValuesToRightValues.find(NewI->getParent());
         assert(ClonedRightParentIt != MergedValuesToRightValues.end() &&
                "Cloned left BB not found for right value!");
-        // if (cast<BasicBlock>(ClonedRightParentIt->second)->size() > 1)
         if (requireUnpredication(
-                LeftI->getParent(),
                 cast<BasicBlock>(ClonedRightParentIt->second))) {
           if (DDGHelper.shouldSpeculateUnmatched(LeftI)) {
             DDGB2BMelder::sanitizeSpeculatedInst(NewI);
@@ -206,9 +191,7 @@ void RegionMelder::cloneInstructions() {
             MergedValuesToLeftValues.find(NewI->getParent());
         assert(ClonedLeftParentIt != MergedValuesToLeftValues.end() &&
                "Cloned left BB not found for right value!");
-        // if (cast<BasicBlock>(ClonedLeftParentIt->second)->size() > 1)
         if (requireUnpredication(
-                RightI->getParent(),
                 cast<BasicBlock>(ClonedLeftParentIt->second))) {
           if (DDGHelper.shouldSpeculateUnmatched(RightI)) {
             DDGB2BMelder::sanitizeSpeculatedInst(NewI);
@@ -228,7 +211,6 @@ void RegionMelder::cloneInstructions() {
 }
 
 void RegionMelder::fixPhiNode(PHINode *Orig) {
-  // orig->print(errs()); errs() << "\n";
   // get the merged phi node
   assert(OrigToMergedValues.find(Orig) != OrigToMergedValues.end() &&
          "phi node is not found in merged control flow!");
@@ -269,8 +251,6 @@ void RegionMelder::fixOperends() {
 
     Instruction *MergedI;
     if (Entry.match()) {
-      // L->print(errs()); errs() << "\n";
-      // R->print(errs()); errs() << "\n";
       // ignore basic blocks, branch instructions and phi nodes
       if (isa<BasicBlock>(L))
         continue;
@@ -569,8 +549,6 @@ void RegionMelder::runPostMergeCleanup() {
       }
     }
   }
-  // fix outside phi nodes that are invalid after merge
-  // FixOutsidePHINodes(outsidePhisBeforeRAUW);
 
   // erase orig instructions in merged regions
   for (auto &Entry : RegionInstrAlignement) {
@@ -713,7 +691,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
 
   DDGB2BMelder Melder(GPUDA, AA, PassState);
   if (SilentDryRun)
-    Melder.setSilentDryRun(true, HashFnNameOverride);
+    Melder.setSilentDryRun();
 
   // Static mode (p = 1.0): outer branch credit is 1.0 * CostSplit2Way.
   auto getOuterBranchCredit = [&]() -> std::pair<double, double> {
@@ -946,18 +924,6 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       }
     }
 
-    if (AuditAlignmentEnum && !SilentDryRun) {
-      errs() << "AUDIT_ALIGN kind=R2R fn=" << ParentFn->getName()
-             << " div=" << MA.getDivergentBlock()->getName()
-             << " k_flip=" << MA.getR2RNumFlippableBranches(Index)
-             << " n_isos=" << IsoList->size()
-             << " unique_pairs=" << PairPlanCache.size()
-             << " fallback=" << (MA.r2rUsedBudgetFallback(Index) ? 1 : 0)
-             << " chosen=" << BestIsoIdx
-             << " gain=" << format("%.2f", (BestIsoIdx >= 0 ? BestGain : 0.0))
-             << "\n";
-    }
-
     if (BestIsoIdx < 0) {
       if (!SilentDryRun)
         INFO << "DDG-R2R rejected unprofitable region merge (n_isos="
@@ -1026,7 +992,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
     double BestOuterCredit = 0.0;
     unsigned BestMerged = 0, BestSplits = 0;
     double BestRepCost = 0.0;
-    unsigned NumEvaluated = 0, NumPruned = 0, NumUnsafe = 0;
+    unsigned NumEvaluated = 0, NumPruned = 0;
 
     for (BasicBlock *Cand : Candidates) {
       if (!Cand || Cand->size() <= 1)
@@ -1035,7 +1001,6 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       BasicBlock *Right = ExpandingLeft ? Cand : ExpandedBlock;
       if (!MA.getDT()->dominates(MA.getDivergentBlock(), Left) ||
           !MA.getDT()->dominates(MA.getDivergentBlock(), Right)) {
-        ++NumUnsafe;
         continue;
       }
 
@@ -1045,7 +1010,6 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       if (NeedsRep) {
         Region *RToRep = getRegionToReplicate(Cand, OtherPathEntry);
         if (!isSafeToReplicateRegion(RToRep, ExpandedBlock, LI)) {
-          ++NumUnsafe;
           continue;
         }
         auto ActiveBlocks =
@@ -1127,17 +1091,6 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       }
     }
 
-    if (AuditAlignmentEnum && !SilentDryRun) {
-      errs() << "AUDIT_ALIGN kind=B2R fn=" << ParentFn->getName()
-             << " div=" << MA.getDivergentBlock()->getName()
-             << " n_cands=" << Candidates.size()
-             << " eval=" << NumEvaluated
-             << " pruned=" << NumPruned
-             << " unsafe=" << NumUnsafe
-             << " chosen=" << (BestCand ? BestCand->getName() : "none")
-             << " gain=" << format("%.2f", (BestCand ? BestGain : 0.0)) << "\n";
-    }
-
     if (!BestCand) {
       if (!SilentDryRun)
         INFO << "DDG-B2R rejected unprofitable replication merge (cands="
@@ -1201,7 +1154,7 @@ bool RegionMelder::merge(unsigned Index) {
                        !ExitBlocks.first && !ExitBlocks.second);
     double Gain = 0.0;
     B2BPlan B2BPlanOut;
-    if (!evaluateMergeGainImpl(Index, Gain, /*SilentDryRun=*/SandboxDryRun,
+    if (!evaluateMergeGainImpl(Index, Gain, /*SilentDryRun=*/false,
                                IsSingleBB ? &B2BPlanOut : nullptr))
       return false;
 
@@ -1210,15 +1163,11 @@ bool RegionMelder::merge(unsigned Index) {
       EntryBlockR = EntryBlocks.second;
       if (B2BPlanOut.IsCanonicalDiamond) {
         DDGB2BMelder Melder(GPUDA, AA, PassState);
-            if (SandboxDryRun)
-          Melder.setSilentDryRun(true, HashFnNameOverride);
         INFO << "DDG-B2B committing canonical diamond merge (NetGain="
              << B2BPlanOut.Cost.getNetGain() << ")\n";
         if (Melder.emitCanonicalDiamond(B2BPlanOut)) {
-          if (!SandboxDryRun) {
-            BBToBBMeldings++;
-            NumMeldings++;
-          }
+          BBToBBMeldings++;
+          NumMeldings++;
           return true;
         }
       }
@@ -1310,8 +1259,7 @@ bool RegionMelder::merge(unsigned Index) {
 
     RR.getBasicBlockMapping(CurrMapping, ExpandingLeft);
 
-    if (!SandboxDryRun)
-      BBToRegionMeldings++;
+    BBToRegionMeldings++;
 
   } else {
 
@@ -1324,20 +1272,16 @@ bool RegionMelder::merge(unsigned Index) {
     if (ExitBlocks.first && ExitBlocks.second) {
       ExitBlockL = ExitBlocks.first;
       ExitBlockR = ExitBlocks.second;
-      if (!SandboxDryRun)
-        RegionToRegionMeldings++;
+      RegionToRegionMeldings++;
     }
     else{
       BasicBlock* LeftUniqueSucc = EntryBlockL->getUniqueSuccessor();
       BasicBlock* RightUniqueSucc = EntryBlockR->getUniqueSuccessor();
       // if diamonf control-flow
       if (LeftUniqueSucc && RightUniqueSucc && LeftUniqueSucc == RightUniqueSucc) {
-        if (!SandboxDryRun)
-          BBToBBMeldings++;
-      }
-      else {
-        if (!SandboxDryRun)
-          BBToRegionMeldings++;
+        BBToBBMeldings++;
+      } else {
+        RegionToRegionMeldings++;
       }
     }
 
@@ -1391,8 +1335,7 @@ bool RegionMelder::merge(unsigned Index) {
     }
   }
   DeadUnwrappedConds.clear();
-  if (!SandboxDryRun)
-    NumMeldings++;
+  NumMeldings++;
   return true;
 }
 
@@ -1628,7 +1571,6 @@ bool RegionMelder::isExitBlockSafeToMerge(BasicBlock *Exit, BasicBlock *Entry) {
   for (auto It = pred_begin(Exit); It != pred_end(Exit); ++It) {
     if (!R->contains(*It)) {
       // errs() << "not safe to merge\n";
-      // (*it)->print(errs());
       return false;
     }
   }
@@ -1659,7 +1601,6 @@ BasicBlock *RegionMelder::simplifyRegion(BasicBlock *Exit, BasicBlock *Entry) {
     for (unsigned I = 0; I < Phi.getNumIncomingValues(); ++I) {
       Value *IncomingV = Phi.getIncomingValue(I);
       BasicBlock *IncomingB = Phi.getIncomingBlock(I);
-      // incomingB->print(errs());
 
       if (MergedR->contains(IncomingB)) {
         NewPhi->addIncoming(IncomingV, IncomingB);
@@ -1828,22 +1769,19 @@ void RegionMelder::mergeOutsideDefsAtEntry() {
 void RegionMelder::updateMapping(BasicBlock *NewBb, BasicBlock *OldBb,
                                  bool IsLeft) {
   auto It = CurrMapping.begin();
-  bool Found = false;
   for (; It != CurrMapping.end(); ++It) {
     if (IsLeft) {
       if (It->first == OldBb) {
 
-        Found = true;
         break;
       }
     } else {
       if (It->second == OldBb) {
-        Found = true;
         break;
       }
     }
   }
-  assert(Found && "Old exit not found in the mapping!");
+  assert(It != CurrMapping.end() && "Old exit not found in the mapping!");
   CurrMapping.erase(It);
   if (IsLeft) {
     CurrMapping.insert(
@@ -1919,8 +1857,6 @@ void RegionMelder::runPostOptimizations() {
 
   for (PHINode *PN : PNToDelete) {
     DEBUG << "Erasing phi node\n";
-    // PN->print(DEBUG);
-    // DEBUG << "\n";
     PN->replaceAllUsesWith(PN->getIncomingValue(0));
     PN->eraseFromParent();
   }
@@ -1932,8 +1868,6 @@ void RegionMelder::runPostOptimizations() {
           BI->getSuccessor(0) == BI->getSuccessor(1)) {
         DEBUG << "Converting conditional branch to unconditional\n";
         IRBuilder<> Builder(BI);
-        // BasicBlock *singleDest = BI->getSuccessor(0);
-        // singleDest->removePredecessor(BI->getParent());
         Builder.CreateBr(BI->getSuccessor(0));
         BI->eraseFromParent();
       }

@@ -17,14 +17,11 @@ namespace llvm {
 class RegionMelder {
 private:
   RegionAnalyzer &MA;
-  const TargetTransformInfo *TTI = nullptr;
   const GPUDivergenceAnalysis *GPUDA = nullptr;
   AAResults *AA = nullptr;
   const LoopInfo *LI = nullptr;
   DDGPassState *PassState = nullptr;
-  bool SandboxDryRun = false;
   bool AllowNegativeGain = false;
-  std::string HashFnNameOverride;
 
   // Select CSE cache (keyed by (MergedBB, Cond, TrueV, FalseV)), commutative
   // operand-swap map, branch-flip set, and expanded-reachable B2R blocks (DDG)
@@ -136,20 +133,12 @@ private:
                              const char **OutKind = nullptr);
 
 public:
-  RegionMelder(RegionAnalyzer &MA, const TargetTransformInfo *TTI = nullptr,
+  RegionMelder(RegionAnalyzer &MA,
                const GPUDivergenceAnalysis *GPUDA = nullptr,
                AAResults *AA = nullptr, const LoopInfo *LI = nullptr,
                DDGPassState *PassState = nullptr)
-      : MA(MA), TTI(TTI), GPUDA(GPUDA), AA(AA), LI(LI), PassState(PassState) {}
-  // Enable silent sandbox mode (suppresses audit logs, JSON dumps, and stats;
-  // OrigFnName keeps ILP plan hash lookups identical on cloned functions).
-  void setSandboxDryRun(bool S, StringRef OrigFnName = "") {
-    SandboxDryRun = S;
-    HashFnNameOverride = OrigFnName.str();
-  }
-  // When true (used by RegionGroupingDP for multi-arm interval ⊕ steps whose
-  // outer dispatch credit is accounted for globally in Disp), accept the best
-  // valid merge even if NetGain <= 0.
+      : MA(MA), GPUDA(GPUDA), AA(AA), LI(LI), PassState(PassState) {}
+  // Score a valid content merge before accounting for the dispatch rewrite.
   void setAllowNegativeGain(bool A) { AllowNegativeGain = A; }
   // Dry-run GPU NetGain evaluation for I'th region pair (side-effect-free).
   // Returns true iff profitable (or valid when AllowNegativeGain is set) and

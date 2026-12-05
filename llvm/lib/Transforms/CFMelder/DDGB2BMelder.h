@@ -23,7 +23,6 @@
 namespace llvm {
 
 extern cl::opt<bool> SkipUniformBranchInDDG;
-extern cl::opt<bool> DumpB2BPlan;
 
 /// Detailed breakdown of GPU NetGain for a B2B merge plan.
 /// All quantities are normalized to 1.0 = one 32-bit VALU throughput unit.
@@ -62,7 +61,6 @@ struct B2BCostBreakdown {
     return getDARMCostModel().evaluate(toCostTerms());
   }
 
-  void print(raw_ostream &OS) const;
 };
 
 /// A single step produced by the dual-ready-queue DDG scheduler.
@@ -105,7 +103,6 @@ struct B2BPlan {
   B2BCostBreakdown Cost;
 
   bool isProfitable() const;
-  void print(raw_ostream &OS) const;
 };
 
 /// Per-runImpl mutable state (function-level ILP LP-iteration budget and
@@ -141,13 +138,6 @@ public:
   /// on inactive lanes without causing UB, traps, memory access, or convergent
   /// violations (independent of speculation cost threshold).
   static bool isSafeToSpeculateUnconditionally(const Instruction *I);
-
-  /// Expose normalized GPU cost-model parameters so multi-way and region CFG
-  /// transforms stay consistent with B2B cost-model CLI flags.
-  static double getCostSelectUnit();
-  static double getCostSplit1Way();
-  static double getCostSplit2Way();
-  static double getMinNetGainThreshold();
 
   /// Intersect IR flags, alignments, tail-call kinds, and metadata safely
   /// after cloning U to represent the merged instruction of (U, V).
@@ -192,27 +182,6 @@ public:
   /// Returns true if IR was transformed.
   bool emitCanonicalDiamond(const B2BPlan &Plan);
 
-  /// Emit ultra-clean 3-state IR for merging a single pair of blocks
-  /// (Plan.LeftBB and Plan.RightBB) under Cond (true -> LeftBB, false -> RightBB)
-  /// into pre-created TargetBB, using and updating cross-block value maps
-  /// MapL / MapR. Leaves OutExitBB without a terminator so callers (both
-  /// single-BB and multi-block region-arm melding) can attach the appropriate
-  /// outgoing branch and PHI updates.
-  bool emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
-                           BasicBlock *TargetBB, BasicBlock *InsertBeforeBB,
-                           DenseMap<Value *, Value *> &MapL,
-                           DenseMap<Value *, Value *> &MapR,
-                           BasicBlock *&OutExitBB);
-
-  /// Emit ultra-clean 3-state IR for merging two single-successor leaf blocks
-  /// (Plan.LeftBB and Plan.RightBB) that both jump to JoinBB under Cond
-  /// (true -> LeftBB, false -> RightBB). Updates JoinBB PHIs and returns the
-  /// created (OutEntryBB, OutExitBB) pair without touching DivergentBB or
-  /// erasing LeftBB/RightBB (caller rewires predecessors and erases them).
-  bool emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
-                             BasicBlock *JoinBB, BasicBlock *&OutEntryBB,
-                             BasicBlock *&OutExitBB);
-
   /// Convert a DDG plan into an AlignedSeq<Value *> so RegionMelder can also
   /// leverage DDG alignment for basic blocks inside multi-block regions.
   AlignedSeq<Value *> toAlignedSeq(const B2BPlan &Plan) const;
@@ -220,15 +189,6 @@ public:
   /// Helper used by RegionMelder in DDG mode to check if an unmatched inst
   /// can stay in the shared block (speculated) instead of splitting CFG.
   bool shouldSpeculateUnmatched(Instruction *I) const;
-
-  /// Register a freshly synthesized divergent block (e.g., created by
-  /// the outer driver between rounds) so stale GPUDivergenceAnalysis does not
-  /// misclassify its new instructions as uniform.
-  void markFreshDivergentBlock(const BasicBlock *BB) {
-    if (BB) {
-      FreshDivergentBBs.insert(BB);
-    }
-  }
 
   /// Query the normalized AMDGPU divergence-saving benefit of an instruction.
   double getInstructionBenefit(const Instruction *I) const;
@@ -258,14 +218,7 @@ public:
                                            BasicBlock *FalseBB,
                                            BasicBlock *InsertAtEnd);
 
-  /// Suppress audit logging & JSON dumping during dry-run Tree DP scoring.
-  /// Optional OrigFnName preserves FNV-1a plan lookup on cloned sandbox functions.
-  void setSilentDryRun(bool S, StringRef OrigFnName = "") {
-    SilentDryRun = S;
-    HashFnNameOverride = OrigFnName.str();
-  }
-
-  DDGPassState *getPassState() const { return PassState; }
+  void setSilentDryRun() { SilentDryRun = true; }
   const SmallPtrSetImpl<const BasicBlock *> &getFreshDivergentBBs() const {
     return FreshDivergentBBs;
   }
@@ -276,7 +229,6 @@ private:
   AAResults *AA;
   DDGPassState *PassState = nullptr;
   bool SilentDryRun = false;
-  std::string HashFnNameOverride;
   SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;
 };
 

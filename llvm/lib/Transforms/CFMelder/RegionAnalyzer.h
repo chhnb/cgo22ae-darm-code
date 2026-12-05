@@ -25,7 +25,6 @@ private:
   DenseSet<BasicBlock *> FlippedLeftBranches;
   SmallVector<RegionIsomorphism, 8> AllIsos;
   unsigned NumFlippableBranches = 0;
-  bool UsedBudgetFallback = false;
 
 public:
   RegionComparator(const Region *R1, const Region *R2) : R1(R1), R2(R2) {}
@@ -40,23 +39,17 @@ public:
   const SmallVectorImpl<RegionIsomorphism> &getAllIsomorphisms() const {
     return AllIsos;
   }
-  unsigned getNumFlippableBranches() const { return NumFlippableBranches; }
-  bool usedBudgetFallback() const { return UsedBudgetFallback; }
 };
 
 class MergeableRegionPair {
 private:
-  // Region *R1, *R2; // R1 == left, R2 == right
   BasicBlock* LEntry = nullptr, *LExit = nullptr;
   BasicBlock* REntry = nullptr, *RExit = nullptr;
   double SimilarityScore{0.0};
   DenseMap<BasicBlock *, BasicBlock *> Mapping;
   DenseSet<BasicBlock *> FlippedLeftBranches;
   SmallVector<RegionIsomorphism, 8> CandidateIsos;
-  unsigned NumFlippableBranches = 0;
-  bool UsedBudgetFallback = false;
 
-  // void CalculateSimilarityScore();
 
 public:
   MergeableRegionPair(Region &R1, Region &R2, RegionComparator &Comparator);
@@ -68,8 +61,6 @@ public:
   const SmallVectorImpl<RegionIsomorphism> &getCandidateIsomorphisms() const {
     return CandidateIsos;
   }
-  unsigned getNumFlippableBranches() const { return NumFlippableBranches; }
-  bool usedBudgetFallback() const { return UsedBudgetFallback; }
   void selectIsomorphism(unsigned IsoIdx) {
     if (IsoIdx < CandidateIsos.size()) {
       Mapping = CandidateIsos[IsoIdx].Mapping;
@@ -104,8 +95,6 @@ public:
   bool dominates(std::shared_ptr<MergeableRegionPair> &Other,
                  DominatorTree &DT);
 
-  // Region *getLeftRegion() const { return R1; }
-  // Region *getRightRegion() const { return R2; }
   BasicBlock* getLeftEntry() {return LEntry;}
   BasicBlock* getLeftExit() {return LExit;}
 
@@ -187,8 +176,6 @@ public:
   DenseSet<BasicBlock *> getFlippedBranches(unsigned Index) const;
   const SmallVectorImpl<RegionIsomorphism> &
   getCandidateIsomorphisms(unsigned Index) const;
-  unsigned getR2RNumFlippableBranches(unsigned Index) const;
-  bool r2rUsedBudgetFallback(unsigned Index) const;
   void selectRegionIsomorphism(unsigned Index, unsigned IsoIdx);
   bool hasB2RCandidates() const { return HasBbMatch && !B2RCandidates.empty(); }
   const SmallVectorImpl<BasicBlock *> &getB2RCandidateBlocks() const {
@@ -209,7 +196,6 @@ public:
   std::pair<BasicBlock *, BasicBlock *> getRegionMatchExitBlocks(unsigned Index);
   // bool isInsideRegionMatch(BasicBlock *BB, unsigned Index);
   bool hasAnyProfitableMatch();
-  bool isRegionMatchProfitable(unsigned Index);
   unsigned regionMatchSize() const;
   
   // region replication, only applicable for BB-region melding
@@ -226,8 +212,6 @@ public:
   Value *getDivergentCondition() const {return DivergentCondition;}
   BasicBlock *getDivergentBlock() const { return DivergentBB; }
   Function* getParentFunction() const {return getDivergentBlock()->getParent();}
-  // Region *getTopRegion() { return RI.getRegionFor(TopBb); }
-  // Region *getRegionFor(BasicBlock *BB) { return RI.getRegionFor(BB); }
   
   // control-flow analysis
   PostDominatorTree *getPDT() { return &PDT; }
@@ -236,7 +220,6 @@ public:
   // DominanceFrontier *getDF() {return &DF;}
   void recomputeControlFlowAnalyses();
   
-  void printAnalysis(llvm::raw_ostream &OS);
 };
 
 } // namespace llvm

@@ -764,7 +764,7 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
                      double &Gain) {
     RegionAnalyzer RA(Block, D, PD);
     RA.computeRegionMatch();
-    RegionMelder RM(RA, nullptr, nullptr, nullptr, &L, &State);
+    RegionMelder RM(RA, nullptr, nullptr, &L, &State);
     RM.setAllowNegativeGain(true);
     return RA.hasAnyProfitableMatch() && RM.evaluateMergeGain(0, Gain);
   };
@@ -859,7 +859,7 @@ TEST(DispatchPointTest, SpeculativeChainCombinesConditionsAndRestoresIR) {
   RegionAnalyzer RA(Gate, DT, PDT);
   RA.computeRegionMatch();
   ASSERT_TRUE(RA.hasAnyProfitableMatch());
-  RegionMelder RM(RA, nullptr, nullptr, nullptr, &LI, &State);
+  RegionMelder RM(RA, nullptr, nullptr, &LI, &State);
   RM.setAllowNegativeGain(true);
   ASSERT_TRUE(RM.merge(0));
   Pair.releaseAfterCommit();
@@ -1007,7 +1007,7 @@ TEST(DispatchPointTest, TemporaryGateBridgesAndRestoresIRExactly) {
   RegionAnalyzer RA(Gate, DT, PDT);
   RA.computeRegionMatch();
   ASSERT_TRUE(RA.hasAnyProfitableMatch());
-  RegionMelder RM(RA, nullptr, nullptr, nullptr, &LI, &State);
+  RegionMelder RM(RA, nullptr, nullptr, &LI, &State);
   RM.setAllowNegativeGain(true);
   ASSERT_TRUE(RM.merge(0));
   Pair.releaseAfterCommit();
@@ -1073,7 +1073,7 @@ TEST(DispatchPointTest, StructuredChainCascade) {
     RegionAnalyzer RA(Gate, DT, PDT);
     RA.computeRegionMatch();
     ASSERT_TRUE(RA.hasAnyProfitableMatch());
-    RegionMelder RM(RA, nullptr, nullptr, nullptr, &LI, &State);
+    RegionMelder RM(RA, nullptr, nullptr, &LI, &State);
     RM.setAllowNegativeGain(true);
     ASSERT_TRUE(RM.merge(0));
     Pair.releaseAfterCommit();

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Shared ROCm 6.3.4 production AMDGPU lowering pipeline used by both
-# BaselineOccupancy.cpp and test_b2b/eval_kernel.py:
+# Shared ROCm 6.3.4 AMDGPU lowering pipeline:
 #   ROCm llvm-link (device-libs, -only-needed) -> ROCm opt -O3 -> ROCm llc -O3 [-mattr=-xnack]
 #
 # Usage:

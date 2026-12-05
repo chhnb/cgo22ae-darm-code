@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run G2, gain auditing and FileCheck in one bounded worker pool."""
+"""Run G2, optionally G4, gain auditing and FileCheck in one bounded worker pool."""
 
 import argparse
 import concurrent.futures
@@ -30,6 +30,10 @@ def main():
                         help="JSON object mapping the 41 configuration names to IR files")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
+    parser.add_argument("--baseline", type=Path,
+                        help="Compare each default output to <config>.cache.ll in this directory")
+    parser.add_argument("--g4", action="store_true",
+                        help="Run a second independent default compilation in the worker pool")
     parser.add_argument("--suite", choices=("all", "filecheck"), default="all")
     parser.add_argument("--filecheck", type=Path,
                         help="FileCheck binary, defaults to a sibling of v7 opt")
@@ -52,6 +56,9 @@ def main():
         "verify_cache": (args.v7, ["-darm-greedy-verify-cache"]),
         "audit": (args.v7, ["-darm-audit-gain"]),
     }
+
+    if args.g4:
+        modes["repeat"] = (args.v7, [])
 
     def benchmark(name, mode, path):
         opt, flags = modes[mode]
@@ -135,6 +142,13 @@ def main():
 
     g2 = [name for name, row in sorted(results.items())
           if not matches(name, row, ("cache", "no_cache", "verify_cache"))]
+    g4 = [name for name, row in sorted(results.items())
+          if args.g4 and not matches(name, row, ("cache", "repeat"))]
+    baseline = [name for name, row in sorted(results.items()) if args.baseline and
+                (not (args.baseline / f"{name}.cache.ll").is_file() or
+                 not filecmp.cmp(args.baseline / f"{name}.cache.ll",
+                                 args.out / f"{name}.cache.ll", shallow=False))]
+    verify_cache_failures = sum(not row["verify_cache"]["ok"] for row in results.values())
     audit_diff = [name for name, row in sorted(results.items())
                   if not matches(name, row, ("cache", "audit"))]
     audits = [row["audit"] for row in results.values() if row["audit"]["ok"]]
@@ -150,7 +164,9 @@ def main():
         "max_abs_error": max(map(abs, errors), default=0),
     }
     summary = {"inputs": len(results),
-               "g2_mismatches": g2, "audit_mismatches": audit_diff,
+               "baseline_mismatches": baseline, "g2_mismatches": g2,
+               "verify_cache_failures": verify_cache_failures, "g4_mismatches": g4,
+               "audit_mismatches": audit_diff,
                "audit": audit, "filecheck": checks,
                "elapsed_seconds": time.monotonic() - start}
     (args.out / "results.json").write_text(json.dumps(summary, indent=2, sort_keys=True))
@@ -158,7 +174,7 @@ def main():
     print({key: value for key, value in summary.items() if key != "filecheck"})
     failed_checks = any(status not in ("PASS", "XFAIL")
                         for row in checks.values() for status in row.values())
-    return int(bool(g2 or audit_diff or failed_checks or audit["commit_failures"]))
+    return int(bool(baseline or g2 or g4 or audit_diff or failed_checks or audit["commit_failures"]))
 
 
 if __name__ == "__main__":

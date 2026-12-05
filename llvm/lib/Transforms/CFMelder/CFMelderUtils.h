@@ -1,7 +1,6 @@
 #ifndef LLVM_LIB_TRANSFORMS_CFMELDER_UTILS_H
 #define LLVM_LIB_TRANSFORMS_CFMELDER_UTILS_H
 
-// #include "llvm/ADT/SequenceAlignment.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
@@ -37,14 +36,6 @@ namespace llvm {
 // utility functions
 class Utils {
 public:
-  static bool isValidMergeLocation(BasicBlock &BB, PostDominatorTree &PDT);
-  static BasicBlock *makeSingleExit(BasicBlock *BB);
-  void getMultiSuccessorExitBlocks(Region *R,
-                                   SmallVectorImpl<BasicBlock *> &BBs);
-  static bool hasEdgeBetween(BasicBlock *BB1, BasicBlock *BB2);
-
-  static bool match(Value *V1, Value *V2);
-
   static std::pair<unsigned, unsigned> computeLatReductionAtBest(BasicBlock *BB1,
                                               BasicBlock *BB2) ;
   static double computeBBSimilarty(BasicBlock *BB1,

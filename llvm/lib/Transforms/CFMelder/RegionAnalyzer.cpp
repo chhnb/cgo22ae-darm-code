@@ -27,7 +27,6 @@ bool RegionComparator::compare() {
   FlippedLeftBranches.clear();
   AllIsos.clear();
   NumFlippableBranches = 0;
-  UsedBudgetFallback = false;
 
   // Helper: check if two terminators are structurally compatible for R2R
   // melding (either matching BranchInsts or SwitchInsts with identical case
@@ -65,7 +64,6 @@ bool RegionComparator::compare() {
         ++NumFlippableBranches;
   }
   const bool Exhaustive = (NumFlippableBranches <= 6);
-  UsedBudgetFallback = !Exhaustive;
 
   // DDG mode: seed with a fast O(N) unflipped DFS first so large regions never
   // fail due to backtracking budget exhaustion, then run branch-inversion-aware
@@ -337,9 +335,6 @@ MergeableRegionPair::MergeableRegionPair(Region &R1, Region &R2,
   Comparator.getFlippedBranches(this->FlippedLeftBranches);
   const auto &Isos = Comparator.getAllIsomorphisms();
   CandidateIsos.assign(Isos.begin(), Isos.end());
-  NumFlippableBranches = Comparator.getNumFlippableBranches();
-  UsedBudgetFallback = Comparator.usedBudgetFallback();
-  // CalculateSimilarityScore();
   SimilarityScore = Utils::computeRegionSimilarity(Mapping, LExit);
   // errs() << "Similarity score : " << similarityScore << "\n";
 }
@@ -390,6 +385,7 @@ void RegionAnalyzer::computeSARegionMatch() {
       RegionComparator RC(L, R);
       bool Check = RC.compare();
       assert(Check && "Aligned regions are not similar!");
+      (void)Check;
       std::shared_ptr<MergeableRegionPair> RegionPair =
           std::make_shared<MergeableRegionPair>(*L, *R, RC);
 
@@ -412,14 +408,8 @@ void RegionAnalyzer::computeGreedyRegionMatch() {
         std::shared_ptr<MergeableRegionPair> RegionPair =
             std::make_shared<MergeableRegionPair>(*LRegion, *RRegion, RC);
 
-        // DEBUG << "Regions are similar\n";
-        // DEBUG << *regionPair << "\n";
-        // DEBUG << "Similarity score is " << regionPair->GetSimilarityScore()
-        //       << "\n";
 
         MergeableRegionPairs.push_back(RegionPair);
-      } else {
-        // DEBUG << "Regions are not similar\n";
       }
     }
   }
@@ -563,27 +553,6 @@ void RegionAnalyzer::computeRegionMatch() {
   }
 }
 
-// bool RegionAnalyzer::regionAlignmentHasSharedBB(Region *R) {
-
-//   // only can happen if you have more than 1 pairs in the alignment
-//   if (BestRegionMatch.size() < 2)
-//     return false;
-
-//   BasicBlock *Exit = R->getExit();
-//   // iterate over the alignment and check if some region shared exit as its
-//   // entry
-//   for (unsigned I = 0; I < BestRegionMatch.size() - 1; ++I) {
-//     auto Pair = BestRegionMatch[I];
-//     auto NextPair = BestRegionMatch[I + 1];
-//     if ((Pair->getLeftExit() == Exit && NextPair->getLeftEntry() == Exit) ||
-//         (Pair->getRightExit() == Exit && NextPair->getRightEntry() == Exit))
-//         {
-//       return true;
-//     }
-//   }
-//   return false;
-// }
-
 BasicBlock *
 RegionAnalyzer::findMostSimilarBb(BasicBlock *BB, BasicBlock *PathEntry,
                                   SmallVectorImpl<BasicBlock *> &Candidates) {
@@ -630,8 +599,6 @@ void printRegionList(SmallVectorImpl<Region *> &Regions, DominatorTree &DT) {
 void RegionAnalyzer::findMergeableBBsInPath(
     BasicBlock *From, BasicBlock *To,
     SmallVectorImpl<BasicBlock *> &MeregeableBBs) {
-  // errs() << "From : " << From->getName() << "\n";
-  // errs() << "To : " << To->getName() << "\n";
 
   SmallVector<BasicBlock *, 16> WorkList;
   SmallVector<BasicBlock *, 16> Visited;
@@ -652,8 +619,6 @@ void RegionAnalyzer::findMergeableBBsInPath(
   }
   // errs() << "hello\n";
 
-  // for (BasicBlock *BB : meregeableBBs)
-  //   errs() << "cand : " << BB->getName() << "\n";
 }
 
 void RegionAnalyzer::findMergeableRegions(BasicBlock &BB) {
@@ -814,18 +779,6 @@ RegionAnalyzer::getCandidateIsomorphisms(unsigned Index) const {
   return BestRegionMatch[Index]->getCandidateIsomorphisms();
 }
 
-unsigned RegionAnalyzer::getR2RNumFlippableBranches(unsigned Index) const {
-  if (HasBbMatch || Index >= BestRegionMatch.size())
-    return 0;
-  return BestRegionMatch[Index]->getNumFlippableBranches();
-}
-
-bool RegionAnalyzer::r2rUsedBudgetFallback(unsigned Index) const {
-  if (HasBbMatch || Index >= BestRegionMatch.size())
-    return false;
-  return BestRegionMatch[Index]->usedBudgetFallback();
-}
-
 void RegionAnalyzer::selectRegionIsomorphism(unsigned Index, unsigned IsoIdx) {
   if (!HasBbMatch && Index < BestRegionMatch.size())
     BestRegionMatch[Index]->selectIsomorphism(IsoIdx);
@@ -861,42 +814,7 @@ bool RegionAnalyzer::requireRegionReplication() {
 
 bool RegionAnalyzer::hasAnyProfitableMatch() {
   if (HasBbMatch) {
-    // FIXME : if this requires region replication we need to be careful about
-    // store instructions. avoid doing RR is stroe instructions are present in
-    // other blocks for now
-    // if (requireRegionReplication()) {
-    //   Region *ReplicateR = nullptr;
-    //   BasicBlock* BBInsideRegion = nullptr;
-    //   BasicBlock *L = BestBbMatch.first;
-    //   BasicBlock *R = BestBbMatch.second;
-    //   BasicBlock *LeftEntry = DivergentBB->getTerminator()->getSuccessor(0);
-    //   BasicBlock *RightEntry = DivergentBB->getTerminator()->getSuccessor(1);
-
-    //   if (getPDT()->dominates(L, LeftEntry)) {
-    //     ReplicateR = getRI()->getRegionFor(R);
-    //     BBInsideRegion = R;
-    //   }
-    //   else {
-    //     ReplicateR = getRI()->getRegionFor(L);
-    //     BBInsideRegion = L;
-
-    //   }
-
-    //   // check if replicated region contains store instructions outside the melded blocks
-    //   // if it does don't meld for now
-    //   for(auto *BB : ReplicateR->blocks()){
-    //     if (BB == BBInsideRegion) continue;
-    //     for (auto &I : *BB) {
-    //       if(isa<StoreInst>(&I)) {
-    //         DEBUG << "Replicated region contains store instructions outside melded block, no melding performed!\n";
-    //         return false;
-    //       }
-    //     }
-    //   }
-
-    // }
-
-    // Profitability is decided solely by DARMCostModel::evaluate() > 0.
+    // Replication can prevent the backend from sinking common stores.
     if (!B2RCandidates.empty()) {
       BasicBlock *FixedBB =
           B2RExpandingLeft ? BestBbMatch.first : BestBbMatch.second;
@@ -917,14 +835,6 @@ bool RegionAnalyzer::hasAnyProfitableMatch() {
   return false;
 }
 
-bool RegionAnalyzer::isRegionMatchProfitable(unsigned Index) {
-  assert(Index < regionMatchSize() && "Region match index out of bounds!");
-  if (HasBbMatch) {
-    return hasAnyProfitableMatch();
-  }
-  return true;
-}
-
 void RegionAnalyzer::recomputeControlFlowAnalyses() {
   DT.recalculate(*getParentFunction());
   PDT.recalculate(*getParentFunction());
@@ -934,37 +844,4 @@ void RegionAnalyzer::recomputeControlFlowAnalyses() {
 
   RI = std::make_shared<RegionInfo>();
   RI->recalculate(*getParentFunction(), &DT, &PDT, &DF);
-}
-
-void RegionAnalyzer::printAnalysis(llvm::raw_ostream &Os) {
-  if (HasBbMatch) {
-    Os << "Similarity Score : " << BestBbMatchSimilarityScore << "\n";
-    Os << "Merge at BB level : \n"
-       << "   merging BB ";
-    BestBbMatch.first->printAsOperand(Os, false);
-    Os << " with  ";
-    BestBbMatch.second->printAsOperand(errs(), false);
-    Os << "   requires " << (requireRegionReplication() ? "" : " no ")
-       << "region replication\n";
-
-  } else if (BestRegionMatch.size() > 0) {
-    Os << "Merge at REGION level : \n";
-    for (unsigned I = 0; I < BestRegionMatch.size(); I++) {
-      Os << "Index : " << I << "\n";
-      Os << "Similarity Score : " << BestRegionMatch[I]->getSimilarityScore()
-         << "\n"
-         << "   merging region entry ";
-      BestRegionMatch[I]->getLeftEntry()->printAsOperand(errs(), false);
-      Os << " with "
-         << " region entry ";
-      BestRegionMatch[I]->getRightEntry()->printAsOperand(errs(), false);
-      Os << "\n"
-         << "   merging region exit ";
-      BestRegionMatch[I]->getLeftExit()->printAsOperand(errs(), false);
-      Os << " with "
-         << " region exit ";
-      BestRegionMatch[I]->getRightExit()->printAsOperand(errs(), false);
-      Os << "\n";
-    }
-  }
 }
