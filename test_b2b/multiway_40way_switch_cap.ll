@@ -1,4 +1,4 @@
-; 40-way divergent switch exceeding kMultiWayMaxArms (32).
+; 40-way divergent switch exercises candidate enumeration beyond 32 arms.
 ; Must not crash, must pass -verify, and must leave the switch intact under the cap.
 ; CHECK-LABEL: define amdgpu_kernel void @switch_40way_cap(
 ; CHECK: switch i32

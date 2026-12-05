@@ -213,7 +213,7 @@ def check_targeted_cases(case_name, funcs):
     elif case_name == "23_switch_b2b_and_loop_backedge_guards.ll":
         f1 = funcs["b2b_non_diamond_switch_left"]
         f2 = funcs["b2b_non_diamond_branch_left_switch_right"]
-        f3 = funcs["opaque_tail_separate_loop_header_guard"]
+        f3 = funcs["chain_backedge_to_outer_loop_header"]
         if len(re.findall(r"=\s*load\b", f1)) != 1:
             errors.append("[23/b2b_non_diamond_switch_left] expected 2 loads merged -> 1")
         if re.search(r"=\s*xor\s+i1\b", f1):
@@ -221,7 +221,7 @@ def check_targeted_cases(case_name, funcs):
         if len(re.findall(r"=\s*load\b", f2)) != 1:
             errors.append("[23/b2b_non_diamond_branch_left_switch_right] expected 2 loads merged -> 1")
         if "mw.elseif.gate:" in f3 or len(re.findall(r"=\s*load\b", f3)) != 2:
-            errors.append("[23/opaque_tail_separate_loop_header_guard] hot-loop latch was unexpectedly spliced by opaque-tail else-if")
+            errors.append("[23/chain_backedge_to_outer_loop_header] expected the outer loop backedge to remain separate with two loads")
 
     return errors
 

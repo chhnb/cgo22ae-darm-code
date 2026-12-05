@@ -17,7 +17,7 @@
 ; CHECK: ret void
 ; Test 11: 8-way monotonic FP4 quantization ladder (modeled on vLLM quant_decide).
 ; - Original: 7 divergent branches, 8 @llvm.copysign.f32 calls.
-; - MultiWay auto/balanced: 0 branches, 1 @llvm.copysign.f32, depth-3 balanced
+; - Historical v6 auto/balanced: 0 branches, 1 @llvm.copysign.f32, depth-3 balanced
 ;   select tree reusing the exact 7 original fcmp predicates (zero and/or ops).
 
 target triple = "amdgcn-amd-amdhsa"

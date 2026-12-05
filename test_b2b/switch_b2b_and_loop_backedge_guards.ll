@@ -1,20 +1,20 @@
 ; K2-CHECK: *
-; UNIFIED-LABEL: define amdgpu_kernel void @opaque_tail_separate_loop_header_guard(
+; UNIFIED-LABEL: define amdgpu_kernel void @chain_backedge_to_outer_loop_header(
 ; UNIFIED-NOT: = select i1
 ; UNIFIED: ret void
-; CHECK-LABEL: define amdgpu_kernel void @opaque_tail_separate_loop_header_guard(
+; CHECK-LABEL: define amdgpu_kernel void @chain_backedge_to_outer_loop_header(
 ; Separate loop header must not merge (0 selects).
 ; CHECK-NOT: = select i1
 ; CHECK: ret void
 
-; Reject opaque-tail loop backedges to a separate outer loop header and
-; cold loop-exit arms so DecisionGate is never spliced onto a hot loop latch.
+; A chain arm leading to a separate outer loop header can reenter the
+; dispatch. Keep that backedge and the cold exit outside the merged arms.
 
 target triple = "amdgcn-amd-amdhsa"
 
 declare i32 @llvm.amdgcn.workitem.id.x()
 
-define amdgpu_kernel void @opaque_tail_separate_loop_header_guard(i32 addrspace(1)* %p, i32 addrspace(1)* %out, i32 %n) {
+define amdgpu_kernel void @chain_backedge_to_outer_loop_header(i32 addrspace(1)* %p, i32 addrspace(1)* %out, i32 %n) {
 entry:
   %tid = tail call i32 @llvm.amdgcn.workitem.id.x()
   br label %while.hdr

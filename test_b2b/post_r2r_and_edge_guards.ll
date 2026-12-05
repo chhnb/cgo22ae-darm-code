@@ -1,5 +1,5 @@
-; CHECK-LABEL: define amdgpu_kernel void @test_opaque_tail_backedge_guard(
-; Backedge-guarded opaque tail must not merge (0 selects).
+; CHECK-LABEL: define amdgpu_kernel void @test_chain_backedge_to_dispatch_header(
+; The backedge to the dispatch header must remain outside the arm pair.
 ; CHECK-NOT: = select i1
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @test_cold_switch_in_loop_kernel(
@@ -11,10 +11,8 @@
 ; CHECK: br i1 {{.*}}, label %{{merged.bb[0-9]*}}, label %{{merged.bb[0-9]*}}
 ; CHECK-DAG: = select i1
 ; CHECK-DAG: ret void
-; Test 20: Regression coverage for recent CFMelder hardening & post-R2R passes:
-;   1) tryMeldOpaqueTailElseIfPair backedge guard (TailBB == B0 must not break dominance)
-;   2) MultiWayMelder single-block SwitchInst in a kernel containing a separate loop
-;   3) Post-R2R MultiWayMelder folding newly unified inner switches after R2R
+; Cover a backedge to a dispatch header, a switch outside a loop, and
+; recognition of inner switches after an enclosing region merge.
 
 target datalayout = "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5"
 target triple = "amdgcn-amd-amdhsa"
@@ -22,9 +20,9 @@ target triple = "amdgcn-amd-amdhsa"
 declare i32 @llvm.amdgcn.workitem.id.x() #0
 declare float @llvm.sqrt.f32(float) #0
 
-; 1) Loop header B0 with B1's TailBB == B0 (backedge!).
-;    tryMeldOpaqueTailElseIfPair must safely reject this pattern and produce valid IR.
-define amdgpu_kernel void @test_opaque_tail_backedge_guard(float addrspace(1)* nocapture readonly %in,
+; The second dispatch block branches back to the first. Treating the backedge
+; as an ordinary arm would put the dispatch header inside its own arm region.
+define amdgpu_kernel void @test_chain_backedge_to_dispatch_header(float addrspace(1)* nocapture readonly %in,
                                                            float addrspace(1)* nocapture %out,
                                                            i32 %n) {
 entry:
@@ -73,9 +71,8 @@ exit:
   ret void
 }
 
-; 2) Divergent 5-arm SwitchInst at LoopDepth==0 in a kernel that also has a small
-;    auxiliary loop. MultiWayMelder should NOT falsely reject the SwitchInst as
-;    cold-path VGPR bloat (SwitchInst hoists 0 VGPRs).
+; This divergent five-arm switch is outside the auxiliary loop. The separate
+; loop should leave switch recognition and melding available.
 define amdgpu_kernel void @test_cold_switch_in_loop_kernel(float addrspace(1)* nocapture readonly %in,
                                                            i32 addrspace(1)* nocapture readonly %keys,
                                                            float addrspace(1)* nocapture %out,
@@ -153,8 +150,8 @@ exit:
   ret void
 }
 
-; 3) Outer divergent branch containing two isomorphic 2-level SwitchInst regions.
-;    Tests R2R unification + post-R2R MultiWayMelder folding without IR errors.
+; The outer divergent branch contains two isomorphic nested switch regions.
+; After R2R the unified inner switches can be recognized and merged again.
 define amdgpu_kernel void @test_post_r2r_nested_switch(float addrspace(1)* nocapture readonly %in,
                                                        i32 addrspace(1)* nocapture readonly %k1arr,
                                                        i32 addrspace(1)* nocapture readonly %k2arr,

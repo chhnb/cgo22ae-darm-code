@@ -1,7 +1,7 @@
 ; CHECK-LABEL: define amdgpu_kernel void @test_switch_r2r(
 ; CHECK: = select i1
 ; CHECK: ret void
-; CHECK-LABEL: define amdgpu_kernel void @test_opaque_tail_elseif(
+; CHECK-LABEL: define amdgpu_kernel void @test_chain_loaded_condition_and_loop_tail(
 ; CHECK: br i1 %c0, label %[[GATE:[a-zA-Z0-9._]+]], label %b1
 ; CHECK: b1:
 ; CHECK: br label %[[GATE]]
@@ -14,8 +14,8 @@
 ; Cyclic B2R must be rejected (0 selects).
 ; CHECK-NOT: = select i1
 ; CHECK: ret void
-; Test 19: General SwitchInst R2R melding, opaque-tail else-if sibling melding
-; with structured DecisionGate + B1 bridge PHIs, and cyclic B2R rejection.
+; Cover R2R switch melding, a short-circuit chain with a loaded condition
+; and a loop tail, and rejection of cyclic B2R replication.
 
 target datalayout = "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5"
 target triple = "amdgcn-amd-amdhsa"
@@ -121,9 +121,9 @@ exit:
   ret void
 }
 
-; 2) Opaque-tail else-if sibling pair where B1 loads memory used by BOTH Arm1
-;    and the complex opaque TailBB (containing a loop).
-define amdgpu_kernel void @test_opaque_tail_elseif(float addrspace(1)* nocapture readonly %a,
+; The second condition uses a load shared by its arm and the remaining loop.
+; Preserve short-circuit execution of the load when combining the conditions.
+define amdgpu_kernel void @test_chain_loaded_condition_and_loop_tail(float addrspace(1)* nocapture readonly %a,
                                                    float addrspace(1)* nocapture readonly %b,
                                                    float addrspace(1)* nocapture %out,
                                                    i32 %n) {

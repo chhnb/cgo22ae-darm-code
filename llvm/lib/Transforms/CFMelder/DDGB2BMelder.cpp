@@ -3172,7 +3172,7 @@ bool DDGB2BMelder::emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
   CleanSelectCache SelectCache;
   auto getOrCreateSelect = [&](Value *VL, Value *VR,
                                IRBuilder<> &Builder) -> Value * {
-    return createCleanSelect(Cond, VL, VR, Builder, "mw.sel", &SelectCache);
+    return createCleanSelect(Cond, VL, VR, Builder, "b2b.sel", &SelectCache);
   };
 
   auto isUsedOutsideSet =
@@ -3295,11 +3295,11 @@ bool DDGB2BMelder::emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
       }
 
       BasicBlock *SegJoin =
-          BasicBlock::Create(Ctx, "mw.join", F, InsertBeforeBB);
+          BasicBlock::Create(Ctx, "b2b.join", F, InsertBeforeBB);
       BasicBlock *ThenBB =
-          HasL ? BasicBlock::Create(Ctx, "mw.then", F, SegJoin) : SegJoin;
+          HasL ? BasicBlock::Create(Ctx, "b2b.then", F, SegJoin) : SegJoin;
       BasicBlock *ElseBB =
-          HasR ? BasicBlock::Create(Ctx, "mw.else", F, SegJoin) : SegJoin;
+          HasR ? BasicBlock::Create(Ctx, "b2b.else", F, SegJoin) : SegJoin;
 
       createCleanCondBranch(Cond, ThenBB, ElseBB, CurBB);
 
@@ -3320,7 +3320,7 @@ bool DDGB2BMelder::emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
         BasicBlock *OtherPred = HasR ? ElseBB : CurBB;
         for (Instruction *U : Seg.BranchLeftInsts) {
           if (!U->getType()->isVoidTy() && isUsedOutsideSet(U, LocalSet)) {
-            PHINode *PN = BJ.CreatePHI(U->getType(), 2, "mw.join.l");
+            PHINode *PN = BJ.CreatePHI(U->getType(), 2, "b2b.join.l");
             PN->addIncoming(MapL[U], ThenBB);
             PN->addIncoming(UndefValue::get(U->getType()), OtherPred);
             MapL[U] = PN;
@@ -3345,7 +3345,7 @@ bool DDGB2BMelder::emitMergedBlockBody(const B2BPlan &Plan, Value *Cond,
         BasicBlock *OtherPred = HasL ? ThenBB : CurBB;
         for (Instruction *V : Seg.BranchRightInsts) {
           if (!V->getType()->isVoidTy() && isUsedOutsideSet(V, LocalSet)) {
-            PHINode *PN = BJ.CreatePHI(V->getType(), 2, "mw.join.r");
+            PHINode *PN = BJ.CreatePHI(V->getType(), 2, "b2b.join.r");
             PN->addIncoming(MapR[V], ElseBB);
             PN->addIncoming(UndefValue::get(V->getType()), OtherPred);
             MapR[V] = PN;
@@ -3373,7 +3373,7 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
   Function *F = JoinBB->getParent();
   LLVMContext &Ctx = F->getContext();
 
-  BasicBlock *EntryBB = BasicBlock::Create(Ctx, "mw.shared", F, JoinBB);
+  BasicBlock *EntryBB = BasicBlock::Create(Ctx, "b2b.shared", F, JoinBB);
   OutEntryBB = EntryBB;
 
   DenseMap<Value *, Value *> MapL;
@@ -3401,7 +3401,7 @@ bool DDGB2BMelder::emitMergedClusterPair(const B2BPlan &Plan, Value *Cond,
     Value *ResR = (IdxR >= 0) ? resolveVal(PN.getIncomingValue(IdxR), MapR)
                               : UndefValue::get(PN.getType());
 
-    Value *MergedVal = createCleanSelect(Cond, ResL, ResR, EndBuilder, "mw.sel",
+    Value *MergedVal = createCleanSelect(Cond, ResL, ResR, EndBuilder, "b2b.sel",
                                          &EndSelectCache);
 
     if (IdxL >= 0 && IdxR >= 0) {

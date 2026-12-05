@@ -14,7 +14,7 @@
 ;      constants on both arms (merging requires v_mov_b32 + v_cndmask_b32 per
 ;      coefficient, which must be rejected as unprofitable on AMDGPU).
 ;   2. ISS-07: Multiple sequential disjoint 3-arm ladders (verifies batched
-;      MultiWayMelder wave transformation produces valid, invariant-clean IR).
+;      dispatch-pair transformation produces valid, invariant-clean IR).
 ;   3. BUG-03: Unstructured sibling sub-regions dominated by one branch arm
 ;      whose entries are incomparable in dominance (must not assert-crash in
 ;      RegionAnalyzer::findMergeableRegions).
