@@ -45,6 +45,8 @@ struct DispatchPoint {
   struct Candidate {
     unsigned Left = 0;
     unsigned Right = 0;
+    // When set, use this branch's two successors instead of the arm indices.
+    BasicBlock *SubtreeBranch = nullptr;
   };
 
   /// Recognize a dispatch rooted at BB without changing the IR. Switch case
@@ -54,10 +56,11 @@ struct DispatchPoint {
                           DispatchPoint &Out);
 
   /// Enumerate the shapes the merge operators can handle directly. A chain
-  /// uses two exits of one branch or exits of consecutive dispatch blocks.
-  /// A switch uses adjacent case arms and pairs with the default arm when the
-  /// hull permits it. This bounds evaluation to O(K) per dispatch point to
-  /// control compile time, independently of whether other pairs could meld.
+  /// pairs the successors of each branch (arms or subtrees for RegionMelder)
+  /// and pairs exits of consecutive branches by combining their conditions.
+  /// A switch pairs adjacent case arms and permitted pairs with its default.
+  /// These shapes bound the number of candidates to O(K) per dispatch point
+  /// to control compile time, independently of whether other pairs could meld.
   void candidates(SmallVectorImpl<Candidate> &Out) const;
 
   /// Choose a side whose signed hull contains no values of the other side.

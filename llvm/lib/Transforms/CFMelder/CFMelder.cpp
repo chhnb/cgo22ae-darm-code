@@ -128,6 +128,16 @@ struct PairEvaluation {
   TemporaryDispatchPair::Cost Cost;
 };
 
+// A subtree candidate has the scope of its original branch, even when
+// discovered while walking a longer chain rooted above that branch.
+static std::pair<BasicBlock *, BasicBlock *>
+candidateRegion(const DispatchPoint &DP, const DispatchPoint::Candidate &C,
+                const PostDominatorTree &PDT) {
+  if (BasicBlock *Branch = C.SubtreeBranch)
+    return {Branch, PDT.getNode(Branch)->getIDom()->getBlock()};
+  return {DP.DispatchBlocks.front(), DP.Join};
+}
+
 class GreedyPairCache {
   struct BlockIdentity {
     WeakVH Handle;
@@ -157,7 +167,7 @@ class GreedyPairCache {
   }
 
 public:
-  using Key = std::tuple<uint64_t, uint64_t, uint64_t>;
+  using Key = std::tuple<bool, uint64_t, uint64_t, uint64_t, uint64_t>;
   using Snapshot = DenseMap<uint64_t, size_t>;
   struct Entry {
     PairEvaluation Evaluation;
@@ -165,9 +175,17 @@ public:
   };
   std::map<Key, Entry> Entries;
 
-  Key keyFor(const DispatchPoint &DP, unsigned Left, unsigned Right) {
-    return {idFor(DP.DispatchBlocks.front()), idFor(DP.Arms[Left].Entry),
-            idFor(DP.Arms[Right].Entry)};
+  Key keyFor(const DispatchPoint &DP, const DispatchPoint::Candidate &C,
+             const PostDominatorTree &PDT) {
+    auto Scope = candidateRegion(DP, C, PDT);
+    uint64_t Join = Scope.second ? idFor(Scope.second) : 0;
+    if (C.SubtreeBranch) {
+      auto *Term = C.SubtreeBranch->getTerminator();
+      return {true, idFor(Scope.first), idFor(Term->getSuccessor(0)),
+              idFor(Term->getSuccessor(1)), Join};
+    }
+    return {false, idFor(Scope.first), idFor(DP.Arms[C.Left].Entry),
+            idFor(DP.Arms[C.Right].Entry), Join};
   }
 
   SmallVector<uint64_t, 16> regionIDs(Function &F, BasicBlock *Root,
@@ -355,27 +373,32 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
 
   auto isDivergent = [&](const DispatchPoint &DP,
-                         unsigned Left) -> bool {
+                         const DispatchPoint::Candidate &C) {
     if (ForceMerging || !GPUDA)
       return true;
+    if (BasicBlock *Branch = C.SubtreeBranch)
+      return GPUDA->isDivergent(
+          *cast<BranchInst>(Branch->getTerminator())->getCondition());
     if (DP.K == DispatchPoint::Switch)
       return GPUDA->isDivergent(*cast<SwitchInst>(
           DP.DispatchBlocks[0]->getTerminator())->getCondition());
     return DP.hasDivergentChainPrefix(
-        Left, [&](const Value &V) { return GPUDA->isDivergent(V); });
+        C.Left, [&](const Value &V) { return GPUDA->isDivergent(V); });
   };
 
-  auto evaluate = [&](const DispatchPoint &DP, unsigned Left, unsigned Right,
-                      DDGPassState &State, PairEvaluation &Out) -> bool {
+  auto evaluate = [&](const DispatchPoint &DP,
+                      const DispatchPoint::Candidate &C, DDGPassState &State,
+                      PairEvaluation &Out) -> bool {
     double &OutGain = Out.Gain;
     OutGain = 0.0;
-    bool Divergent = isDivergent(DP, Left);
+    bool Divergent = isDivergent(DP, C);
     if (SkipUniformBranchInDDG && !Divergent)
       return false;
-    BasicBlock *Gate = DP.reusableBranch(Left, Right);
+    BasicBlock *Gate = C.SubtreeBranch ? C.SubtreeBranch
+                                      : DP.reusableBranch(C.Left, C.Right);
     TemporaryDispatchPair Prepared(DT, PDT, LI, &State);
     if (!Gate) {
-      if (!Prepared.prepare(DP, Left, Right, Divergent))
+      if (!Prepared.prepare(DP, C.Left, C.Right, Divergent))
         return false;
       Gate = Prepared.getGate();
     }
@@ -413,6 +436,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
 
   auto findBest = [&]() -> Optional<BestPair> {
     Optional<BestPair> Best;
+    std::set<Key> SeenSubtreePairs;
     ReversePostOrderTraversal<Function *> RPO(&F);
     for (BasicBlock *BB : RPO) {
       DispatchPoint DP;
@@ -421,8 +445,9 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
       SmallVector<DispatchPoint::Candidate, 16> Candidates;
       DP.candidates(Candidates);
       for (const auto &C : Candidates) {
-        Key K = Cache.keyFor(DP, C.Left, C.Right);
-        if (FailedCommits.count(K))
+        Key K = Cache.keyFor(DP, C, PDT);
+        if (FailedCommits.count(K) ||
+            (C.SubtreeBranch && !SeenSubtreePairs.insert(K).second))
           continue;
 
         PairEvaluation Local;
@@ -430,9 +455,10 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
         auto It = Cache.Entries.find(K);
         if (GreedyNoCache || It == Cache.Entries.end()) {
           ++CacheMisses;
-          Local.Feasible = evaluate(DP, C.Left, C.Right, PassState, Local);
+          Local.Feasible = evaluate(DP, C, PassState, Local);
           if (!GreedyNoCache) {
-            auto Region = Cache.regionIDs(F, BB, DP.Join, DT, PDT);
+            auto Scope = candidateRegion(DP, C, PDT);
+            auto Region = Cache.regionIDs(F, Scope.first, Scope.second, DT, PDT);
             E = &Cache.Entries.emplace(K, GreedyPairCache::Entry{Local, Region})
                      .first->second.Evaluation;
           }
@@ -442,7 +468,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
           if (GreedyVerifyCache) {
             DDGPassState CheckState = PassState;
             PairEvaluation Check;
-            Check.Feasible = evaluate(DP, C.Left, C.Right, CheckState, Check);
+            Check.Feasible = evaluate(DP, C, CheckState, Check);
             if (Check.Feasible != E->Feasible ||
                 (Check.Feasible && Check.Gain != E->Gain))
               report_fatal_error("CFMelder v7 cache gain mismatch on '" +
@@ -459,10 +485,11 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
 
   auto commit = [&](const BestPair &Best) {
     const DispatchPoint &DP = Best.DP;
-    unsigned Left = Best.Candidate.Left, Right = Best.Candidate.Right;
+    const DispatchPoint::Candidate &C = Best.Candidate;
     const auto &Expected = Best.Evaluation;
-    BasicBlock *Gate = DP.reusableBranch(Left, Right);
-    bool Divergent = isDivergent(DP, Left);
+    BasicBlock *Gate = C.SubtreeBranch ? C.SubtreeBranch
+                                      : DP.reusableBranch(C.Left, C.Right);
+    bool Divergent = isDivergent(DP, C);
     unsigned BeforeInstCount = AuditGain ? instructionCount(F) : 0;
     unsigned BeforeSwitchTargets =
         AuditGain && DP.K == DispatchPoint::Switch
@@ -471,7 +498,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
             : 0;
     TemporaryDispatchPair Prepared(DT, PDT, LI, &PassState);
     if (!Gate) {
-      if (!Prepared.prepare(DP, Left, Right, Divergent))
+      if (!Prepared.prepare(DP, C.Left, C.Right, Divergent))
         report_fatal_error("CFMelder v7 selected pair could not prepare");
       Gate = Prepared.getGate();
     }
@@ -551,8 +578,10 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     auto Before = GreedyNoCache ? GreedyPairCache::Snapshot()
                                 : Cache.capture(F, GPUDA.get());
     SmallVector<uint64_t, 16> Touched;
-    if (!GreedyNoCache)
-      Touched = Cache.regionIDs(F, DP.DispatchBlocks.front(), DP.Join, DT, PDT);
+    if (!GreedyNoCache) {
+      auto Scope = candidateRegion(DP, Best->Candidate, PDT);
+      Touched = Cache.regionIDs(F, Scope.first, Scope.second, DT, PDT);
+    }
     StaticCost BeforeCost;
     if (AuditGain)
       BeforeCost = staticCost(F);

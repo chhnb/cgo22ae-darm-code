@@ -321,6 +321,16 @@ void DispatchPoint::candidates(SmallVectorImpl<Candidate> &Out) const {
       auto *Last = DispatchBlocks.back()->getTerminator();
       addPair(Last->getSuccessor(0), Last->getSuccessor(1));
     }
+    // The exit must be nonempty and must not also be reached from the subtree.
+    for (unsigned I = 1; I < DispatchBlocks.size(); ++I) {
+      BasicBlock *P = DispatchBlocks[I - 1];
+      auto *Branch = P->getTerminator();
+      BasicBlock *Q = DispatchBlocks[I];
+      BasicBlock *Exit =
+          Branch->getSuccessor(Branch->getSuccessor(0) == Q ? 1 : 0);
+      if (SingleEdgeArms.count(Exit))
+        Out.push_back({0, 0, P});
+    }
     return;
   }
   for (unsigned I = 1; I < Arms.size(); ++I) {

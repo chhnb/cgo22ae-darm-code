@@ -230,13 +230,67 @@ TEST(DispatchPointTest, ChainKeepsConditionalLoadInDispatchBlock) {
   ASSERT_EQ(DP.Arms.size(), 3u);
   SmallVector<DispatchPoint::Candidate, 8> Candidates;
   DP.candidates(Candidates);
-  ASSERT_EQ(Candidates.size(), 3u);
+  ASSERT_EQ(Candidates.size(), 4u);
   EXPECT_EQ(Candidates[0].Left, 0u);
   EXPECT_EQ(Candidates[0].Right, 1u);
   EXPECT_EQ(Candidates[1].Left, 0u);
   EXPECT_EQ(Candidates[1].Right, 2u);
   EXPECT_EQ(Candidates[2].Left, 1u);
   EXPECT_EQ(Candidates[2].Right, 2u);
+  EXPECT_EQ(Candidates[3].SubtreeBranch, &F.getEntryBlock());
+}
+
+TEST(DispatchPointTest, ChainPairsExitWithRemainingSubtree) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define i32 @f(i1 %exhausted, i32 %remaining, i32 %depth,
+                   i32 %limit, i32* %state) {
+    while.body:
+      br i1 %exhausted, label %if.then46, label %if.else
+    if.then46:
+      %back = add i32 %depth, -1
+      br label %join
+    if.else:
+      store i32 %remaining, i32* %state
+      %empty = icmp eq i32 %remaining, 0
+      br i1 %empty, label %if.else124, label %if.then64
+    if.else124:
+      %back2 = add i32 %depth, -1
+      br label %join
+    if.then64:
+      %next = add i32 %depth, 1
+      %at.limit = icmp eq i32 %next, %limit
+      br i1 %at.limit, label %if.then67, label %if.else69
+    if.then67:
+      %back3 = add i32 %depth, -1
+      br label %join
+    if.else69:
+      br label %join
+    join:
+      %result = phi i32 [ %back, %if.then46 ], [ %back2, %if.else124 ],
+                        [ %back3, %if.then67 ], [ %next, %if.else69 ]
+      ret i32 %result
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  ASSERT_EQ(DP.DispatchBlocks.size(), 3u);
+  ASSERT_EQ(DP.Arms.size(), 4u);
+
+  SmallVector<DispatchPoint::Candidate, 8> Candidates;
+  DP.candidates(Candidates);
+  ASSERT_EQ(Candidates.size(), 6u);
+  for (unsigned I = 0; I < 4; ++I)
+    EXPECT_EQ(Candidates[I].SubtreeBranch, nullptr);
+  BasicBlock *Outer = Candidates[4].SubtreeBranch;
+  ASSERT_EQ(Outer, &F.getEntryBlock());
+  EXPECT_EQ(Outer->getTerminator()->getSuccessor(0)->getName(), "if.then46");
+  EXPECT_EQ(Outer->getTerminator()->getSuccessor(1)->getName(), "if.else");
+  EXPECT_EQ(Candidates[5].SubtreeBranch, DP.DispatchBlocks[1]);
 }
 
 TEST(DispatchPointTest, ChainPairsAcrossAnEmptyFinalArm) {
@@ -269,7 +323,8 @@ TEST(DispatchPointTest, ChainPairsAcrossAnEmptyFinalArm) {
     EXPECT_EQ(DP.Arms[2 - Side].Entry, DP.Join);
     SmallVector<DispatchPoint::Candidate, 4> Candidates;
     DP.candidates(Candidates);
-    ASSERT_EQ(Candidates.size(), 1u);
+    ASSERT_EQ(Candidates.size(), 2u);
+    EXPECT_EQ(Candidates[1].SubtreeBranch, P);
     EXPECT_EQ(Candidates[0].Left, 0u);
     EXPECT_EQ(Candidates[0].Right, 1 + Side);
     EXPECT_EQ(DP.Arms[Candidates[0].Right].Entry->getName(), "y");
