@@ -75,6 +75,12 @@ TAG_SPECS = {
         "fallback_paths": [],
         "desc": "Frozen v4.3 release (cycles + PGO + SpillChecker)",
     },
+    "v5_greedy": {
+        "ref": "repro/v5-greedy-sw",
+        "with_highs": True,
+        "fallback_paths": [],
+        "desc": "Frozen c16 branch preserving v5_greedy ablation & in-tree SW mode",
+    },
 }
 
 CANON_FLAGS = ["-sroa", "-early-cse", "-newgvn", "-instcombine"]
@@ -139,8 +145,15 @@ def ensure_tag_binary(name: str, cache_dir: Path, rebuild: bool = False) -> Path
         run_cmd(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=REPO_ROOT, check=False)
         shutil.rmtree(wt_dir, ignore_errors=True)
 
-    print(f"[build] Checking out {spec['ref']} into isolated worktree {wt_dir}...", flush=True)
-    run_cmd(["git", "worktree", "add", "--detach", str(wt_dir), spec["ref"]], cwd=REPO_ROOT)
+    ref = spec["ref"]
+    p_chk = run_cmd(["git", "rev-parse", "--verify", "--quiet", ref], cwd=REPO_ROOT, check=False)
+    if p_chk.returncode != 0:
+        alt_ref = f"origin/{ref}"
+        p_alt = run_cmd(["git", "rev-parse", "--verify", "--quiet", alt_ref], cwd=REPO_ROOT, check=False)
+        if p_alt.returncode == 0:
+            ref = alt_ref
+    print(f"[build] Checking out {ref} into isolated worktree {wt_dir}...", flush=True)
+    run_cmd(["git", "worktree", "add", "--detach", str(wt_dir), ref], cwd=REPO_ROOT)
     try:
         cmake_cmd = [
             "cmake", "-S", wt_dir / "llvm", "-B", bld_dir, "-G", "Ninja",
@@ -238,6 +251,7 @@ def generate_all_irs(
         "v5_insts":      ("v5",        False, MAIN_FLAGS + ["-darm-cost-mode=insts"], False),
         "v5_lagflow":    ("v5",        False, MAIN_FLAGS + ["-darm-use-builtin-ilp=false"], False),
         "v5_nomultiway": ("v5",        False, MAIN_FLAGS + ["-cfmelder-multiway-mode=off"], False),
+        "v5_greedy":     ("v5_greedy", False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false"], False),
         "v5_tier_l1":    ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=l1"], False),
         "v5_tier_hbm":   ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=hbm"], False),
         "v5_occ1":       ("v5",        False, MAIN_FLAGS + ["-darm-model-occupancy=1"], False),
@@ -248,7 +262,8 @@ def generate_all_irs(
         "DARM_orig_c", "v2_c", "v3_c", "v40_static_c", "v40_PGO_c",
         "v42d_static", "v42d_PGO", "v43_static", "v43_PGO",
         "v43_insts", "v43_lagflow", "v43_greedy",
-        "v5_main", "v5_insts", "v5_lagflow", "v5_nomultiway",
+        "v5_main", "v5_insts", "v5_lagflow", "v5_nomultiway", "v5_greedy",
+        "v5_occ1", "v5_occ4", "v5_tier_l1", "v5_tier_hbm",
     ]
 
     def run_task(cid, vname):
@@ -382,7 +397,6 @@ def main():
         for k, s in TAG_SPECS.items():
             print(f"  {k:10s} -> {s['ref']:26s} (HiGHS={s['with_highs']}) : {s['desc']}")
         print(f"  {'v5':10s} -> {'HEAD (exp/v5-core)':26s} (HiGHS=True)  : Simplified core method (cycles, fixed O=2.0)")
-        print(f"  {'v5_greedy':10s} -> {'repro/v5-greedy-sw (c16)':26s} (HiGHS=True)  : Frozen c16 branch preserving v5_greedy ablation & in-tree SW mode (DARM baseline still from e9bc054)")
         return
 
     if not any([args.all, args.build_tags, args.unit, args.generate_ir, args.check_determinism]):

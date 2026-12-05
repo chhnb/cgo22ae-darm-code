@@ -540,3 +540,49 @@ Per Round 5 zero-behavior-change rules, the following opportunities were identif
 3. **`RegionAnalyzer` `SimilarityThreshold` (`-cfmelder-similarity-threshold`):** still gates B2R post-dominator preference (`+0.05` bonus at `RegionAnalyzer.cpp:600`); removing it could alter B2R target selection on multi-candidate blocks.
 4. **Unused private fields `TTI`, `DT`, `LI` in `DDGB2BMelder`:** left for API stability with existing constructor call sites (purely cosmetic; zero runtime impact).
 5. **Coherent-input static `p = 1.0` over-merging:** static `p = 1.0` assumes every divergent branch diverges on every wavefront; avoiding regressions on 0%-divergence coherent inputs (see `KNOWN_ISSUES.md §3.11`) requires either dynamic profiling or runtime divergence guarding, which changes optimization behavior.
+
+
+---
+
+## Freeze Round (`F1`–`F4`, `v5.0-final`)
+
+### F1: Final Cleanup Commits (`f1`–`f4`)
+
+| Commit | SHA | Change | Gate & Metrics |
+|---|---|---|---|
+| `f1` | `14c55ec65` | Unified `evaluateIntervalRowInSandbox` and `applyIntervalGrouping` onto `MultiWayPredSynthesizer` (`-62` LOC; `applyIntervalGrouping`: `364 -> 318` lines) | `78/78` unit tests PASS; `281/287` IR byte-identical to `c18`; sole IR diff (`opencv_hsv_lab`, SSA numbering only) verified **100% byte-identical `.s`** via `rocm_compile_asm.sh` on `z390` (`sha256=a70a5c06...`); `24/24` stress-det PASS |
+| `f2` | `5b18f0145` | Confirmed `-cfmelder-multiway-mode` only retains `Auto` / `Off`; added `v5_nomultiway` (`-cfmelder-multiway-mode=off`) to `scripts/reproduce_paper.py` | `78/78` unit tests PASS; `41/41` `v5_nomultiway` IR `-verify` PASS (differs from `v5_main` on `12/41` inputs); all other variants byte-identical to `f1` |
+| `f3` | `edcf5e336` | Audited `SimilarityThreshold` + `+0.05` post-dominator bonus in `RegionAnalyzer::findMostSimilarBb`: **0 / 287** runs (`0 / 41` inputs) changed -> deleted directly (`cl::opt` definitions: `28 -> 27`) | `78/78` unit tests PASS; **`287/287` byte-identical to `f1`/`f2`**; `24/24` stress-det PASS |
+| `f4` | `606417888` | Removed unused `TTI` / `DT` / `LI` private fields from `DDGB2BMelder` and updated all 10 call sites | `78/78` unit tests PASS; **`287/287` byte-identical to `f3`**; `24/24` stress-det PASS; **final codebase: 24 files, 19,300 LOC, 27 `cl::opt` definitions** |
+
+### F2: Constants, Sensitivity & ILP Fallback Audit
+Full tables, `file:line` references, and provenance classification are in [`experiments/v5_core/CONSTANTS.md`](CONSTANTS.md).
+- **Sensitivity (`×0.5` / `×2.0` across 41 inputs on all 18 "历史调参沿用" constants):** 12/18 change `<= 1` input in each direction (6 are `0/41` both ways). Highest-sensitivity constants: `LocalRegHeadroom` (`5/41` both ways: 4 `lud_*` + `rsbench_faddeeva`), `ILPMaxLpIters` (`4/41` on `×0.5`, `1/41` on `×2.0`), and `PosPen` (`3/41` both ways). Boundary finding: halving `kMultiWayMaxArms` (`32 -> 16`) crashes on `OOD_TPACF` (>16-arm switch), while `×2.0` (`64`) changes `0/41`.
+- **Stage-1 ILP Fallback Breakdown (`v5_main`, 41 inputs):** `1,509` committed B2B calls (`363` empty-side + `1,146` non-empty Stage-1). Of `1,146` non-empty calls, **`1,117` (`97.47%`)** succeed via ILP-direct (`1,115` certified globally optimal + `2` valid MIP incumbents on `lud_bs8`/`rsbench_faddeeva`) and **`29` (`2.53%`)** fall back deterministically to LagFlow across `6/41` inputs (`fn_budget`=16 in `OOD_MapAiry`, `max_cands`=10 in `lud_bs16/32/64` & `pcm_bs128/256`, `lp_iters`=3 in `OOD_Landau`/`OOD_MapAiry`/`lud_bs16`, `time_limit`=0).
+
+### F3: Final 12-Variant GPU Evaluation on `z390` (`gfx906`, ROCm 6.3.4)
+- **GPU Clock Status:** `rocm-smi --showclocks --showperflevel` before & after F3: `Performance Level: auto` (`sclk` idle `808 MHz`, `mclk` `350 MHz`). Clock locking requires `root` on `/sys/class/drm/card0/device/power_dpm_force_performance_level` (`0644 root:root`, no passwordless `sudo`); evaluated under `auto` with strict `FROZEN_STATE §4` 19-round in-round interleaving, cyclic order rotation, and `.hsaco` SHA-256 deduplication.
+- **Raw Data:** [`z390_eval_f3_dev_12var.json`](z390_eval_f3_dev_12var.json), [`z390_eval_f3_ood_12var.json`](z390_eval_f3_ood_12var.json), [`f3_dev_compile_times.json`](f3_dev_compile_times.json).
+
+| Variant | Dev 32-cfg GM | Dev 14-kern GM | Dev vs Base (F/N/S) | Dev `v5_main / var` GM (F/N/S) | OOD 16-wkld GM | OOD 15-wkld (excl. SRAD2) | OOD vs Base (F/N/S) |
+|---|---:|---:|:---:|---:|---:|---:|:---:|
+| `Base_c` | 1.0000x | 1.0000x | 0/32/0 | 1.1202x (23/8/1) | 1.0000x | 1.0000x | 0/16/0 |
+| `DARM_orig_c` | 1.0631x | 1.0379x | 21/7/4 | 1.0538x (13/15/4) | 0.9064x* (n=13) | 0.9026x* (n=12) | 3/4/6* |
+| `v43_static` | 1.1148x | 1.0961x | 22/8/2 | 1.0042x (3/29/0) | 1.1042x | 1.1186x | 10/1/5 |
+| **`v5_main`** | **1.1202x** | **1.1022x** | **23/8/1** | **1.0000x (0/32/0)** | **1.1061x** | **1.1206x** | **9/3/4** |
+| `v5_insts` | 1.1092x | 1.0942x | 23/8/1 | 1.0097x (4/26/2) | 1.0826x | 1.0952x | 9/3/4 |
+| `v5_lagflow` | 1.1196x | 1.1009x | 23/8/1 | 1.0009x (1/31/0) | 1.1467x | 1.1646x | 9/3/4 |
+| `v5_nomultiway` | 1.1051x | 1.0881x | 19/8/5 | 1.0132x (6/26/0) | 1.1027x | 1.1169x | 9/3/4 |
+| `v5_greedy` (`repro/v5-greedy-sw`) | 1.1221x | 1.1044x | 24/6/2 | 0.9981x (6/24/2) | 1.2564x | 1.2104x | 11/2/3 |
+| `v5_occ1` | 1.1223x | 1.1055x | 24/6/2 | 0.9977x (6/25/1) | 1.1695x | 1.1206x | 10/3/3 |
+| `v5_occ4` | 1.1179x | 1.0975x | 24/6/2 | 1.0014x (2/30/0) | 1.1088x | 1.1235x | 11/1/4 |
+| `v5_tier_l1` | 1.1203x | 1.1023x | 23/8/1 | 0.9999x (0/32/0) | 1.1061x | 1.1206x | 9/3/4 |
+| `v5_tier_hbm` | 1.1203x | 1.1022x | 23/8/1 | 1.0000x (0/32/0) | 1.1061x | 1.1206x | 9/3/4 |
+
+\* `DARM_orig_c` times out on OOD `vLLM` (>900s) and `CED-NMS` (>15s infinite loop); its OOD geomean covers the 13 completed workloads.
+
+- **Compile Time (32 dev configs, 1-core serial on Mac):** `v5_main = 193.48s` vs `v43_static = 388.40s` (**2.01× faster**; `pcm_bs128`: `173.42s -> 15.29s`, `11.3×`; `pcm_bs256`: `36.73s -> 1.76s`, `20.9×`).
+
+### F4: Freeze Artifact & Tag
+- Frozen specification written to [`FROZEN_STATE_v5.md`](../../FROZEN_STATE_v5.md) (`FROZEN_STATE.md` untouched).
+- Tagged **`v5.0-final`** on `exp/v5-core` and pushed to `origin` alongside `exp/v5-core`.
