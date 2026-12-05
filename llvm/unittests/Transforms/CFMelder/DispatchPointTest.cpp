@@ -1,9 +1,12 @@
 #include "DispatchPoint.h"
+#include "DDGB2BMelder.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/raw_ostream.h"
 #include "gtest/gtest.h"
 
 namespace llvm {
@@ -447,6 +450,192 @@ TEST(DispatchPointTest, HandlesFortyWaySwitch) {
   SmallVector<DispatchPoint::Candidate, 80> Candidates;
   DP.candidates(Candidates);
   EXPECT_EQ(Candidates.size(), 79u);
+}
+
+TEST(DispatchPointTest, FreshDivergenceReachesNewInnerMelder) {
+  LLVMContext Ctx;
+  auto *D = BasicBlock::Create(Ctx);
+  DDGPassState State;
+  State.markFreshDivergentBlock(D);
+  DDGB2BMelder Inner(nullptr, nullptr, &State);
+  EXPECT_TRUE(Inner.getFreshDivergentBBs().count(D));
+  State.unmarkFreshDivergentBlock(D);
+  DDGB2BMelder AfterRollback(nullptr, nullptr, &State);
+  EXPECT_FALSE(AfterRollback.getFreshDivergentBBs().count(D));
+  delete D;
+}
+
+TEST(DispatchPointTest, K2ModeTreatsChainHeadAsOrdinaryBranch) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %c0, i1 %c1) {
+    entry:
+      br i1 %c0, label %a, label %l2
+    a:
+      br label %join
+    l2:
+      br i1 %c1, label %b, label %c
+    b:
+      br label %join
+    c:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP,
+                                          /*TwoWayOnly=*/true));
+  ASSERT_EQ(DP.Arms.size(), 2u);
+  EXPECT_EQ(DP.Arms[1].Entry->getName(), "l2");
+  EXPECT_TRUE(DP.isLegacyTwoWayMergeLocation(PDT));
+}
+
+TEST(DispatchPointTest, TemporaryGateBridgesAndRestoresIRExactly) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define i32 @f(i1 %c1, i1 %c2, i32 %n) {
+    entry:
+      br i1 %c1, label %a, label %l2
+    a:
+      br label %join
+    l2:
+      %x = add i32 %n, 1
+      br i1 %c2, label %b, label %c
+    b:
+      %y = add i32 %x, 2
+      br label %join
+    c:
+      br label %join
+    join:
+      %r = phi i32 [ 0, %a ], [ %x, %b ], [ 3, %c ]
+      ret i32 %r
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  ASSERT_EQ(DP.Arms.size(), 3u);
+  std::string Before;
+  raw_string_ostream BeforeOS(Before);
+  M->print(BeforeOS, nullptr);
+  BeforeOS.flush();
+  DDGPassState State;
+  TemporaryDispatchPair Pair(DT, PDT, &State);
+  ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
+  ASSERT_TRUE(Pair.getGate());
+  EXPECT_TRUE(State.FreshDivergentBBs.count(Pair.getGate()));
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+  Pair.rollback();
+  EXPECT_TRUE(State.FreshDivergentBBs.empty());
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+  std::string After;
+  raw_string_ostream AfterOS(After);
+  M->print(AfterOS, nullptr);
+  AfterOS.flush();
+  EXPECT_EQ(Before, After);
+}
+
+TEST(DispatchPointTest, TemporarySwitchGateRestoresDuplicateEdgesAndPhis) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define i32 @f(i32 %x) {
+    entry:
+      switch i32 %x, label %def [
+        i32 1, label %a
+        i32 5, label %a
+        i32 6, label %b
+      ]
+    a:
+      %av = phi i32 [ 10, %entry ], [ 10, %entry ]
+      br label %join
+    b:
+      %bv = phi i32 [ 20, %entry ]
+      br label %join
+    def:
+      br label %join
+    join:
+      %r = phi i32 [ %av, %a ], [ %bv, %b ], [ 0, %def ]
+      ret i32 %r
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  ASSERT_FALSE(verifyFunction(F, &errs()));
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  std::string Before;
+  raw_string_ostream BeforeOS(Before);
+  M->print(BeforeOS, nullptr);
+  BeforeOS.flush();
+  DDGPassState State;
+  TemporaryDispatchPair Pair(DT, PDT, &State);
+  ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+  Pair.rollback();
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+  std::string After;
+  raw_string_ostream AfterOS(After);
+  M->print(AfterOS, nullptr);
+  AfterOS.flush();
+  EXPECT_EQ(Before, After);
+}
+
+TEST(DispatchPointTest, TemporaryGatePreservesLoopHeaderBackedgePhi) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %c1, i1 %c2, i32 %n) {
+    entry:
+      br i1 %c1, label %a, label %l2
+    a:
+      br label %join
+    l2:
+      br i1 %c2, label %loop, label %c
+    loop:
+      %i = phi i32 [ 0, %l2 ], [ %next, %body ]
+      %again = icmp slt i32 %i, %n
+      br i1 %again, label %body, label %join
+    body:
+      %next = add i32 %i, 1
+      br label %loop
+    c:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  ASSERT_FALSE(verifyFunction(F, &errs()));
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  ASSERT_EQ(DP.Arms.size(), 3u);
+  std::string Before;
+  raw_string_ostream BeforeOS(Before);
+  M->print(BeforeOS, nullptr);
+  BeforeOS.flush();
+  DDGPassState State;
+  TemporaryDispatchPair Pair(DT, PDT, &State);
+  ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+  Pair.rollback();
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+  std::string After;
+  raw_string_ostream AfterOS(After);
+  M->print(AfterOS, nullptr);
+  AfterOS.flush();
+  EXPECT_EQ(Before, After);
 }
 
 } // namespace

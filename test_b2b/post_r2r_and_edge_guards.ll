@@ -3,15 +3,13 @@
 ; CHECK-NOT: = select i1
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @test_cold_switch_in_loop_kernel(
-; CHECK: mw.shared
+; CHECK: merged.bb
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @test_post_r2r_nested_switch(
-; CHECK: = select i1
 ; CHECK: ret void
-; Test 20: Regression coverage for recent CFMelder hardening & post-R2R passes:
-;   1) tryMeldOpaqueTailElseIfPair backedge guard (TailBB == B0 must not break dominance)
-;   2) MultiWayMelder single-block SwitchInst in a kernel containing a separate loop
-;   3) Post-R2R MultiWayMelder folding newly unified inner switches after R2R
+; CHECK: = select i1
+; Test 20: backedge guard, a switch inside a loop, and an inner switch
+; discovered after an outer region meld.
 
 target datalayout = "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5"
 target triple = "amdgcn-amd-amdhsa"

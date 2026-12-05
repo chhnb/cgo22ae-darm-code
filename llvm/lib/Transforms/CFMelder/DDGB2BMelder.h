@@ -113,6 +113,14 @@ struct B2BPlan {
 struct DDGPassState {
   int64_t FnILPLpItersUsed = 0;
   std::map<std::string, darm_stage1::FullILPResult> ILPCache;
+  SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;
+  void markFreshDivergentBlock(const BasicBlock *BB) {
+    if (BB)
+      FreshDivergentBBs.insert(BB);
+  }
+  void unmarkFreshDivergentBlock(const BasicBlock *BB) {
+    FreshDivergentBBs.erase(BB);
+  }
 };
 
 /// DDG-based Basic-Block-to-Basic-Block melder tailored for AMDGPU / ROCm.

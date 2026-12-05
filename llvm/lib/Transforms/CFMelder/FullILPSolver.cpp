@@ -565,16 +565,15 @@ static void configureDeterministicHiGHS(Highs &H, int64_t MaxNodes) {
 /// Run HiGHS under purely deterministic budgets:
 ///   - LP  (!IsMIP): bounded by `simplex_iteration_limit`.
 ///   - MIP (IsMIP):  bounded by `mip_max_nodes` (configured by caller).
-/// A large hard wall-clock safety cap (default 600s) aborts via
-/// `report_fatal_error` if ever hit, so wall-clock timing can never silently
-/// alter the returned solution.
+/// HiGHS' default unlimited time budget leaves the deterministic iteration
+/// and node budgets as the only stopping criteria. Any unexpected time-limit
+/// status is fatal rather than returning a timing-dependent solution.
 static HighsModelStatus runHiGHSWithDeterministicBudget(
     Highs &H, int64_t MaxLpIters, bool IsMIP, double SafetyTimeoutSec,
     int64_t &ConsumedIters, bool &HitIterLimit) {
   HitIterLimit = false;
   ConsumedIters = 0;
-  double HardCap = std::max(600.0, SafetyTimeoutSec);
-  H.setOptionValue("time_limit", HardCap);
+  (void)SafetyTimeoutSec;
   if (MaxLpIters > 0) {
     H.setOptionValue(
         "simplex_iteration_limit",
@@ -586,7 +585,7 @@ static HighsModelStatus runHiGHSWithDeterministicBudget(
       HighsCallbackFunctionType CB =
           [MaxLpIters, &Triggered, &CumSimplex, &PrevSimplex](
               int CbType, const std::string &,
-              const HighsCallbackOutput *DataOut, HighsCallbackInput *DataIn,
+              const auto *DataOut, auto *DataIn,
               void *) {
             if (!DataOut || !DataIn)
               return;
@@ -629,8 +628,7 @@ static HighsModelStatus runHiGHSWithDeterministicBudget(
   HighsModelStatus St = H.getModelStatus();
   if (St == HighsModelStatus::kTimeLimit) {
     llvm::report_fatal_error(
-        "FullILPSolver: HiGHS exceeded hard wall-clock safety cap (" +
-        std::to_string(static_cast<int>(HardCap)) + "s)");
+        "FullILPSolver: unexpected HiGHS time-limit termination");
   }
   const HighsInfo &Info = H.getInfo();
   ConsumedIters = std::max<int64_t>(0, Info.simplex_iteration_count);

@@ -1,5 +1,5 @@
 ; CHECK-LABEL: define amdgpu_kernel void @switch_multi_direct_join_phi(
-; CHECK: mw.shared:
+; CHECK: b2b.shared:
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @diamond_convergent_and_sdiv(
 ; CHECK: b2b.then:

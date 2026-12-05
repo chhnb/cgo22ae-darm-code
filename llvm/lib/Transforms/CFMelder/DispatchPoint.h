@@ -9,6 +9,10 @@ namespace llvm {
 
 class PostDominatorTree;
 class DominatorTree;
+struct DDGPassState;
+class PHINode;
+class Use;
+class DataLayout;
 
 struct DispatchEdge {
   BasicBlock *From = nullptr;
@@ -41,7 +45,7 @@ struct DispatchPoint {
   /// values use signed order for sorting, hulls, and later selector synthesis.
   static bool recognizeAt(BasicBlock *BB, const DominatorTree &DT,
                           PostDominatorTree &PDT,
-                          DispatchPoint &Out);
+                          DispatchPoint &Out, bool TwoWayOnly = false);
 
   /// Match v6's two-way merge-location filter in k2-only mode.
   bool isLegacyTwoWayMergeLocation(PostDominatorTree &PDT) const;
@@ -54,6 +58,60 @@ struct DispatchPoint {
   /// Choose a side whose signed hull contains no values of the other side.
   /// Default has the complement of every explicit switch case value.
   bool selectHull(unsigned Left, unsigned Right, bool &UseLeftHull) const;
+
+  /// The ordinary two-way branch already supplies a divergent block.
+  BasicBlock *reusableBranch(unsigned Left, unsigned Right) const;
+};
+
+/// Temporarily expose a pair as a real two-way divergence to RegionAnalyzer.
+/// A dry-run must call rollback before observing the function again.
+class TemporaryDispatchPair {
+  struct PhiState {
+    PHINode *Phi = nullptr;
+    SmallVector<std::pair<Value *, BasicBlock *>, 4> Incoming;
+    SmallVector<bool, 4> Moved;
+  };
+  struct TargetUseOrder {
+    BasicBlock *Target = nullptr;
+    SmallVector<Use *, 8> Uses;
+  };
+  DominatorTree &DT;
+  PostDominatorTree &PDT;
+  DDGPassState *PassState;
+  BasicBlock *Gate = nullptr;
+  SmallVector<DispatchEdge, 8> Edges;
+  SmallVector<BasicBlock *, 8> OriginalTargets;
+  SmallVector<PhiState, 8> Phis;
+  SmallVector<TargetUseOrder, 2> UseOrders;
+  PHINode *TakePhi = nullptr;
+  SmallVector<PHINode *, 8> EntryPhis;
+  SmallVector<PHINode *, 8> BridgePhis;
+  SmallVector<Instruction *, 8> Predicates;
+  SmallVector<std::pair<Use *, Value *>, 8> RewrittenUses;
+  bool MarkedDivergent = false;
+
+public:
+  struct Cost {
+    double Selector = 0.0;
+    double Bridge = 0.0;
+    double Dispatch = 0.0;
+  };
+  TemporaryDispatchPair(DominatorTree &DT, PostDominatorTree &PDT,
+                        DDGPassState *PassState)
+      : DT(DT), PDT(PDT), PassState(PassState) {}
+  ~TemporaryDispatchPair();
+  TemporaryDispatchPair(const TemporaryDispatchPair &) = delete;
+  TemporaryDispatchPair &operator=(const TemporaryDispatchPair &) = delete;
+
+  /// No source block, instruction, or value receives a name during prepare.
+  bool prepare(const DispatchPoint &DP, unsigned Left, unsigned Right,
+               bool IsDivergent);
+  void rollback();
+  void releaseAfterCommit();
+  Cost getCost(const DataLayout &DL) const;
+  unsigned createdInstructionCount() const;
+  BasicBlock *getGate() const { return Gate; }
+  bool isMarkedDivergent() const { return MarkedDivergent; }
 };
 
 } // namespace llvm

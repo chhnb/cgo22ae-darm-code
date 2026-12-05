@@ -2,7 +2,7 @@
 ; CHECK: = select i1
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @test_opaque_tail_elseif(
-; CHECK: mw.elseif.gate:
+; CHECK: b2b.shared:
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @test_b2r_cyclic_reject(
 ; Cyclic B2R must be rejected (0 selects).

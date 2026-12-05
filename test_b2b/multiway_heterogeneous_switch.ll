@@ -1,5 +1,7 @@
 ; Heterogeneous switch keeps cold arm separate and merges compatible arms.
 ; CHECK-LABEL: @test_multiway_hetero_switch(
+; CHECK: icmp ule i32
+; CHECK: switch i32
 ; CHECK: arm7_cold:
 ; CHECK: merged.bb
 ; CHECK: ret void

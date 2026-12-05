@@ -356,7 +356,11 @@ static int estimateSingleBBPeakVGPR(
 
 DDGB2BMelder::DDGB2BMelder(const GPUDivergenceAnalysis *GPUDA, AAResults *AA,
                            DDGPassState *PassState)
-    : GPUDA(GPUDA), AA(AA), PassState(PassState) {}
+    : GPUDA(GPUDA), AA(AA), PassState(PassState) {
+  if (PassState)
+    for (const BasicBlock *BB : PassState->FreshDivergentBBs)
+      FreshDivergentBBs.insert(BB);
+}
 
 int DDGB2BMelder::getVGPRSlots(Type *Ty, const DataLayout &DL) {
   if (!Ty || Ty->isVoidTy() || Ty->isLabelTy() || Ty->isMetadataTy() ||
