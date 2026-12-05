@@ -290,7 +290,7 @@ def generate_all_irs(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                timeout=180,
+                timeout=600,
             )
             dt = time.perf_counter() - t0
             log_txt = (p.stdout or "") + "\n" + (p.stderr or "")
