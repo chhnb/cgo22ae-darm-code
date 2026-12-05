@@ -182,7 +182,7 @@ def run_unit_tests(opt_bin: Path, jobs: int):
     assert fc_bin.exists(), f"FileCheck binary not found at {fc_bin}"
     help_text = run_cmd([opt_bin, "--help-hidden"]).stdout
     if "--darm-greedy-verify-cache" in help_text:
-        verifier = REPO_ROOT / "experiments/v7_unified_greedy/verify.py"
+        verifier = REPO_ROOT / "scripts/v7/verify.py"
         with tempfile.TemporaryDirectory(prefix="darm-unit-") as directory:
             subprocess.run(
                 [sys.executable, str(verifier), "--suite", "filecheck",

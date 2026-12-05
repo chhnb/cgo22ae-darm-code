@@ -95,7 +95,8 @@ static cl::opt<bool> GreedyNoCache(
     cl::desc("Re-evaluate every dispatch candidate after each merge"));
 static cl::opt<bool> GreedyVerifyCache(
     "darm-greedy-verify-cache", cl::init(false), cl::Hidden,
-    cl::desc("Re-evaluate every cache hit and require identical gain"));
+    cl::desc("Debug only: copy DDGPassState (including ILPCache) and "
+             "re-evaluate every cache hit; this is slow"));
 static cl::opt<bool> ReportStaticCost(
     "darm-report-static-cost", cl::init(false), cl::Hidden,
     cl::desc("Report the static IR cost of each function without melding"));
@@ -282,6 +283,8 @@ public:
         return hash_combine(H, FP->getValueAPF().bitcastToAPInt());
       if (auto *Data = dyn_cast<ConstantDataSequential>(V))
         return hash_combine(H, Data->getRawDataValues());
+      // Pointer hashes only compare snapshots within this process. They
+      // must not determine ordering or be compared across processes.
       if (isa<GlobalValue>(V))
         return hash_combine(H, V->getName(), V);
       if (auto *Expr = dyn_cast<ConstantExpr>(V))
