@@ -27,7 +27,6 @@ struct SimplifyCFGOptions {
   bool NeedCanonicalLoop = true;
   bool HoistCommonInsts = false;
   bool SinkCommonInsts = false;
-  bool SinkCommonInstsOnly = false;
   bool SimplifyCondBranch = true;
   bool FoldTwoEntryPHINode = true;
 
@@ -56,11 +55,6 @@ struct SimplifyCFGOptions {
   }
   SimplifyCFGOptions &sinkCommonInsts(bool B) {
     SinkCommonInsts = B;
-    return *this;
-  }
-  // Run tail sinking without any of the other CFG simplifications.
-  SimplifyCFGOptions &sinkCommonInstsOnly(bool B) {
-    SinkCommonInstsOnly = B;
     return *this;
   }
   SimplifyCFGOptions &setAssumptionCache(AssumptionCache *Cache) {

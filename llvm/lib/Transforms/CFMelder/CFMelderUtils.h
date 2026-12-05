@@ -33,8 +33,6 @@
 
 namespace llvm {
 
-struct SimplifyCFGOptions;
-
 
 // utility functions
 class Utils {
@@ -60,8 +58,7 @@ public:
 
   /// Canonicalize PHI order and run SimplifyCFG (without sinking/hoisting or
   /// folding conditional branches) to a fixed point.
-  static bool simplifyFunction(Function &F, const TargetTransformInfo &TTI,
-                               const SimplifyCFGOptions &Options);
+  static bool simplifyFunction(Function &F, const TargetTransformInfo &TTI);
 };
 
 

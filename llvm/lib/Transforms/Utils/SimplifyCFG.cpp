@@ -6197,10 +6197,6 @@ bool SimplifyCFGOpt::simplifyOnce(BasicBlock *BB) {
   assert(BB && BB->getParent() && "Block not embedded in function!");
   assert(BB->getTerminator() && "Degenerate basic block encountered!");
 
-  if (Options.SinkCommonInstsOnly)
-    return SinkCommon && Options.SinkCommonInsts &&
-           SinkCommonCodeFromPredecessors(BB);
-
   // Remove basic blocks that have no predecessors (except the entry block)...
   // or that just have themself as a predecessor.  These are unreachable.
   if ((pred_empty(BB) && BB != &BB->getParent()->getEntryBlock()) ||
