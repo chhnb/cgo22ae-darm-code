@@ -206,18 +206,15 @@ void Utils::canonicalizePHIIncomingOrder(Function &F) {
   }
 }
 
-bool Utils::simplifyFunction(Function &F, const TargetTransformInfo &TTI) {
+bool Utils::simplifyFunction(Function &F, const TargetTransformInfo &TTI,
+                             const SimplifyCFGOptions &Options) {
   canonicalizePHIIncomingOrder(F);
   bool Changed = false;
   bool LocalChange = false;
   do {
     LocalChange = false;
     for (BasicBlock &BB : F) {
-      if (simplifyCFG(&BB, TTI,
-                      SimplifyCFGOptions()
-                          .setSimplifyCondBranch(false)
-                          .sinkCommonInsts(false)
-                          .hoistCommonInsts(false))) {
+      if (simplifyCFG(&BB, TTI, Options)) {
         LocalChange = true;
         break;
       }

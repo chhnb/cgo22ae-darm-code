@@ -51,6 +51,7 @@
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/SimplifyCFGOptions.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -80,6 +81,10 @@ static cl::opt<std::string>
 static cl::opt<bool>
     NoSimplifyCFGAfterMelding("no-simplifycfg-after-melding", cl::init(false), cl::Hidden,
     cl::desc("Do not simplify the CFG after control-flow melding"));
+
+static cl::opt<bool> SinkAfterMelding(
+    "darm-sink-after-melding", cl::init(false), cl::Hidden,
+    cl::desc("Experimentally sink common instructions after each greedy merge"));
 
 static cl::opt<bool>
     AuditCascadeIters(
@@ -167,7 +172,12 @@ static bool runAnalysisOnly(Function &F, DominatorTree &DT,
   return false;
 }
 
-static bool canonicalizeBeforeCFMelder(Function &F) {
+static SimplifyCFGOptions meldingCFGOptions() {
+  return SimplifyCFGOptions().setSimplifyCondBranch(false).hoistCommonInsts(false);
+}
+
+static bool canonicalizeBeforeCFMelder(Function &F,
+                                       const TargetTransformInfo &TTI) {
   Module *M = F.getParent();
   if (!M || F.isDeclaration())
     return false;
@@ -179,6 +189,14 @@ static bool canonicalizeBeforeCFMelder(Function &F) {
   FPM.doInitialization();
   bool Changed = FPM.run(F);
   FPM.doFinalization();
+  if (!DispatchK2Only) {
+    // Sink common tails without flattening a branch or speculating its arms.
+    Changed |= Utils::simplifyFunction(F, TTI,
+                                      meldingCFGOptions()
+                                          .sinkCommonInsts(true)
+                                          .sinkCommonInstsOnly(true)
+                                          .setFoldTwoEntryPHINode(false));
+  }
   return Changed;
 }
 
@@ -631,7 +649,9 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     Changed = true;
     FailedCommits.clear();
     if (!NoSimplifyCFGAfterMelding)
-      Utils::simplifyFunction(F, TTI);
+      Utils::simplifyFunction(
+          F, TTI, meldingCFGOptions().sinkCommonInsts(!DispatchK2Only &&
+                                                     SinkAfterMelding));
     DT.recalculate(F);
     PDT.recalculate(F);
     LI.releaseMemory();
@@ -692,7 +712,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
 
   bool Changed = false;
   if (EnablePreCanonicalize) {
-    if (canonicalizeBeforeCFMelder(F)) {
+    if (canonicalizeBeforeCFMelder(F, TTI)) {
       Changed = true;
       DT.recalculate(F);
       PDT.recalculate(F);
