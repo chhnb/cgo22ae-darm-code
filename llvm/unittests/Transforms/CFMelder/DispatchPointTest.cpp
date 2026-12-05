@@ -473,6 +473,91 @@ TEST(DispatchPointTest, FreshDivergenceReachesNewInnerMelder) {
   delete D;
 }
 
+TEST(DispatchPointTest, ChainFollowsMixedBranchDirections) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %c0, i1 %c1, i1 %c2, i1 %c3) {
+    entry:
+      br i1 %c0, label %l1, label %a
+    l1:
+      br i1 %c1, label %b, label %l2
+    l2:
+      br i1 %c2, label %l3, label %a
+    l3:
+      br i1 %c3, label %c, label %d
+    a:
+      br label %join
+    b:
+      br label %join
+    c:
+      br label %join
+    d:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  ASSERT_EQ(DP.DispatchBlocks.size(), 4u);
+  EXPECT_EQ(DP.DispatchBlocks[0]->getName(), "entry");
+  EXPECT_EQ(DP.DispatchBlocks[1]->getName(), "l1");
+  EXPECT_EQ(DP.DispatchBlocks[2]->getName(), "l2");
+  EXPECT_EQ(DP.DispatchBlocks[3]->getName(), "l3");
+  ASSERT_EQ(DP.Arms.size(), 4u);
+  const char *Names[] = {"a", "b", "c", "d"};
+  const unsigned Layers[] = {0, 1, 3, 3};
+  const unsigned FirstEdges[] = {1, 0, 0, 1};
+  for (unsigned I = 0; I < DP.Arms.size(); ++I) {
+    const DispatchArm &Arm = DP.Arms[I];
+    EXPECT_EQ(Arm.Entry->getName(), Names[I]);
+    ASSERT_EQ(Arm.InEdges.size(), I == 0 ? 2u : 1u);
+    EXPECT_EQ(Arm.InEdges[0].From, DP.DispatchBlocks[Layers[I]]);
+    EXPECT_EQ(Arm.InEdges[0].SuccessorIndex, FirstEdges[I]);
+  }
+  EXPECT_EQ(DP.Arms[0].InEdges[1].From, DP.DispatchBlocks[2]);
+  EXPECT_EQ(DP.Arms[0].InEdges[1].SuccessorIndex, 1u);
+}
+
+TEST(DispatchPointTest, ChainStopsAtTwoExtendableSuccessors) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %c, i1 %a, i1 %b) {
+    entry:
+      br i1 %c, label %left, label %right
+    left:
+      br i1 %a, label %left.arm, label %join
+    right:
+      br i1 %b, label %right.arm, label %join
+    left.arm:
+      br label %join
+    right.arm:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  ASSERT_EQ(DP.DispatchBlocks.size(), 1u);
+  ASSERT_EQ(DP.Arms.size(), 2u);
+  EXPECT_EQ(DP.Arms[0].Entry->getName(), "left");
+  EXPECT_EQ(DP.Arms[1].Entry->getName(), "right");
+  for (unsigned I = 0; I < 2; ++I) {
+    ASSERT_EQ(DP.Arms[I].InEdges.size(), 1u);
+    EXPECT_EQ(DP.Arms[I].InEdges[0].From, DP.DispatchBlocks.front());
+    EXPECT_EQ(DP.Arms[I].InEdges[0].SuccessorIndex, I);
+  }
+}
+
 TEST(DispatchPointTest, ChainKeepsMergedArmWithTwoIncomingEdges) {
   LLVMContext Ctx;
   auto M = parse(R"(
@@ -543,9 +628,11 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
     entry:
       br label %head
     head:
-      br i1 %p, label %a, label %l2
+      br i1 %p, label %a.entry, label %l2
     l2:
-      br i1 %q, label %b, label %latch
+      br i1 %q, label %b.entry, label %latch
+    a.entry:
+      br label %a
     a:
       br i1 %r, label %a.body, label %a.end
     a.body:
@@ -553,6 +640,8 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
       br label %a.end
     a.end:
       br label %latch
+    b.entry:
+      br label %b
     b:
       br i1 %r, label %b.body, label %b.end
     b.body:
@@ -591,6 +680,8 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
       br i1 %p, label %gate, label %l2
     l2:
       br i1 %q, label %gate, label %latch
+    a.entry:
+      br label %a
     a:
       br i1 %r, label %a.body, label %a.end
     a.body:
@@ -598,6 +689,8 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
       br label %a.end
     a.end:
       br label %latch
+    b.entry:
+      br label %b
     b:
       br i1 %r, label %b.body, label %b.end
     b.body:
@@ -607,7 +700,7 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
       br label %latch
     gate:
       %take = phi i1 [ true, %head ], [ false, %l2 ]
-      br i1 %take, label %a, label %b
+      br i1 %take, label %a.entry, label %b.entry
     latch:
       br i1 %again, label %head, label %exit
     exit:

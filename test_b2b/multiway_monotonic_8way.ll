@@ -1,7 +1,15 @@
-; XFAIL: *
-; The legacy interval grouping merges arms across dispatch points in this
-; ladder. Its alternating continuation edges split it into multiple
-; DispatchPoints, so the adjacent driver retains extra guards after B2R.
+; K2-CHECK: *
+; Keep the legacy two-branch check below in K2 mode. The unified driver
+; can merge the entire mixed-direction ladder into one branch-free body.
+; UNIFIED-LABEL: @test_multiway_fp4_8way(
+; UNIFIED-NOT: br
+; UNIFIED-NOT: call {{.*}}@llvm.copysign.f32
+; UNIFIED: %[[Q:[a-zA-Z0-9._]+]] = {{.*}}call float @llvm.copysign.f32
+; UNIFIED-NOT: br
+; UNIFIED-NOT: call {{.*}}@llvm.copysign.f32
+; UNIFIED: store float %[[Q]],
+; UNIFIED-NEXT: ret void
+; UNIFIED-NEXT: }
 ; 8-way monotonic ladder grouped via interval DP (eliminates 6 of 8 branches).
 ; CHECK-LABEL: @test_multiway_fp4_8way(
 ; CHECK-COUNT-2: br i1

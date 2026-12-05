@@ -192,18 +192,26 @@ bool DispatchPoint::recognizeAt(BasicBlock *BB, const DominatorTree &DT,
       return false;
     Out.K = Chain;
     SmallPtrSet<BasicBlock *, 8> DispatchBlocks;
+    SmallVector<unsigned, 8> ContinuationEdges;
     for (BasicBlock *Cur = BB;;) {
       Out.DispatchBlocks.push_back(Cur);
       DispatchBlocks.insert(Cur);
-      BasicBlock *Next = Cur->getTerminator()->getSuccessor(1);
-      if (Next == Join || Next->getSinglePredecessor() != Cur ||
-          DispatchBlocks.count(Next))
+      auto canContinue = [&](BasicBlock *Next) {
+        if (Next == Join || Next->getSinglePredecessor() != Cur ||
+            DispatchBlocks.count(Next))
+          return false;
+        auto *Branch = dyn_cast<BranchInst>(Next->getTerminator());
+        return Branch && Branch->isConditional() &&
+               Branch->getSuccessor(0) != Branch->getSuccessor(1);
+      };
+      auto *Branch = Cur->getTerminator();
+      bool TrueContinues = canContinue(Branch->getSuccessor(0));
+      bool FalseContinues = canContinue(Branch->getSuccessor(1));
+      if (TrueContinues == FalseContinues)
         break;
-      auto *Branch = dyn_cast<BranchInst>(Next->getTerminator());
-      if (!Branch || !Branch->isConditional() ||
-          Branch->getSuccessor(0) == Branch->getSuccessor(1))
-        break;
-      Cur = Next;
+      unsigned Continuation = TrueContinues ? 0 : 1;
+      ContinuationEdges.push_back(Continuation);
+      Cur = Branch->getSuccessor(Continuation);
     }
 
     for (;;) {
@@ -221,9 +229,13 @@ bool DispatchPoint::recognizeAt(BasicBlock *BB, const DominatorTree &DT,
         }
         Out.Arms[Insert.first->second].InEdges.push_back({From, Succ});
       };
-      for (unsigned I = 0; I < Out.DispatchBlocks.size(); ++I)
-        addEdge(I, 0);
-      addEdge(Out.DispatchBlocks.size() - 1, 1);
+      unsigned Last = Out.DispatchBlocks.size() - 1;
+      for (unsigned I = 0; I < Last; ++I)
+        addEdge(I, 1 - ContinuationEdges[I]);
+      // The final layer may be the result of truncation. Both successors
+      // are arms here, including the former continuation.
+      addEdge(Last, 0);
+      addEdge(Last, 1);
 
       unsigned Keep = Out.DispatchBlocks.size();
       SmallPtrSet<BasicBlock *, 32> Seen;

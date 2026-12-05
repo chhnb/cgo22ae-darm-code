@@ -107,11 +107,15 @@ define amdgpu_kernel void @test_ladder_region_arms(float addrspace(1)* %in, floa
 entry:
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
   %c0 = icmp eq i32 %tid, 0
-  br i1 %c0, label %arm0.head, label %disp1
+  br i1 %c0, label %arm0.entry, label %disp1
 
 disp1:
   %c1 = icmp eq i32 %tid, %n
-  br i1 %c1, label %arm1.head, label %join
+  br i1 %c1, label %arm1.entry, label %join
+
+; Keep arm 0 as a region so only disp1 extends the ladder at entry.
+arm0.entry:
+  br label %arm0.head
 
 arm0.head:
   %p0 = getelementptr inbounds float, float addrspace(1)* %in, i32 %tid
@@ -124,6 +128,9 @@ arm0.sub:
   %v0s = load float, float addrspace(1)* %p0s, align 4
   %s0 = fadd float %v0, %v0s
   br label %join
+
+arm1.entry:
+  br label %arm1.head
 
 arm1.head:
   %idx1 = add i32 %tid, 1
