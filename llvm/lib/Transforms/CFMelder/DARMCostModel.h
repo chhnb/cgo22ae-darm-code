@@ -23,54 +23,15 @@
 
 namespace llvm {
 
-/// Per-target empirical `select` lowering cost table (normalized so that
-/// select i32 (var, var) = 1.0, i.e. 1x v_cndmask_b32 on gfx906).
-///
-/// AMDGPU (gfx906) values are derived directly from hardware instruction
-/// expansion via `experiments/sigma_microbench/measure_gfx906_sigma.py`
-/// (ROCm 6.3.4 `opt -O3 + llc -O3 -mcpu=gfx906`, 108 straight-line &
-/// divergent-branch kernel pairs; raw results in
-/// `experiments/sigma_microbench/gfx906_sigma_results.json`).
-///
-/// Why we retain this empirical table instead of calling AMDGPU TTI
-/// `getCmpSelInstrCost` directly (verified across all 54 select cases in
-/// `experiments/sigma_microbench/compare_tti_vs_sigma.py` &
-/// `tti_vs_direct_sigma.json` on BOTH in-tree LLVM 11 and ROCm 6.3.4 LLVM 18):
-///   - `TCK_CodeSize` disagrees on 35/54 cases: falls back to `TCC_Basic = 1`
-///     for EVERY select regardless of type, vector width, or constant operands.
-///   - `TCK_RecipThroughput` disagrees on 33/54 cases:
-///       * `i1 (var, var)`: TTI returns 1 vs real gfx906 lowering 5 (3 for zext)
-///       * `i1 (const, const)`: TTI returns 1 vs real 0 (folds away)
-///       * 64-bit scalars (`i64`, `double`, 64-bit ptr): TTI returns 1 vs real
-///         2-3 (gfx906 only has 32-bit `v_cndmask_b32`)
-///       * Non-inline literal constants (`var/lit`, `lit/lit`): TTI is operand-
-///         blind (returns 1) vs real 2-5 (`v_mov_b32` materializations)
-///       * Float vectors: `<2xf32>` TTI=1 vs real 2; `<4xf32>` TTI=1 vs real 4;
-///         `<2xf64>` TTI=2 vs real 4 (only `<2xi32>`/`<4xi32>` match).
+/// Target `select` lowering cost table normalized so that
+/// `select i32 (var, var)` = 1.0 (one `v_cndmask_b32` on gfx906).
 struct SelectSigmaTable {
-  // i1 select costs (measured identical outside and inside divergent branches):
-  //   - I1VarVar = 5.0 when feeding br/select (2x v_cndmask(0,1) + v_cndmask +
-  //     v_and(1) + v_cmp_eq(1)); note: 3.0 if the sole consumer is zext.
-  //   - I1VarConst = 1.0 (1x s_or_b64 or s_and_b64).
-  //   - I1ConstConst = 0.0 (folds into %cond or predicate flip).
+  // i1 select costs: var/var, var/const, const/const.
   double I1VarVar = 5.0;
   double I1VarConst = 1.0;
   double I1ConstConst = 0.0;
 
-  // Non-i1 select costs (verified on i8/i16/i32/half/float/ptr32/<2xhalf> = 1
-  // slot, i64/double/ptr64/<2xi32>/<2xf32> = 2 slots, <4xi32>/<4xf32>/<2xf64>
-  // = 4 slots):
-  //   - PerDiffering32bWord = 1.0 (1x v_cndmask_b32 per differing 32-bit word).
-  //   - PerNonInline32bConstWord = 1.0 (1x v_mov_b32 per non-32b-inline const).
-  //   - PtrVarConstExtra = 1.0 (1x v_mov_b32 for non-inline static LDS offset).
-  // Note on raw kernel-delta reconciliation vs gfx906_sigma_results.json:
-  //   * ptr_global_64 (var, var): DARMCostModel uses 2.0 (exact 2x
-  //     v_cndmask_b32); raw kernel delta +3 includes +1 s_nop 0 hazard pad.
-  //   * double (var, 1.0): DARMCostModel uses 3.0 (v_mov_b32 0x3ff00000 +
-  //     2x v_cndmask_b32, since 0x3ff00000 is not a 32-bit inline literal);
-  //     raw kernel delta +4 includes +1 s_waitcnt scheduling split.
-  //   * ptr_priv_32 (var, var): DARMCostModel uses 1.0 (1x v_cndmask_b32);
-  //     straight-line raw delta +2 includes +1 split s_waitcnt (in_div_br = +1).
+  // Non-i1 select costs per 32-bit word and non-inline constant materialization.
   double PerDiffering32bWord = 1.0;
   double PerNonInline32bConstWord = 1.0;
   double PtrVarConstExtra = 1.0;
@@ -78,28 +39,8 @@ struct SelectSigmaTable {
   static SelectSigmaTable forGFX906() { return SelectSigmaTable{}; }
 };
 
-/// Per-target empirical instruction weight table W (machine instruction count
-/// per wavefront execution, 1:1 aligned with rocprof TOTAL_INSTS and the
-/// measured SelectSigmaTable / kappa constants).
-///
-/// AMDGPU (gfx906) values are derived directly from hardware instruction
-/// expansion via `experiments/w_microbench/measure_gfx906_w.py`
-/// (ROCm 6.3.4 `opt -O3 + llc -O3 -mcpu=gfx906` + `ocml.bc`, 418 straight-line
-/// & divergent-branch kernel pairs; raw results in
-/// `experiments/w_microbench/gfx906_w_results.json`).
-///
-/// Key measurement notes:
-///   - Uniform SALU/SMEM instructions execute once per wavefront and increment
-///     rocprof TOTAL_INSTS by 1 (identical to VALU/VMEM), so no uniform 0.2x
-///     discount is applied.
-///   - No CoalesceBonus: memory-transaction coalescing is not an instruction
-///     count; the saved load/store instruction is already counted by W.
-///   - Instructions with internal branches/loops (i64 div/rem, frem, OCML
-///     sin/cos/pow/pown, system-scope global atomicrmw max) use their measured
-///     static ISA count as an approximation (documented in KNOWN_ISSUES.md).
-///   - Context folding: constant-offset GEPs feeding only load/store/atomic
-///     pointer operands fold to 0; fneg/fabs feeding only FP arithmetic/compare
-///     instructions supporting AMDGPU source modifiers fold to 0.
+/// Target instruction weight table W (machine instruction count per wavefront
+/// execution, used in `-darm-cost-mode=insts`).
 struct InstWeightTable {
   // Load / store (non-scratch per <=128-bit op; scratch per 32-bit word)
   double MemOpGlobalFlatLDSConst = 1.0;
@@ -190,22 +131,8 @@ struct InstWeightTable {
   static InstWeightTable forGFX906() { return InstWeightTable{}; }
 };
 
-/// Unified IR-level cost terms shared across all three optimization layers
-/// (Stage-1 ILP, Stage-2 B2B, and Region-level B2B/R2R/B2R).
-///
-/// Every term is priced in normalized 32-bit VALU units (1.0 = one 32-bit
-/// VALU / v_cndmask_b32 on gfx906) and derived from hardware instruction
-/// lowering measurements (`experiments/sigma_microbench/`):
-///   - MergedBenefit:          sum of merged instruction weights W (measured ISA)
-///   - SelectCost:             sum of sigma(A, B) for data, exit-PHI, & branch
-///                             selects (r2r.cond.sel / B2R ExtraCondBr / RMW)
-///   - GuardSegmentCost:       kappa1 * Num1Way + kappa2 * Num2Way (including
-///                             B2R GuardedBBs & R2R exit mismatch) + B2R
-///                             SafeRMW scratch-load overhead
-///   - FlipXorCost:            non-foldable r2r.flip.cond xor cost (0.0 for
-///                             CmpInst/Constant, 1.0 for s_xor_b64)
-///   - EliminatedBranchCredit: kappa2 when an outer 2-way divergent branch is
-///                             eliminated (canonical diamond B2B, R2R, B2R)
+/// Unified IR-level cost terms shared across Stage-1 ILP, Stage-2 B2B, and
+/// Region/Multi-way evaluation.
 struct DARMCostTerms {
   double MergedBenefit = 0.0;
   double SpecCost = 0.0;
@@ -240,12 +167,9 @@ struct DARMCostModel {
   double CostSplit1Way = 4.0;         // AMDGPU EXEC-mask + branch cost for a 1-way if split (kappa1)
   double CostSplit2Way = 7.0;         // AMDGPU EXEC-mask + branch cost for a 2-way if-else split (kappa2)
   double MinNetGainThreshold = 0.0;   // Minimum GPU NetGain required to commit (strict > 0 when 0.0)
-  // Empirically measured gfx906 scratch load overhead per 32-bit word for B2R
-  // SafeRMWStore (`rr.redun.load`: buffer_load_dword + s_waitcnt + hazard = 3.0;
-  // plus rr.store.sel sigma = 1.0 -> 4.0 total for i32, 8.0 for i64 vs measured +4/+9).
+  // Scratch load overhead per 32-bit word for B2R predicated RMW.
   double SafeRMWLoadPer32bWord = 3.0;
-  // Empirically measured gfx906 cost for non-foldable `xor i1 %c, true`
-  // (s_xor_b64 = 1.0; 0.0 when operand is CmpInst or Constant).
+  // Cost for non-foldable `xor i1 %c, true` (`s_xor_b64`).
   double NonFoldableFlipXorCost = 1.0;
 
   // --- Solver structural knobs ---
@@ -270,30 +194,24 @@ struct DARMCostModel {
     return Gain >= MinNetGainThreshold;
   }
 
-  /// Empirical scratch-load cost for B2R predicated RMW (`rr.redun.load`).
+  /// Scratch-load cost for B2R predicated RMW (`rr.redun.load`).
   double getSafeRMWLoadCost(Type *ValTy, const DataLayout &DL) const;
 
-  /// Empirical select cost for B2R predicated RMW (`rr.store.sel`:
-  /// select i1 %div, T %old_var, T %new_val).
+  /// Select cost for B2R predicated RMW (`rr.store.sel`).
   double getSafeRMWSelectCost(const Value *NewVal, const DataLayout &DL) const;
 
-  /// Empirical cost of `r2r.cond.sel` and `r2r.flip.cond` emitted by
+  /// Cost of `r2r.cond.sel` and `r2r.flip.cond` emitted by
   /// `RegionMelder::setOperendsForBr` for an internal conditional branch.
-  /// Adds select cost to OutSelectCost and non-foldable xor cost to OutFlipXorCost.
   void addR2RBranchCondCost(const Value *LeftCond, const Value *RightCond,
                             bool IsFlipped, bool CondsMerged,
                             const DataLayout &DL, double &OutSelectCost,
                             double &OutFlipXorCost) const;
 
-  /// Single canonical select cost sigma(A, B) shared by ILP (Stage-1),
-  /// Stage-2 breakdown, Region layer, and B3 audit (empirically derived gfx906 table).
+  /// Select lowering cost sigma(A, B).
   double getSelectCost(const Value *A, const Value *B,
                        const DataLayout &DL) const;
 
-  /// Single canonical instruction weight W(I) shared by Stage-1 ILP, Stage-2
-  /// B2B, pure-diamond flattening, MultiWay hoisting, and upper-bound pruning.
-  /// Measured on gfx906 via `experiments/cycle_microbench/` (cycles mode) and
-  /// `experiments/w_microbench/measure_gfx906_w.py` (insts mode).
+  /// Per-instruction weight W(I) in cycles or instruction counts.
   double getInstructionWeight(const Instruction *I, const DataLayout &DL) const;
 
   /// Helper: returns true iff 32-bit word W can be encoded directly as an

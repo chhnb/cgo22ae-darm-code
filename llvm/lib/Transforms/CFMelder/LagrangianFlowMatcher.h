@@ -207,7 +207,7 @@ solveHungarian(unsigned Rows, unsigned Cols,
   return Result;
 }
 
-/// Pure IR-independent Stage-1 formal instance (matches JSON schema 1-to-1).
+/// IR-independent Stage-1 matching instance.
 struct Stage1Cand {
   unsigned U = 0;
   unsigned V = 0;

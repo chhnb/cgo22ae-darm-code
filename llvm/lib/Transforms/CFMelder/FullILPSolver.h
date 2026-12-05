@@ -9,15 +9,11 @@
 // In-compiler exact 2-way guard-segment MILP solver for Stage-1 B2B melding
 // using the HiGHS C++ API (when compiled with DARM_WITH_HIGHS=ON).
 //
-// Formulation matches experiments/ilp_stage1_oracle.py (solve_instance_with_guard_2way):
+// Formulation (2-way guard-segment MILP):
 //   - Variables: x_m (matching), y_s (select), g_L/g_R (guard membership),
 //     h_L/h_R (layer index), H (layer count), lambda_{w,k}, aL_k, aR_k, b_k.
-//   - Exact accelerations A1 (Old-ILP split-cost cutoff), A2 (strict lower
-//     bound C_min_2way), A3 (zero-cand forced guard propagation), A4 (clique-
-//     aggregated select cuts, symmetry breaking, LP bound cutoff, lazy minimal
-//     cycle cuts with continuous TOPO fallback for NL+NR <= 120).
-//   - Reproducibility: single-threaded (threads=1, random_seed=0), primary
-//     deterministic node limit (MaxNodes), wall-clock TimeLimitSec safety net.
+//   - Deterministic execution: single-threaded (threads=1, random_seed=0),
+//     LP simplex iteration limit & MIP node limit, hard wall-clock safety cap.
 //   - Fallback: whenever HiGHS is unavailable, |P| > MaxCands, or the solver
 //     hits a limit without beating LagFlow, falls back to the built-in
 //     LagrangianFlowMatcher solution.

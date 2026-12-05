@@ -44,12 +44,14 @@ cl::opt<unsigned> OptLagrangianMaxIters(
     "darm-lag-iters", cl::init(50), cl::Hidden,
     cl::desc("Max Polyak subgradient iterations in LagrangianFlowMatcher"));
 
-// Measured gfx906 occupancy grid (O in {1, 2, 4, 6, 8, O_sat=2048/240}).
+// gfx906 occupancy interpolation grid (waves/SIMD).
 constexpr unsigned kOccGridSize = 6;
 constexpr double kOccGrid[kOccGridSize] = {
     1.0, 2.0, 4.0, 6.0, 8.0, 2048.0 / 240.0};
 
 double interpOcc(double Occ, const double (&Vals)[kOccGridSize]) {
+  assert(Occ >= kOccGrid[0] && Occ <= kOccGrid[kOccGridSize - 1] &&
+         "Occupancy out of gfx906 bounds");
   if (Occ <= kOccGrid[0])
     return Vals[0];
   if (Occ >= kOccGrid[kOccGridSize - 1])
@@ -60,16 +62,14 @@ double interpOcc(double Occ, const double (&Vals)[kOccGridSize]) {
       return Vals[i] + T * (Vals[i + 1] - Vals[i]);
     }
   }
-  return Vals[kOccGridSize - 1];
+  llvm_unreachable("Occupancy interpolation fell off grid");
 }
 
-// Measured divergent branch costs kappa1(O) & kappa2(O) (cycles/wave64)
-// Source: experiments/cycle_microbench/gfx906_cycle_results.json (br_1way_div / br_2way_div)
+// Divergent branch split costs kappa1(O) & kappa2(O) (cycles/wave64).
 constexpr double kBr1DivCycles[kOccGridSize] = {40.7, 18.9, 9.7, 7.6, 7.2, 7.2};
 constexpr double kBr2DivCycles[kOccGridSize] = {57.2, 24.9, 11.7, 9.3, 8.3, 8.3};
 
-// Measured latency-exposed load/atomic cycles/wave64 across O:
-// Source: experiments/cycle_microbench/gfx906_cycle_results.json & gfx906_cycle_supp.json
+// Latency-exposed load/atomic costs (cycles/wave64) across occupancy grid.
 constexpr double kLoadLDS32Cycles[kOccGridSize]     = {63.0, 31.4, 15.3, 9.9, 7.3, 7.3};
 constexpr double kLoadLDS64Cycles[kOccGridSize]     = {63.1, 31.4, 15.8, 15.3, 15.3, 15.3};
 constexpr double kAtomicLDS32Cycles[kOccGridSize]   = {63.0, 31.4, 15.3, 9.9, 7.3, 7.3};
@@ -103,6 +103,8 @@ DARMCostModel llvm::getDARMCostModel() {
   constexpr double kCap = 2048.0 / 240.0;
   M.ActiveOccupancy =
       std::max(1.0, std::min(kCap, static_cast<double>(OptModelOccupancy)));
+  assert(M.ActiveOccupancy >= 1.0 && M.ActiveOccupancy <= kCap &&
+         "ActiveOccupancy out of range");
 
   if (M.Mode == DARMCostMode::Cycles) {
     M.CostSelectUnit = 4.0;
@@ -181,8 +183,6 @@ double DARMCostModel::getSelectCost(const Value *A, const Value *B,
   Type *Ty = A->getType();
   SelectSigmaTable Tbl = SelectSigmaTable::forGFX906();
   if (Mode == DARMCostMode::Cycles) {
-    // Measured sel_i1_vv = 13.8 cycles (= 3.45 x 4.0 cycles/select).
-    // All other entries scale cleanly by CostSelectUnit = 4.0 cycles/wave64.
     Tbl.I1VarVar = 13.8 / 4.0;
   }
 
@@ -492,7 +492,7 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
     return getGlobalAtomicCycle(Is64);
   }
 
-  // 3. Select (reuses empirical cycle SelectSigmaTable)
+  // 3. Select
   if (auto *Sel = dyn_cast<SelectInst>(I))
     return CM.getSelectCost(Sel->getTrueValue(), Sel->getFalseValue(), DL);
 
@@ -506,13 +506,13 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
       return Is32BitAS ? 4.0 : 8.0;
     }
     if (Is32BitAS)
-      return 4.0; // gep_var_as3 (measured 3.81; 1-issue VALU = 4.0)
+      return 4.0;
     if (AS == 4)
       return 16.0;
-    return 8.0; // gep_var_as1 (measured 8.16; 2-issue VALU = 8.0)
+    return 8.0;
   }
 
-  // 5. Calls / Intrinsics / OCML device math (measured O=4 cycles)
+  // 5. Calls / Intrinsics / OCML device math
   if (auto *CI = dyn_cast<CallInst>(I)) {
     Type *RetTy = CI->getType();
     double NumElems = static_cast<double>(getNumVecElements(RetTy));
@@ -601,7 +601,7 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
       ScalarTy->isIntegerTy() ? ScalarTy->getIntegerBitWidth() : 32;
 
   switch (I->getOpcode()) {
-  // 6. Integer ALU & Div/Rem (measured O=4 cycles; 1-issue=4, 2-issue=8)
+  // 6. Integer ALU & Div/Rem (1-issue=4, 2-issue=8)
   case Instruction::Add:
   case Instruction::Sub:
   case Instruction::And:
@@ -760,7 +760,7 @@ double DARMCostModel::getInstructionWeight(const Instruction *I,
   if (isa<AtomicCmpXchgInst>(I))
     return Tbl.AtomicNative;
 
-  // 3. Select (reuses empirical SelectSigmaTable)
+  // 3. Select
   if (auto *Sel = dyn_cast<SelectInst>(I))
     return getSelectCost(Sel->getTrueValue(), Sel->getFalseValue(), DL);
 

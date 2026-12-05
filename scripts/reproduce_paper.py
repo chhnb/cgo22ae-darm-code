@@ -200,7 +200,6 @@ def run_unit_tests(opt_v43: Path):
 
 def generate_all_irs(
     ir_dir: Path,
-    prof_dir: Path,
     out_dir: Path,
     bins: dict,
     opt_v43: Path,
@@ -229,60 +228,49 @@ def generate_all_irs(
 
     spill_pin = [f"-darm-spill-llc={llc_v43}", f"-darm-spill-opt={opt_v43}"]
 
-    # Variant specs: (bin_key, uses_base_c_input, flags, needs_profile)
-    # Note: v40c/v42d/v43 run pre-canonicalization internally, so they take raw Base.ll;
-    # DARM_orig/v2/v3 do not have internal v4.2a canonicalization, so they take Base_c.ll.
+    # Variant specs: (bin_key, uses_base_c_input, flags)
     all_specs = {
-        "DARM_orig_c":  ("darm_orig", True,  ["-cfmelder"], False),
-        "v2_c":         ("v2",        True,  ["-cfmelder", "-cfmelder-b2b-mode=ddg"], False),
-        "v3_c":         ("v3",        True,  LEGACY_MAIN_FLAGS, False),
-        "v40_static_c": ("v40c",      False, LEGACY_MAIN_FLAGS, False),
-        "v40_PGO_c":    ("v40c",      False, LEGACY_MAIN_FLAGS, True),
-        "v42d_static":  ("v42d",      False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-audit-spill"], False),
-        "v42d_PGO":     ("v42d",      False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-audit-spill"], True),
-        "v43_static":   ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-cost-mode=cycles", "-darm-audit-spill"], False),
-        "v43_PGO":      ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-cost-mode=cycles", "-darm-audit-spill"], True),
-        "v43_insts":    ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-cost-mode=insts", "-darm-audit-spill"], False),
-        "v43_lagflow":  ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-use-builtin-ilp=false", "-darm-audit-spill"], False),
-        "v43_greedy":   ("v43",       False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false"] + spill_pin + ["-darm-audit-spill"], False),
-        "v43_tier_l1":  ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=l1", "-darm-audit-spill"], False),
-        "v43_tier_hbm": ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=hbm", "-darm-audit-spill"], False),
-        "v5_main":       ("v5",        False, MAIN_FLAGS, False),
-        "v5_insts":      ("v5",        False, MAIN_FLAGS + ["-darm-cost-mode=insts"], False),
-        "v5_lagflow":    ("v5",        False, MAIN_FLAGS + ["-darm-use-builtin-ilp=false"], False),
-        "v5_nomultiway": ("v5",        False, MAIN_FLAGS + ["-cfmelder-multiway-mode=off"], False),
-        "v5_greedy":     ("v5_greedy", False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false"], False),
-        "v5_tier_l1":    ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=l1"], False),
-        "v5_tier_hbm":   ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=hbm"], False),
-        "v5_occ1":       ("v5",        False, MAIN_FLAGS + ["-darm-model-occupancy=1"], False),
-        "v5_occ4":       ("v5",        False, MAIN_FLAGS + ["-darm-model-occupancy=4"], False),
+        "DARM_orig_c":   ("darm_orig", True,  ["-cfmelder"]),
+        "v2_c":          ("v2",        True,  ["-cfmelder", "-cfmelder-b2b-mode=ddg"]),
+        "v3_c":          ("v3",        True,  LEGACY_MAIN_FLAGS),
+        "v40_static_c":  ("v40c",      False, LEGACY_MAIN_FLAGS),
+        "v42d_static":   ("v42d",      False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-audit-spill"]),
+        "v43_static":    ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-cost-mode=cycles", "-darm-audit-spill"]),
+        "v43_insts":     ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-cost-mode=insts", "-darm-audit-spill"]),
+        "v43_lagflow":   ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-use-builtin-ilp=false", "-darm-audit-spill"]),
+        "v43_greedy":    ("v43",       False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false"] + spill_pin + ["-darm-audit-spill"]),
+        "v43_tier_l1":   ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=l1", "-darm-audit-spill"]),
+        "v43_tier_hbm":  ("v43",       False, LEGACY_MAIN_FLAGS + spill_pin + ["-darm-global-load-tier=hbm", "-darm-audit-spill"]),
+        "v5_main":       ("v5",        False, MAIN_FLAGS),
+        "v5_insts":      ("v5",        False, MAIN_FLAGS + ["-darm-cost-mode=insts"]),
+        "v5_lagflow":    ("v5",        False, MAIN_FLAGS + ["-darm-use-builtin-ilp=false"]),
+        "v5_nomultiway": ("v5",        False, MAIN_FLAGS + ["-cfmelder-multiway-mode=off"]),
+        "v5_greedy":     ("v5_greedy", False, ["-cfmelder", "-cfmelder-b2b-mode=ddg", "-darm-region-tree-dp=false"]),
+        "v5_tier_l1":    ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=l1"]),
+        "v5_tier_hbm":   ("v5",        False, MAIN_FLAGS + ["-darm-global-load-tier=hbm"]),
+        "v5_occ1":       ("v5",        False, MAIN_FLAGS + ["-darm-model-occupancy=1"]),
+        "v5_occ4":       ("v5",        False, MAIN_FLAGS + ["-darm-model-occupancy=4"]),
     }
 
     active_variants = selected_variants or [
-        "DARM_orig_c", "v2_c", "v3_c", "v40_static_c", "v40_PGO_c",
-        "v42d_static", "v42d_PGO", "v43_static", "v43_PGO",
+        "DARM_orig_c", "v2_c", "v3_c", "v40_static_c",
+        "v42d_static", "v43_static",
         "v43_insts", "v43_lagflow", "v43_greedy",
         "v5_main", "v5_insts", "v5_lagflow", "v5_nomultiway", "v5_greedy",
         "v5_occ1", "v5_occ4", "v5_tier_l1", "v5_tier_hbm",
     ]
 
     def run_task(cid, vname):
-        bkey, use_bc, vflags, need_pgo = all_specs[vname]
+        bkey, use_bc, vflags = all_specs[vname]
         if bkey not in bins:
             return {"config": cid, "variant": vname, "status": "SKIP(no_bin)"}
         raw_ll, bc_ll = base_c_map[cid]
         in_ll = bc_ll if use_bc else raw_ll
         extra = ["-run-cfmelding-on-function=mergesort", "-simplifycfg"] if cid.startswith("ms_") else []
-        pgo_flags = []
-        if need_pgo:
-            pf = prof_dir / f"{cid}.prof.json"
-            if not pf.exists():
-                return {"config": cid, "variant": vname, "status": "SKIP(no_prof)"}
-            pgo_flags = [f"-darm-profile={pf}"]
 
         out_ll = out_ir / f"{cid}.{vname}.ll"
         log_f = out_log / f"{cid}.{vname}.log"
-        cmd = [bins[bkey], "-S"] + vflags + pgo_flags + extra + [in_ll, "-o", out_ll]
+        cmd = [bins[bkey], "-S"] + vflags + extra + [in_ll, "-o", out_ll]
         t0 = time.perf_counter()
         try:
             p = subprocess.run(
@@ -385,7 +373,6 @@ def main():
     ap.add_argument("--build-dir", type=Path, default=REPO_ROOT / "build")
     ap.add_argument("--cache-dir", type=Path, default=Path("/tmp/darm_paper_tag_bins"))
     ap.add_argument("--ir-dir", type=Path, default=None, help="Directory of *.Base.ll benchmark inputs")
-    ap.add_argument("--prof-dir", type=Path, default=REPO_ROOT / "experiments/div_profiler/profiles_train")
     ap.add_argument("--out-dir", type=Path, default=Path("/tmp/darm_paper_repro_out"))
     ap.add_argument("--tags", nargs="*", default=None, help="Subset of tags to build (default: all)")
     ap.add_argument("--variants", nargs="*", default=None, help="Subset of variants for --generate-ir")
@@ -429,7 +416,7 @@ def main():
             print("[generate-ir] Skipped (--ir-dir not provided).", flush=True)
         else:
             generate_all_irs(
-                args.ir_dir, args.prof_dir, args.out_dir, bins,
+                args.ir_dir, args.out_dir, bins,
                 opt_v5, llc_v5, args.variants, args.jobs,
             )
 

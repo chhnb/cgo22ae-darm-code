@@ -371,9 +371,8 @@ void RegionMelder::setOperendsForBr(BranchInst *LeftBr, BranchInst *RightBr,
       if (OrigToMergedValues.find(RightCond) != OrigToMergedValues.end())
         RightCond = OrigToMergedValues[RightCond];
 
-      // P2: If RegionComparator matched this branch with flipped True/False
-      // successors, invert RightCond before selecting so Right takes the
-      // aligned successor edges.
+      // If RegionComparator matched this branch with flipped True/False
+      // successors, invert RightCond before selecting.
       if (FlippedLeftBranches.count(LeftBr->getParent())) {
         Value *OrigRightCond = RightCond;
         if (DDGB2BMelder::stripNotCondition(RightCond)) {
@@ -1160,8 +1159,6 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
     return true;
   }
 
-  // If EnableRegionNetGainGate is disabled for R2R/B2R, dry-run returns false
-  // while commit path in merge() proceeds ungated (preserving legacy flag).
   return false;
 }
 

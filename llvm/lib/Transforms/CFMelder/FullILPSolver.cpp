@@ -1139,6 +1139,8 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
   // A1 (2-way): any strictly better solution must have
   //   SplitCost <= (Z1Upper + Kappa0) - Z(A1Inc) - delta, H <= floor(CCap / k1)
   const bool A1Active = (OldR.Optimal && OldEval != nullptr);
+  assert((!A1Active || OldR.Optimal) &&
+         "A1 truncation requires certified Step-1 optimum");
   const double CCap = A1Active ? std::max(0.0, CCapRaw) : 0.0;
   const unsigned KEff =
       A1Active
@@ -1832,6 +1834,9 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
                                  /*FallbackLag=*/UseLag, LimitHit, MipDual,
                                  TotalNodes, TotalLpIters, T0);
   }
+  assert(FinalDer.Valid && FinalDer.FeasibleHmax &&
+         (!BestWS || FinalDer.ObjFull2Way >= BestWS->ObjFull2Way - 1e-7) &&
+         "Final ILP solution violated warm-start lower bound");
 
   std::string StStr = MipOptimal
                           ? (UsedTopo ? "Optimal+TOPO" : "Optimal")
