@@ -87,9 +87,6 @@ static cl::opt<bool>
         cl::desc("Log fixed-point greedy iteration count, commits, and cache "
                  "hit rate per function"));
 
-static cl::opt<bool> DispatchK2Only(
-    "darm-dispatch-k2-only", cl::init(false), cl::Hidden,
-    cl::desc("Recognize only legacy-compatible two-way branch dispatches"));
 static cl::opt<bool> GreedyNoCache(
     "darm-greedy-no-cache", cl::init(false), cl::Hidden,
     cl::desc("Re-evaluate every dispatch candidate after each merge"));
@@ -421,8 +418,6 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
                          unsigned Left) -> bool {
     if (ForceMerging || !GPUDA)
       return true;
-    if (DispatchK2Only)
-      return GPUDA->isDivergent(*DP.DispatchBlocks[0]->getTerminator());
     if (DP.K == DispatchPoint::Switch)
       return GPUDA->isDivergent(*cast<SwitchInst>(
           DP.DispatchBlocks[0]->getTerminator())->getCondition());
@@ -482,7 +477,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     ReversePostOrderTraversal<Function *> RPO(&F);
     for (BasicBlock *BB : RPO) {
       DispatchPoint DP;
-      if (!DispatchPoint::recognizeAt(BB, DT, PDT, DP, DispatchK2Only))
+      if (!DispatchPoint::recognizeAt(BB, DT, PDT, DP))
         continue;
       SmallVector<DispatchPoint::Candidate, 16> Candidates;
       DP.candidates(Candidates);

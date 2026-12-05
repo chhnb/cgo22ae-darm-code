@@ -1,5 +1,4 @@
 #include "DispatchPoint.h"
-#include "CFMelderUtils.h"
 #include "DARMCostModel.h"
 #include "DDGB2BMelder.h"
 #include "llvm/ADT/DenseMap.h"
@@ -109,7 +108,7 @@ static bool hullHasNoDefault(const DispatchPoint &DP,
 
 bool DispatchPoint::recognizeAt(BasicBlock *BB, const DominatorTree &DT,
                                 PostDominatorTree &PDT,
-                                DispatchPoint &Out, bool TwoWayOnly) {
+                                DispatchPoint &Out) {
   Out = DispatchPoint();
   if (!BB)
     return false;
@@ -120,23 +119,6 @@ bool DispatchPoint::recognizeAt(BasicBlock *BB, const DominatorTree &DT,
   if (!Join || Join == BB)
     return false;
   Out.Join = Join;
-
-  // The G1 mode exposes precisely the locations accepted by the v6 driver.
-  // RegionAnalyzer applies its own region checks after this location filter.
-  if (TwoWayOnly) {
-    if (!Utils::isValidMergeLocation(*BB, PDT))
-      return false;
-    auto *BI = cast<BranchInst>(BB->getTerminator());
-    Out.K = Chain;
-    Out.DispatchBlocks.push_back(BB);
-    for (unsigned I = 0; I < 2; ++I) {
-      DispatchArm Arm;
-      Arm.Entry = BI->getSuccessor(I);
-      Arm.InEdges.push_back({BB, I});
-      Out.Arms.push_back(std::move(Arm));
-    }
-    return true;
-  }
 
   if (auto *SI = dyn_cast<SwitchInst>(BB->getTerminator())) {
     Out.K = Switch;

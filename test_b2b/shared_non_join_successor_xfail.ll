@@ -1,8 +1,7 @@
 ; XFAIL: *
 ; The switch and branch arms share non-Join successors before the Join, so
 ; their arm regions are not disjoint. The unified v7.0 path does not support
-; this shape. Legacy K2 can still meld the two blocks via splitExitTerminators.
-; K2-CHECK: *
+; this shape.
 ; CHECK-LABEL: define amdgpu_kernel void @b2b_non_diamond_switch_left(
 ; CHECK: merged.branch.split
 ; CHECK: ret void

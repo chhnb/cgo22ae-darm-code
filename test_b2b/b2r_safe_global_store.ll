@@ -1,32 +1,23 @@
-; K2-CHECK: *
-; UNIFIED-LABEL: define amdgpu_kernel void @test_b2r_safe_global_store(
-; UNIFIED: br i1 %outer_cond, label %[[JOIN:[0-9]+]], label %right.entry
-; UNIFIED: right.entry:
-; UNIFIED: %[[SIDE:[a-zA-Z0-9._]+]] = getelementptr {{.*}} %side_out,
-; UNIFIED-NEXT: store float 3.500000e+00, float addrspace(1)* %[[SIDE]]
-; UNIFIED-NEXT: %cR = icmp slt
-; UNIFIED-NEXT: br label %[[JOIN]]
-; UNIFIED: [[JOIN]]: {{.*}}preds = %right.entry, %entry
-; UNIFIED-NEXT: %[[TEST:[0-9]+]] = phi i1 [ true, %entry ], [ %cR, %right.entry ]
-; UNIFIED-NEXT: %[[SEL:[0-9]+]] = phi i1 [ true, %entry ], [ false, %right.entry ]
-; UNIFIED-NEXT: br i1 %[[TEST]], label %[[SHARED:b2b.shared]], label %merge
-; UNIFIED: [[SHARED]]: {{.*}}preds = %[[JOIN]]
-; UNIFIED-NOT: %side_out
-; UNIFIED-NOT: rr.redun.load
-; UNIFIED: %[[VALUE:[a-zA-Z0-9._]+]] = select i1 %[[SEL]], float
-; UNIFIED-NEXT: store float %[[VALUE]]
-; UNIFIED-NEXT: br label %merge
-; UNIFIED: merge:
-; UNIFIED-NEXT: ret void
-; B2R merge guards global store via predication.split without unsafe speculation.
 ; CHECK-LABEL: define amdgpu_kernel void @test_b2r_safe_global_store(
-; CHECK: predication.split:
-; CHECK: store float
-; CHECK: predication.tail:
-; CHECK: = select i1
-; CHECK: merged.bb4:
-; CHECK: = select i1
-; CHECK: ret void
+; CHECK: br i1 %outer_cond, label %[[JOIN:[0-9]+]], label %right.entry
+; CHECK: right.entry:
+; CHECK: %[[SIDE:[a-zA-Z0-9._]+]] = getelementptr {{.*}} %side_out,
+; CHECK-NEXT: store float 3.500000e+00, float addrspace(1)* %[[SIDE]]
+; CHECK-NEXT: %cR = icmp slt
+; CHECK-NEXT: br label %[[JOIN]]
+; CHECK: [[JOIN]]: {{.*}}preds = %right.entry, %entry
+; CHECK-NEXT: %[[TEST:[0-9]+]] = phi i1 [ true, %entry ], [ %cR, %right.entry ]
+; CHECK-NEXT: %[[SEL:[0-9]+]] = phi i1 [ true, %entry ], [ false, %right.entry ]
+; CHECK-NEXT: br i1 %[[TEST]], label %[[SHARED:b2b.shared]], label %merge
+; CHECK: [[SHARED]]: {{.*}}preds = %[[JOIN]]
+; CHECK-NOT: %side_out
+; CHECK-NOT: rr.redun.load
+; CHECK: %[[VALUE:[a-zA-Z0-9._]+]] = select i1 %[[SEL]], float
+; CHECK-NEXT: store float %[[VALUE]]
+; CHECK-NEXT: br label %merge
+; CHECK: merge:
+; CHECK-NEXT: ret void
+; B2R merge guards global store via predication.split without unsafe speculation.
 ; Test 10 (P1): Safe B2R Global Store Guard.
 ; Left is a single BB matching right.inner (heavy global loads + fma + store).
 ; Right is a region whose entry has a global memory store to %side_out (NOT

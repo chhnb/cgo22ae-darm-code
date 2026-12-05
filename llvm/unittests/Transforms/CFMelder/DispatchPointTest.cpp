@@ -21,7 +21,7 @@ static std::unique_ptr<Module> parse(StringRef IR, LLVMContext &Ctx) {
   return parseAssemblyString(IR, Error, Ctx);
 }
 
-TEST(DispatchPointTest, OrdinaryTwoWayMatchesLegacyLocation) {
+TEST(DispatchPointTest, RecognizesOrdinaryTwoWayBranch) {
   LLVMContext Ctx;
   auto M = parse(R"(
     define void @f(i1 %c) {
@@ -41,9 +41,6 @@ TEST(DispatchPointTest, OrdinaryTwoWayMatchesLegacyLocation) {
   PostDominatorTree PDT(F);
   DispatchPoint DP;
   ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
-  DispatchPoint K2;
-  EXPECT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, K2,
-                                          /*TwoWayOnly=*/true));
   SmallVector<DispatchPoint::Candidate, 4> Candidates;
   DP.candidates(Candidates);
   ASSERT_EQ(Candidates.size(), 1u);
@@ -71,9 +68,6 @@ TEST(DispatchPointTest, EmptyArmIsRetainedButNotCandidate) {
   ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
   ASSERT_EQ(DP.Arms.size(), 2u);
   EXPECT_EQ(DP.Arms[1].Entry, DP.Join);
-  DispatchPoint K2;
-  EXPECT_FALSE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, K2,
-                                           /*TwoWayOnly=*/true));
   SmallVector<DispatchPoint::Candidate, 4> Candidates;
   DP.candidates(Candidates);
   EXPECT_TRUE(Candidates.empty());
@@ -103,9 +97,6 @@ TEST(DispatchPointTest, RecognizesMultiBlockArm) {
   ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
   ASSERT_EQ(DP.Arms.size(), 2u);
   EXPECT_EQ(DP.Arms[0].RegionBlocks.size(), 2u);
-  DispatchPoint K2;
-  EXPECT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, K2,
-                                          /*TwoWayOnly=*/true));
 }
 
 TEST(DispatchPointTest, TruncatesChainAtInnerJoin) {
@@ -797,36 +788,6 @@ TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
   EXPECT_EQ(LI.getLoopFor(Second), L);
   EXPECT_EQ(L->getBlocksVector(), Before);
   EXPECT_FALSE(verifyFunction(F, &errs()));
-}
-
-TEST(DispatchPointTest, K2ModeTreatsChainHeadAsOrdinaryBranch) {
-  LLVMContext Ctx;
-  auto M = parse(R"(
-    define void @f(i1 %c0, i1 %c1) {
-    entry:
-      br i1 %c0, label %a, label %l2
-    a:
-      br label %join
-    l2:
-      br i1 %c1, label %b, label %c
-    b:
-      br label %join
-    c:
-      br label %join
-    join:
-      ret void
-    }
-  )", Ctx);
-  ASSERT_TRUE(M);
-  Function &F = *M->getFunction("f");
-  DominatorTree DT(F);
-  PostDominatorTree PDT(F);
-  DispatchPoint DP;
-  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP,
-                                          /*TwoWayOnly=*/true));
-  ASSERT_EQ(DP.Arms.size(), 2u);
-  EXPECT_EQ(DP.Arms[1].Entry->getName(), "l2");
-  EXPECT_EQ(DP.reusableBranch(0, 1), &F.getEntryBlock());
 }
 
 TEST(DispatchPointTest, SpeculativeChainCombinesConditionsAndRestoresIR) {

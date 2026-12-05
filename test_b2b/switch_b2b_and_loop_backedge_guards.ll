@@ -1,7 +1,3 @@
-; K2-CHECK: *
-; UNIFIED-LABEL: define amdgpu_kernel void @chain_backedge_to_outer_loop_header(
-; UNIFIED-NOT: = select i1
-; UNIFIED: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @chain_backedge_to_outer_loop_header(
 ; Separate loop header must not merge (0 selects).
 ; CHECK-NOT: = select i1

@@ -51,7 +51,7 @@ struct DispatchPoint {
   /// values use signed order for sorting, hulls, and later selector synthesis.
   static bool recognizeAt(BasicBlock *BB, const DominatorTree &DT,
                           PostDominatorTree &PDT,
-                          DispatchPoint &Out, bool TwoWayOnly = false);
+                          DispatchPoint &Out);
 
   /// Enumerate the shapes the merge operators can handle directly. A chain
   /// uses two exits of one branch or exits of consecutive dispatch blocks.

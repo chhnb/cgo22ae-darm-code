@@ -1,24 +1,13 @@
-; K2-CHECK: *
-; Keep the legacy two-branch check below in K2 mode. The unified driver
-; can merge the entire mixed-direction ladder into one branch-free body.
-; UNIFIED-LABEL: @test_multiway_fp4_8way(
-; UNIFIED-NOT: br
-; UNIFIED-NOT: call {{.*}}@llvm.copysign.f32
-; UNIFIED: %[[Q:[a-zA-Z0-9._]+]] = {{.*}}call float @llvm.copysign.f32
-; UNIFIED-NOT: br
-; UNIFIED-NOT: call {{.*}}@llvm.copysign.f32
-; UNIFIED: store float %[[Q]],
-; UNIFIED-NEXT: ret void
-; UNIFIED-NEXT: }
-; 8-way monotonic ladder grouped via interval DP (eliminates 6 of 8 branches).
+; A mixed-direction FP4 quantization ladder folds to one branch-free body.
 ; CHECK-LABEL: @test_multiway_fp4_8way(
-; CHECK-COUNT-2: br i1
-; CHECK: merged.bb
-; CHECK: ret void
-; Test 11: 8-way monotonic FP4 quantization ladder (modeled on vLLM quant_decide).
-; - Original: 7 divergent branches, 8 @llvm.copysign.f32 calls.
-; - Historical v6 auto/balanced: 0 branches, 1 @llvm.copysign.f32, depth-3 balanced
-;   select tree reusing the exact 7 original fcmp predicates (zero and/or ops).
+; CHECK-NOT: br
+; CHECK-NOT: call {{.*}}@llvm.copysign.f32
+; CHECK: %[[Q:[a-zA-Z0-9._]+]] = {{.*}}call float @llvm.copysign.f32
+; CHECK-NOT: br
+; CHECK-NOT: call {{.*}}@llvm.copysign.f32
+; CHECK: store float %[[Q]],
+; CHECK-NEXT: ret void
+; CHECK-NEXT: }
 
 target triple = "amdgcn-amd-amdhsa"
 
