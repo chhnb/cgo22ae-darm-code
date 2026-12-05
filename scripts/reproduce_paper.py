@@ -17,7 +17,7 @@ Supports:
                       & verify all paper comparison IRs, run determinism check
                       (and optionally run GPU evaluation if --gpu-host is given).
   --build-tags        Build/cache tag binaries via isolated git worktrees.
-  --unit              Run all 78 unit tests (26 test_b2b/*.ll x 3 modes).
+  --unit              Run test_b2b IR checks in three cost and solver modes.
   --generate-ir       Emit & opt-verify all paper variants + ablations on --ir-dir.
   --check-determinism 5x sequential + 8-way parallel byte-identity check.
   --list-versions     Print exact git refs and resolved binary paths.
@@ -173,13 +173,25 @@ def ensure_tag_binary(name: str, cache_dir: Path, rebuild: bool = False) -> Path
     return cached
 
 
-def run_unit_tests(opt_bin: Path):
+def run_unit_tests(opt_bin: Path, jobs: int):
     lls = sorted((REPO_ROOT / "test_b2b").glob("*.ll"))
     assert lls, "No test_b2b/*.ll files found"
     fc_bin = opt_bin.parent / "FileCheck"
     if not fc_bin.exists():
         fc_bin = REPO_ROOT / "build/bin/FileCheck"
     assert fc_bin.exists(), f"FileCheck binary not found at {fc_bin}"
+    help_text = run_cmd([opt_bin, "--help-hidden"]).stdout
+    if "--darm-greedy-verify-cache" in help_text:
+        verifier = REPO_ROOT / "experiments/v7_unified_greedy/verify.py"
+        with tempfile.TemporaryDirectory(prefix="darm-unit-") as directory:
+            subprocess.run(
+                [sys.executable, str(verifier), "--suite", "filecheck",
+                 "--v7", str(opt_bin), "--filecheck", str(fc_bin),
+                 "--out", directory, "--jobs", str(jobs)],
+                check=True,
+            )
+        return
+
     modes = [
         ("ILP+cycles", ["-cfmelder"], True),
         ("LagFlow+cycles", ["-cfmelder", "-darm-use-builtin-ilp=false"], True),
@@ -423,7 +435,7 @@ def main():
                         break
 
     if args.all or args.unit:
-        run_unit_tests(opt_v5)
+        run_unit_tests(opt_v5, args.jobs)
 
     if args.all or args.generate_ir:
         if args.ir_dir is None:

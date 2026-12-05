@@ -50,9 +50,6 @@ struct DispatchPoint {
                           PostDominatorTree &PDT,
                           DispatchPoint &Out, bool TwoWayOnly = false);
 
-  /// Match v6's two-way merge-location filter in k2-only mode.
-  bool isLegacyTwoWayMergeLocation(PostDominatorTree &PDT) const;
-
   /// Restricting candidates to adjacent arms bounds evaluation to O(K) per
   /// dispatch point. Adjacency is a compile-time search limit, not a
   /// correctness requirement for melding.
@@ -116,7 +113,6 @@ public:
   Cost getCost(const DataLayout &DL) const;
   unsigned createdInstructionCount() const;
   BasicBlock *getGate() const { return Gate; }
-  bool isMarkedDivergent() const { return MarkedDivergent; }
 };
 
 } // namespace llvm

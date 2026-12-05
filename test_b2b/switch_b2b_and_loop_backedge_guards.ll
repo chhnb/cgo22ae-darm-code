@@ -2,6 +2,9 @@
 ; The first two branches share successors across the switch and branch arms.
 ; Legacy B2B merges the two blocks without a pair of disjoint arm regions.
 ; K2-CHECK: *
+; UNIFIED-LABEL: define amdgpu_kernel void @opaque_tail_separate_loop_header_guard(
+; UNIFIED-NOT: = select i1
+; UNIFIED: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @b2b_non_diamond_switch_left(
 ; CHECK: merged.branch.split
 ; CHECK: ret void

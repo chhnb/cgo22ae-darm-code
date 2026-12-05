@@ -25,19 +25,27 @@ def fields(line):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--v6", type=Path, required=True)
+    parser.add_argument("--v6", type=Path)
     parser.add_argument("--v7", type=Path, required=True)
-    parser.add_argument("--inputs", type=Path, required=True,
+    parser.add_argument("--inputs", type=Path,
                         help="JSON object mapping the 41 configuration names to IR files")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
+    parser.add_argument("--static", action="store_true",
+                        help="Also emit the v6 auto-mode IR for static comparison")
     parser.add_argument("--suite", choices=("all", "filecheck"), default="all")
+    parser.add_argument("--filecheck", type=Path,
+                        help="FileCheck binary, defaults to a sibling of v7 opt")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    inputs = json.loads(args.inputs.read_text())
-    if len(inputs) != 41:
-        parser.error("--inputs must contain 41 configurations")
+    inputs = {}
+    if args.suite == "all":
+        if args.v6 is None or args.inputs is None:
+            parser.error("--v6 and --inputs are required for the all suite")
+        inputs = json.loads(args.inputs.read_text())
+        if len(inputs) != 41:
+            parser.error("--inputs must contain 41 configurations")
     args.out.mkdir(parents=True, exist_ok=True)
     repo = Path(__file__).resolve().parents[2]
     common = ["-cfmelder", "-verify", "-S"]
@@ -50,6 +58,9 @@ def main():
         "audit": (args.v7, ["-darm-audit-gain"]),
     }
 
+    if args.static:
+        modes["v6_auto"] = (args.v6, [])
+
     def benchmark(name, mode, path):
         opt, flags = modes[mode]
         result = run([opt, *common, *flags, path])
@@ -59,6 +70,9 @@ def main():
         log = result.stderr.decode(errors="replace")
         if not row["ok"]:
             (args.out / f"{name}.{mode}.log").write_text(log)
+        if mode == "v6_auto":
+            row["merged_default"] = sorted({fields(line)["fn"]
+                for line in log.splitlines() if line.startswith("V6_MERGED_DEFAULT ")})
         if mode == "audit":
             row["cascade"] = [fields(line) for line in log.splitlines()
                               if line.startswith("AUDIT_CASCADE ")]
@@ -79,7 +93,7 @@ def main():
         directives = path.read_text().splitlines()
         xfail = "; XFAIL: *" in directives
         k2 = "; K2-CHECK: *" in directives
-        filecheck_bin = args.v7.with_name("FileCheck")
+        filecheck_bin = args.filecheck or args.v7.with_name("FileCheck")
 
         if k2:
             legacy = run([args.v7, *common, "-darm-dispatch-k2-only",
@@ -92,8 +106,16 @@ def main():
                 (args.out / f"{path.stem}.{mode}.k2.filecheck.log").write_bytes(checked.stderr)
                 return "FAIL"
 
-        prefix = "UNIFIED" if k2 and not xfail else "CHECK"
-        checked = run([filecheck_bin, f"--check-prefix={prefix}", path], result.stdout)
+        if any(line.startswith("; UNIFIED-LABEL:") for line in directives):
+            unified = run([filecheck_bin, "--check-prefix=UNIFIED", path], result.stdout)
+            if unified.returncode:
+                (args.out / f"{path.stem}.{mode}.unified.filecheck.log").write_bytes(
+                    unified.stderr
+                )
+                return "FAIL"
+            if k2 and not xfail:
+                return "PASS"
+        checked = run([filecheck_bin, path], result.stdout)
         if checked.returncode:
             (args.out / f"{path.stem}.{mode}.filecheck.log").write_bytes(checked.stderr)
             return "XFAIL" if xfail else "FAIL"
@@ -160,15 +182,18 @@ def main():
         "mean_error": sum(errors) / len(errors) if errors else 0,
         "max_abs_error": max(map(abs, errors), default=0),
     }
+    static_failures = [name for name, row in sorted(results.items())
+                       if args.static and not row["v6_auto"]["ok"]]
     summary = {"inputs": len(results), "g1_mismatches": g1,
                "g2_mismatches": g2, "audit_mismatches": audit_diff,
-               "audit": audit, "filecheck": checks, "elapsed_seconds": time.monotonic() - start}
+               "audit": audit, "filecheck": checks, "static_failures": static_failures,
+               "elapsed_seconds": time.monotonic() - start}
     (args.out / "results.json").write_text(json.dumps(summary, indent=2, sort_keys=True))
     (args.out / "input-results.json").write_text(json.dumps(results, indent=2, sort_keys=True))
     print({key: value for key, value in summary.items() if key != "filecheck"})
     failed_checks = any(status not in ("PASS", "XFAIL")
                         for row in checks.values() for status in row.values())
-    return int(bool(g1 or g2 or audit_diff or failed_checks or audit["commit_failures"]))
+    return int(bool(g1 or g2 or audit_diff or static_failures or failed_checks or audit["commit_failures"]))
 
 
 if __name__ == "__main__":

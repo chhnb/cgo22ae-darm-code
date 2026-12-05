@@ -126,3 +126,45 @@ python3 experiments/v7_unified_greedy/verify.py \
 one pool for G1, G2, the audit run, and FileCheck, with independent compiler
 processes for each task. It keeps outputs, logs on failures, and JSON summaries
 in the selected results directory.
+
+## C cleanup and comparison
+
+The eight-worker run completed 365 tasks on z390 in 328 seconds. Both gates
+passed for all 41 configurations by direct comparison of the IR files. The
+audit again recorded 891 commits, zero commit failures, 178 sign flips, and
+289 overestimates. See [C results](c-results.json) for the complete summary.
+The 23 unit tests and the IR suite retained the B′ results. The loop backedge
+assertion also runs independently under the unified driver. The ISA fixture
+emitted byte-identical IR and assembly to B′.
+
+[Kernel-level costs](kernel-costs.csv) compare v6 auto mode and v7 default
+mode using the same static instruction, PHI, and dispatch cost model. The
+52 configuration/kernel rows include 15 decreases, 24 ties within 1e-6, and
+13 increases.
+
+| Configuration | Kernel | v6 | v7 | v7 minus v6 |
+| --- | --- | ---: | ---: | ---: |
+| MapAiry | `evaluate` | 31164.4 | 17436.8 | -13727.6 |
+| TPACF | `ACFKernel` | 6636.4 | 5595.4 | -1041.0 |
+| TPACF | `ACFKernelSymm` | 9959.5 | 8011.7 | -1947.8 |
+| Landau | `evaluate` | 11717.2 | 11717.2 | 0.0 |
+| OpenCV HSV Lab | `opencv_hsv_lab_kernel` | 3800.1 | 3892.6 | +92.5 |
+
+OpenCV HSV Lab is the only kernel flagged `v6_merged_default`. The comparison
+used a v6 g2 build with the logging-only [default trace patch](v6-default-trace.patch).
+Apply it to the v6 checkout with `git apply --unidiff-zero`. On this host
+both compilers used HiGHS 1.10, whose callback types use the
+`HighsCallbackDataOut` and `HighsCallbackDataIn` names. Deduced pointer
+types accommodate those names and the ones used in the original v6 source.
+The v6 comparative build retains its original solver budgets.
+
+Add `--static` to the verification command to emit the v6 auto-mode IR
+alongside the G1 and G2 outputs. Then run:
+
+```sh
+python3 experiments/v7_unified_greedy/compare_static.py \
+  --results /path/to/results --v7 /path/to/v7/opt --jobs 8
+```
+
+For IR tests alone, `scripts/reproduce_paper.py --unit --jobs 8` uses the
+same parallel FileCheck runner with the v7 compiler.

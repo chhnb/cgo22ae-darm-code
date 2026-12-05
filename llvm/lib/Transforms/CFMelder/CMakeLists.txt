@@ -44,7 +44,6 @@ add_llvm_component_library(LLVMCFMelder
   DispatchPoint.cpp
   FullILPSolver.cpp
   InstructionMatch.cpp
-  MultiWayMelder.cpp
   RegionAnalyzer.cpp
   RegionMelder.cpp
   RegionReplicator.cpp

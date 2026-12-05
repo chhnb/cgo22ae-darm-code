@@ -161,7 +161,7 @@ public:
                                  BasicBlock *RightBB, BasicBlock *&OutMergeBB);
 
   /// Plan a B2B merge without mutating any IR (Plan-then-Commit).
-  /// When ExplicitMergeBB is provided (used by MultiWayMelder), MergeBB PHIs
+  /// When ExplicitMergeBB is provided MergeBB PHIs
   /// are accounted for and one eliminated divergent branch is credited even
   /// when DivergentBB is part of a multi-way dispatch tree.
   B2BPlan planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
@@ -222,7 +222,7 @@ public:
   bool shouldSpeculateUnmatched(Instruction *I) const;
 
   /// Register a freshly synthesized divergent block (e.g., created by
-  /// MultiWayMelder between rounds) so stale GPUDivergenceAnalysis does not
+  /// the outer driver between rounds) so stale GPUDivergenceAnalysis does not
   /// misclassify its new instructions as uniform.
   void markFreshDivergentBlock(const BasicBlock *BB) {
     if (BB) {

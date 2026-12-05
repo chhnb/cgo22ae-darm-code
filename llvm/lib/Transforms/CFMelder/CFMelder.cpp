@@ -15,8 +15,8 @@
 #include "DARMCostModel.h"
 #include "DDGB2BMelder.h"
 #include "DispatchPoint.h"
-#include "MultiWayMelder.h"
 #include "RegionMelder.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -50,7 +50,6 @@
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
-#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include <algorithm>
 #include <chrono>
@@ -97,6 +96,10 @@ static cl::opt<bool> GreedyNoCache(
 static cl::opt<bool> GreedyVerifyCache(
     "darm-greedy-verify-cache", cl::init(false), cl::Hidden,
     cl::desc("Re-evaluate every cache hit and require identical gain"));
+static cl::opt<bool> ReportStaticCost(
+    "darm-report-static-cost", cl::init(false), cl::Hidden,
+    cl::desc("Report the static IR cost of each function without melding"));
+
 static cl::opt<bool> AuditGain(
     "darm-audit-gain", cl::init(false), cl::Hidden,
     cl::desc("Audit estimated and observed dispatch merge costs"));
@@ -178,50 +181,213 @@ static bool canonicalizeBeforeCFMelder(Function &F) {
   return Changed;
 }
 
+namespace {
+
+struct PairEvaluation {
+  bool Feasible = false;
+  double Gain = 0.0;
+  double OuterCredit = 0.0;
+  TemporaryDispatchPair::Cost Cost;
+};
+
+class GreedyPairCache {
+  struct BlockIdentity {
+    WeakVH Handle;
+    uint64_t ID;
+    BlockIdentity(const BasicBlock *BB, uint64_t ID)
+        : Handle(const_cast<BasicBlock *>(BB)), ID(ID) {}
+  };
+  SmallVector<BlockIdentity, 32> Identities;
+  DenseMap<const BasicBlock *, uint64_t> IDs;
+  uint64_t NextID = 1;
+  uint64_t idFor(const BasicBlock *BB) {
+    auto It = IDs.find(BB);
+    if (It != IDs.end())
+      return It->second;
+    uint64_t ID = NextID++;
+    IDs[BB] = ID;
+    Identities.emplace_back(BB, ID);
+    return ID;
+  }
+  void rebuildIDs() {
+    IDs.clear();
+    llvm::erase_if(Identities, [](const auto &Record) {
+      return !Record.Handle;
+    });
+    for (const auto &Record : Identities)
+      IDs[cast<BasicBlock>(Record.Handle)] = Record.ID;
+  }
+
+public:
+  using Key = std::tuple<uint64_t, uint64_t, uint64_t>;
+  using Snapshot = DenseMap<uint64_t, size_t>;
+  struct Entry {
+    PairEvaluation Evaluation;
+    SmallVector<uint64_t, 16> RegionIDs;
+  };
+  std::map<Key, Entry> Entries;
+
+  Key keyFor(const DispatchPoint &DP, unsigned Left, unsigned Right) {
+    return {idFor(DP.DispatchBlocks.front()), idFor(DP.Arms[Left].Entry),
+            idFor(DP.Arms[Right].Entry)};
+  }
+
+  SmallVector<uint64_t, 16> regionIDs(Function &F, BasicBlock *Root,
+                                      BasicBlock *Join, DominatorTree &DT,
+                                      PostDominatorTree &PDT) {
+    SmallVector<const BasicBlock *, 16> Blocks;
+    SmallPtrSet<const BasicBlock *, 32> Seen;
+    auto add = [&](const BasicBlock *BB) {
+      if (Seen.insert(BB).second)
+        Blocks.push_back(BB);
+    };
+    for (BasicBlock &B : F)
+      if (&B == Join ||
+          (DT.dominates(Root, &B) &&
+           (&B == Root || (Join && PDT.dominates(Join, &B)))))
+        add(&B);
+
+    // External definitions can change aliasing or operand costs in a region.
+    SmallVector<uint64_t, 16> Out;
+    for (size_t Index = 0; Index < Blocks.size(); ++Index) {
+      const BasicBlock *BB = Blocks[Index];
+      Out.push_back(idFor(BB));
+      for (const Instruction &I : *BB)
+        for (const Value *V : I.operands())
+          if (auto *Def = dyn_cast<Instruction>(V))
+            add(Def->getParent());
+    }
+    return Out;
+  }
+
+  Snapshot capture(Function &F, const GPUDivergenceAnalysis *DA) {
+    DenseMap<const Instruction *, unsigned> Positions;
+    for (const BasicBlock &BB : F) {
+      unsigned Index = 0;
+      for (const Instruction &I : BB)
+        Positions[&I] = Index++;
+    }
+    auto operandHash = [&](const auto &Hash, const Value *V) -> hash_code {
+      hash_code H = hash_combine(V->getValueID(), V->getType());
+      if (auto *BB = dyn_cast<BasicBlock>(V))
+        return hash_combine(H, idFor(BB));
+      if (auto *I = dyn_cast<Instruction>(V))
+        return hash_combine(H, idFor(I->getParent()),
+                            Positions.lookup(I));
+      if (auto *A = dyn_cast<Argument>(V))
+        return hash_combine(H, A->getArgNo());
+      if (auto *Int = dyn_cast<ConstantInt>(V))
+        return hash_combine(H, Int->getValue());
+      if (auto *FP = dyn_cast<ConstantFP>(V))
+        return hash_combine(H, FP->getValueAPF().bitcastToAPInt());
+      if (auto *Data = dyn_cast<ConstantDataSequential>(V))
+        return hash_combine(H, Data->getRawDataValues());
+      if (isa<GlobalValue>(V))
+        return hash_combine(H, V->getName(), V);
+      if (auto *Expr = dyn_cast<ConstantExpr>(V))
+        H = hash_combine(H, Expr->getOpcode(),
+                         Expr->getRawSubclassOptionalData());
+      if (auto *C = dyn_cast<Constant>(V)) {
+        for (const Value *Op : C->operands())
+          H = hash_combine(H, Hash(Hash, Op));
+        return H;
+      }
+      return hash_combine(H, V);
+    };
+    DenseMap<uint64_t, size_t> Snaps;
+    for (BasicBlock &BB : F) {
+      hash_code H = hash_combine(BB.size(), pred_size(&BB));
+      for (Instruction &I : BB) {
+        H = hash_combine(H, I.getOpcode(), I.getType(), I.getNumOperands(),
+                         I.getRawSubclassOptionalData(),
+                         DA && DA->isDivergent(I));
+        for (Value *V : I.operands())
+          H = hash_combine(H, operandHash(operandHash, V));
+        SmallVector<std::pair<unsigned, MDNode *>, 4> Metadata;
+        I.getAllMetadataOtherThanDebugLoc(Metadata);
+        for (const auto &Entry : Metadata)
+          H = hash_combine(H, Entry.first, Entry.second);
+        if (auto *PN = dyn_cast<PHINode>(&I))
+          for (BasicBlock *Pred : PN->blocks())
+            H = hash_combine(H, idFor(Pred));
+        if (auto *Cmp = dyn_cast<CmpInst>(&I))
+          H = hash_combine(H, Cmp->getPredicate());
+        if (auto *Load = dyn_cast<LoadInst>(&I))
+          H = hash_combine(H, Load->isVolatile(), Load->getOrdering(),
+                           Load->getAlign().value());
+        if (auto *Store = dyn_cast<StoreInst>(&I))
+          H = hash_combine(H, Store->isVolatile(), Store->getOrdering(),
+                           Store->getAlign().value());
+      }
+      for (BasicBlock *Succ : successors(&BB))
+        H = hash_combine(H, idFor(Succ));
+      Snaps[idFor(&BB)] = H;
+    }
+    return Snaps;
+  }
+
+  void invalidate(Function &F, const GPUDivergenceAnalysis *DA,
+                  const Snapshot &Before, ArrayRef<uint64_t> Region) {
+    rebuildIDs();
+    auto After = capture(F, DA);
+    DenseSet<uint64_t> Affected(Region.begin(), Region.end());
+    for (const auto &KV : Before) {
+      auto It = After.find(KV.first);
+      if (It == After.end() || It->second != KV.second)
+        Affected.insert(KV.first);
+    }
+    for (auto It = Entries.begin(); It != Entries.end();) {
+      if (llvm::any_of(It->second.RegionIDs, [&](uint64_t ID) {
+            return Affected.count(ID) || !After.count(ID);
+          }))
+        It = Entries.erase(It);
+      else
+        ++It;
+    }
+  }
+};
+
+struct StaticCost {
+  double Instructions = 0.0;
+  double Phis = 0.0;
+  double Dispatch = 0.0;
+  double total() const { return Instructions + Phis + Dispatch; }
+};
+static StaticCost staticCost(const Function &Fn) {
+  const DARMCostModel CM = getDARMCostModel();
+  const DataLayout &DL = Fn.getParent()->getDataLayout();
+  StaticCost Cost;
+  for (const BasicBlock &BB : Fn)
+    for (const Instruction &I : BB) {
+      if (auto *PN = dyn_cast<PHINode>(&I)) {
+        if (PN->getNumIncomingValues() > 1)
+          for (unsigned J = 1; J < PN->getNumIncomingValues(); ++J)
+            Cost.Phis += CM.getSelectCost(PN->getIncomingValue(0),
+                                          PN->getIncomingValue(J), DL);
+      } else if (auto *BI = dyn_cast<BranchInst>(&I)) {
+        if (BI->isConditional())
+          Cost.Dispatch += CM.CostSplit2Way;
+      } else if (auto *SI = dyn_cast<SwitchInst>(&I)) {
+        Cost.Dispatch += SI->getNumCases() * CM.CostSplit2Way;
+      } else if (!I.isTerminator()) {
+        Cost.Instructions += CM.getInstructionWeight(&I, DL);
+      }
+    }
+  return Cost;
+}
+
+static double composeGain(double MeldGain, double OuterCredit,
+                          const TemporaryDispatchPair::Cost &Cost) {
+  return (MeldGain - (OuterCredit + Cost.Selector + Cost.Bridge)) +
+         Cost.Dispatch;
+}
+
+} // namespace
+
 static bool runDispatchGreedy(Function &F, DominatorTree &DT,
                               PostDominatorTree &PDT, LoopInfo &LI,
                               TargetTransformInfo &TTI, AAResults *AA,
                               DDGPassState &PassState) {
-  struct BlockIdentity {
-    WeakTrackingVH Handle;
-    uint64_t ID;
-    BlockIdentity(BasicBlock *BB, uint64_t ID) : Handle(BB), ID(ID) {}
-  };
-  struct CachedPair {
-    bool Feasible = false;
-    double Gain = 0.0;
-    double OuterCredit = 0.0;
-    TemporaryDispatchPair::Cost Cost;
-    SmallVector<uint64_t, 16> RegionIDs;
-  };
-  struct StaticCost {
-    double Instructions = 0.0;
-    double Phis = 0.0;
-    double Dispatch = 0.0;
-    double total() const { return Instructions + Phis + Dispatch; }
-  };
-  auto staticCost = [&](const Function &Fn) {
-    const DARMCostModel CM = getDARMCostModel();
-    const DataLayout &DL = F.getParent()->getDataLayout();
-    StaticCost Cost;
-    for (const BasicBlock &BB : Fn)
-      for (const Instruction &I : BB) {
-        if (auto *PN = dyn_cast<PHINode>(&I)) {
-          if (PN->getNumIncomingValues() > 1)
-            for (unsigned J = 1; J < PN->getNumIncomingValues(); ++J)
-              Cost.Phis += CM.getSelectCost(PN->getIncomingValue(0),
-                                            PN->getIncomingValue(J), DL);
-        } else if (auto *BI = dyn_cast<BranchInst>(&I)) {
-          if (BI->isConditional())
-            Cost.Dispatch += CM.CostSplit2Way;
-        } else if (auto *SI = dyn_cast<SwitchInst>(&I)) {
-          Cost.Dispatch += SI->getNumCases() * CM.CostSplit2Way;
-        } else if (!I.isTerminator()) {
-          Cost.Instructions += CM.getInstructionWeight(&I, DL);
-        }
-      }
-    return Cost;
-  };
   auto instructionCount = [](const Function &Fn) {
     unsigned Count = 0;
     for (const BasicBlock &BB : Fn)
@@ -236,84 +402,8 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
   };
   double AuditErrorSum = 0.0, AuditErrorMax = 0.0;
   unsigned AuditSignFlips = 0, AuditOverestimates = 0;
-  using Key = std::tuple<uint64_t, uint64_t, uint64_t>;
-  std::vector<std::unique_ptr<BlockIdentity>> Identities;
-  DenseMap<BasicBlock *, uint64_t> IDs;
-  uint64_t NextID = 1;
-  auto idFor = [&](BasicBlock *BB) -> uint64_t {
-    auto It = IDs.find(BB);
-    if (It != IDs.end())
-      return It->second;
-    uint64_t ID = NextID++;
-    IDs[BB] = ID;
-    Identities.emplace_back(new BlockIdentity(BB, ID));
-    return ID;
-  };
-  auto rebuildIDs = [&]() {
-    IDs.clear();
-    for (const auto &Record : Identities) {
-      Value *V = Record->Handle;
-      if (auto *BB = dyn_cast_or_null<BasicBlock>(V))
-        IDs[BB] = Record->ID;
-    }
-  };
-  auto collectRegionIDs = [&](BasicBlock *Root, BasicBlock *Join,
-                              SmallVectorImpl<uint64_t> &Out) {
-    Out.clear();
-    for (BasicBlock &B : F)
-      if (DT.dominates(Root, &B) &&
-          (&B == Root || &B == Join ||
-           (Join && PDT.dominates(Join, &B))))
-        Out.push_back(idFor(&B));
-    if (Join)
-      Out.push_back(idFor(Join));
-  };
-  auto captureSnaps = [&](const GPUDivergenceAnalysis *DA) {
-    DenseMap<const Instruction *, unsigned> Positions;
-    for (const BasicBlock &BB : F) {
-      unsigned Index = 0;
-      for (const Instruction &I : BB)
-        Positions[&I] = Index++;
-    }
-    auto operandHash = [&](Value *V) -> hash_code {
-      if (auto *BB = dyn_cast<BasicBlock>(V))
-        return hash_combine(V->getValueID(), idFor(BB));
-      if (auto *I = dyn_cast<Instruction>(V))
-        return hash_combine(V->getValueID(), idFor(I->getParent()),
-                            Positions.lookup(I));
-      if (auto *A = dyn_cast<Argument>(V))
-        return hash_combine(V->getValueID(), A->getArgNo());
-      // LLVM constants are uniqued by their type and value in this context.
-      return hash_value(V);
-    };
-    DenseMap<uint64_t, size_t> Snaps;
-    for (BasicBlock &BB : F) {
-      hash_code H = hash_combine(BB.size(), pred_size(&BB));
-      for (Instruction &I : BB) {
-        H = hash_combine(H, I.getOpcode(), I.getType(), I.getNumOperands(),
-                         I.getRawSubclassOptionalData(),
-                         DA && DA->isDivergent(I));
-        for (Value *V : I.operands())
-          H = hash_combine(H, operandHash(V));
-        if (auto *PN = dyn_cast<PHINode>(&I))
-          for (BasicBlock *Pred : PN->blocks())
-            H = hash_combine(H, idFor(Pred));
-        if (auto *Cmp = dyn_cast<CmpInst>(&I))
-          H = hash_combine(H, Cmp->getPredicate());
-        if (auto *Load = dyn_cast<LoadInst>(&I))
-          H = hash_combine(H, Load->isVolatile(), Load->getOrdering(),
-                           Load->getAlignment());
-        if (auto *Store = dyn_cast<StoreInst>(&I))
-          H = hash_combine(H, Store->isVolatile(), Store->getOrdering(),
-                           Store->getAlignment());
-      }
-      for (BasicBlock *Succ : successors(&BB))
-        H = hash_combine(H, idFor(Succ));
-      Snaps[idFor(&BB)] = H;
-    }
-    return Snaps;
-  };
-  std::map<Key, CachedPair> Cache;
+  GreedyPairCache Cache;
+  using Key = GreedyPairCache::Key;
   std::set<Key> FailedCommits;
   uint64_t CacheHits = 0, CacheMisses = 0;
   unsigned Commits = 0, CommitFailures = 0;
@@ -338,7 +428,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
   };
 
   auto evaluate = [&](const DispatchPoint &DP, unsigned Left, unsigned Right,
-                      DDGPassState &State, CachedPair &Out) -> bool {
+                      DDGPassState &State, PairEvaluation &Out) -> bool {
     double &OutGain = Out.Gain;
     OutGain = 0.0;
     bool Divergent = isDivergent(DP, Left);
@@ -370,114 +460,72 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
         auto Cost = Prepared.getCost(F.getParent()->getDataLayout());
         Out.OuterCredit = OuterCredit;
         Out.Cost = Cost;
-        OutGain -= OuterCredit + Cost.Selector + Cost.Bridge;
-        OutGain += Cost.Dispatch;
-        if (DP.K == DispatchPoint::Switch)
-          OutGain += getDARMCostModel().CostSplit2Way;
+        OutGain = composeGain(MeldGain, OuterCredit, Cost);
       }
     }
     Prepared.rollback();
     return Feasible;
   };
 
-  for (unsigned Iter = 0;; ++Iter) {
-    if (Iter >= MaxCascadeIters)
-      report_fatal_error("CFMelder v7 exceeded MaxCascadeIters on function '" +
-                         F.getName() + "'");
-    ReversePostOrderTraversal<Function *> RPOT(&F);
-    SmallVector<BasicBlock *, 64> RPO;
-    for (BasicBlock *BB : RPOT) {
-      idFor(BB);
-      RPO.push_back(BB);
-    }
-    struct BestPair {
-      BasicBlock *Root = nullptr;
-      BasicBlock *LeftEntry = nullptr;
-      BasicBlock *RightEntry = nullptr;
-      unsigned Left = 0, Right = 0;
-      double Gain = 0.0;
-      Key CacheKey;
-      CachedPair Audit;
-    } Best;
-    bool HasBest = false;
+  struct BestPair {
+    DispatchPoint DP;
+    DispatchPoint::Candidate Candidate;
+    Key CacheKey;
+    PairEvaluation Evaluation;
+  };
+
+  auto findBest = [&]() -> Optional<BestPair> {
+    Optional<BestPair> Best;
+    ReversePostOrderTraversal<Function *> RPO(&F);
     for (BasicBlock *BB : RPO) {
       DispatchPoint DP;
       if (!DispatchPoint::recognizeAt(BB, DT, PDT, DP, DispatchK2Only))
         continue;
-      if (DispatchK2Only && !DP.isLegacyTwoWayMergeLocation(PDT))
-        continue;
       SmallVector<DispatchPoint::Candidate, 16> Candidates;
       DP.candidates(Candidates);
       for (const auto &C : Candidates) {
-        Key K(idFor(BB), idFor(DP.Arms[C.Left].Entry),
-              idFor(DP.Arms[C.Right].Entry));
+        Key K = Cache.keyFor(DP, C.Left, C.Right);
         if (FailedCommits.count(K))
           continue;
-        auto It = Cache.find(K);
-        if (GreedyNoCache || It == Cache.end()) {
+
+        PairEvaluation Local;
+        const PairEvaluation *E = &Local;
+        auto It = Cache.Entries.find(K);
+        if (GreedyNoCache || It == Cache.Entries.end()) {
           ++CacheMisses;
-          CachedPair E;
-          collectRegionIDs(BB, DP.Join, E.RegionIDs);
-          E.Feasible = evaluate(DP, C.Left, C.Right, PassState, E);
-          if (GreedyNoCache)
-            It = Cache.end();
-          else
-            It = Cache.insert({K, std::move(E)}).first;
-          if (GreedyNoCache) {
-            if (!E.Feasible || !getDARMCostModel().isProfitableGain(E.Gain))
-              continue;
-            if (!HasBest || E.Gain > Best.Gain + 1e-9) {
-              Best = {BB, DP.Arms[C.Left].Entry, DP.Arms[C.Right].Entry,
-                      C.Left, C.Right, E.Gain, K, CachedPair{}};
-              Best.Audit = E;
-              HasBest = true;
-            }
-            continue;
+          Local.Feasible = evaluate(DP, C.Left, C.Right, PassState, Local);
+          if (!GreedyNoCache) {
+            auto Region = Cache.regionIDs(F, BB, DP.Join, DT, PDT);
+            E = &Cache.Entries.emplace(K, GreedyPairCache::Entry{Local, Region})
+                     .first->second.Evaluation;
           }
         } else {
           ++CacheHits;
+          E = &It->second.Evaluation;
           if (GreedyVerifyCache) {
             DDGPassState CheckState = PassState;
-            CachedPair Check;
-            bool CheckFeasible =
-                evaluate(DP, C.Left, C.Right, CheckState, Check);
-            if (CheckFeasible != It->second.Feasible ||
-                (CheckFeasible && Check.Gain != It->second.Gain))
+            PairEvaluation Check;
+            Check.Feasible = evaluate(DP, C.Left, C.Right, CheckState, Check);
+            if (Check.Feasible != E->Feasible ||
+                (Check.Feasible && Check.Gain != E->Gain))
               report_fatal_error("CFMelder v7 cache gain mismatch on '" +
                                  F.getName() + "'");
           }
         }
-        const CachedPair &E = It->second;
-        if (!E.Feasible || !getDARMCostModel().isProfitableGain(E.Gain))
-          continue;
-        if (!HasBest || E.Gain > Best.Gain + 1e-9) {
-          Best = {BB, DP.Arms[C.Left].Entry, DP.Arms[C.Right].Entry,
-                  C.Left, C.Right, E.Gain, K, CachedPair{}};
-          Best.Audit = E;
-          HasBest = true;
-        }
+        if (E->Feasible && getDARMCostModel().isProfitableGain(E->Gain) &&
+            (!Best || E->Gain > Best->Evaluation.Gain + 1e-9))
+          Best = BestPair{DP, C, K, *E};
       }
     }
-    if (!HasBest)
-      break;
+    return Best;
+  };
 
-    auto Before = captureSnaps(GPUDA.get());
-    SmallVector<uint64_t, 32> Touched;
-    DispatchPoint DP;
-    if (!DispatchPoint::recognizeAt(Best.Root, DT, PDT, DP,
-                                    DispatchK2Only))
-      report_fatal_error("CFMelder v7 lost selected dispatch point");
-    collectRegionIDs(Best.Root, DP.Join, Touched);
-    StaticCost BeforeCost;
-    if (AuditGain) {
-      ValueToValueMapTy VMap;
-      Function *AuditBefore = CloneFunction(&F, VMap);
-      BeforeCost = staticCost(*AuditBefore);
-      AuditBefore->eraseFromParent();
-    }
-    std::set<uint64_t> Affected(Touched.begin(), Touched.end());
-    BasicBlock *Gate = DP.reusableBranch(Best.Left, Best.Right);
-    bool Divergent = isDivergent(DP, Best.Left);
+  auto commit = [&](const BestPair &Best) {
+    const DispatchPoint &DP = Best.DP;
+    unsigned Left = Best.Candidate.Left, Right = Best.Candidate.Right;
+    const auto &Expected = Best.Evaluation;
+    BasicBlock *Gate = DP.reusableBranch(Left, Right);
+    bool Divergent = isDivergent(DP, Left);
     unsigned BeforeInstCount = AuditGain ? instructionCount(F) : 0;
     unsigned BeforeSwitchTargets =
         AuditGain && DP.K == DispatchPoint::Switch
@@ -486,18 +534,12 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
             : 0;
     TemporaryDispatchPair Prepared(DT, PDT, LI, &PassState);
     if (!Gate) {
-      if (!Prepared.prepare(DP, Best.Left, Best.Right, Divergent)) {
-        if (AuditGain)
-          report_fatal_error("CFMelder v7 selected pair could not prepare");
-        FailedCommits.insert(Best.CacheKey);
-        ++CommitFailures;
-        continue;
-      }
+      if (!Prepared.prepare(DP, Left, Right, Divergent))
+        report_fatal_error("CFMelder v7 selected pair could not prepare");
       Gate = Prepared.getGate();
     }
     if (AuditGain && Prepared.getGate()) {
       const auto Actual = Prepared.getCost(F.getParent()->getDataLayout());
-      const auto &Expected = Best.Audit;
       auto equal = [](double A, double B) { return std::abs(A - B) <= 1e-9; };
       if (instructionCount(F) - BeforeInstCount !=
               Prepared.createdInstructionCount() ||
@@ -507,10 +549,15 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
                BeforeSwitchTargets) ||
           !equal(Actual.Selector, Expected.Cost.Selector) ||
           !equal(Actual.Bridge, Expected.Cost.Bridge) ||
-          !equal(Actual.Dispatch, Expected.Cost.Dispatch) ||
-          Prepared.isMarkedDivergent() !=
-              (Divergent && PassState.FreshDivergentBBs.count(Gate)))
-        report_fatal_error("CFMelder v7 dispatch cost or divergence audit mismatch");
+          !equal(Actual.Dispatch, Expected.Cost.Dispatch))
+        report_fatal_error("CFMelder v7 dispatch cost audit mismatch");
+    }
+    if (AuditGain && Prepared.getGate() && TTI.hasBranchDivergence() &&
+        !ForceMerging) {
+      GPUDivergenceAnalysis PreparedDA(F, DT, PDT, LI, TTI);
+      if (PreparedDA.isDivergent(*Gate->getTerminator()) != Divergent)
+        report_fatal_error("CFMelder v7 prepared gate divergence mismatch on '" +
+                           F.getName() + "'");
     }
     bool Applied = false;
     {
@@ -527,14 +574,11 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
           double RecomputedGain = MeldGain;
           if (Prepared.getGate()) {
             auto C = Prepared.getCost(F.getParent()->getDataLayout());
-            RecomputedGain -= OuterCredit + C.Selector + C.Bridge;
-            RecomputedGain += C.Dispatch;
-            if (DP.K == DispatchPoint::Switch)
-              RecomputedGain += getDARMCostModel().CostSplit2Way;
-            if (std::abs(OuterCredit - Best.Audit.OuterCredit) > 1e-9)
+            RecomputedGain = composeGain(MeldGain, OuterCredit, C);
+            if (std::abs(OuterCredit - Expected.OuterCredit) > 1e-9)
               report_fatal_error("CFMelder v7 outer branch credit audit mismatch");
           }
-          if (std::abs(RecomputedGain - Best.Gain) > 1e-9)
+          if (std::abs(RecomputedGain - Expected.Gain) > 1e-9)
             report_fatal_error("CFMelder v7 evaluated and committed gains differ");
         }
         Applied = RM.merge(0);
@@ -550,11 +594,35 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
       if (verifyFunction(F, &errs()))
         report_fatal_error("CFMelder v7 invalid IR after failed merge");
 #endif
-      FailedCommits.insert(Best.CacheKey);
+      return false;
+    }
+    Prepared.releaseAfterCommit();
+    return true;
+  };
+
+  for (unsigned Iter = 0;; ++Iter) {
+    if (Iter >= MaxCascadeIters)
+      report_fatal_error("CFMelder v7 exceeded MaxCascadeIters on function '" +
+                         F.getName() + "'");
+    auto Best = findBest();
+    if (!Best)
+      break;
+
+    const DispatchPoint &DP = Best->DP;
+    const auto &Expected = Best->Evaluation;
+    auto Before = GreedyNoCache ? GreedyPairCache::Snapshot()
+                                : Cache.capture(F, GPUDA.get());
+    SmallVector<uint64_t, 16> Touched;
+    if (!GreedyNoCache)
+      Touched = Cache.regionIDs(F, DP.DispatchBlocks.front(), DP.Join, DT, PDT);
+    StaticCost BeforeCost;
+    if (AuditGain)
+      BeforeCost = staticCost(F);
+    if (!commit(*Best)) {
+      FailedCommits.insert(Best->CacheKey);
       ++CommitFailures;
       continue;
     }
-    Prepared.releaseAfterCommit();
     ++Commits;
     Changed = true;
     FailedCommits.clear();
@@ -569,38 +637,20 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     if (AuditGain) {
       StaticCost AfterCost = staticCost(F);
       double Actual = BeforeCost.total() - AfterCost.total();
-      double Error = Best.Gain - Actual;
+      double Error = Expected.Gain - Actual;
       AuditErrorSum += Error;
       AuditErrorMax = std::max(AuditErrorMax, std::abs(Error));
       AuditSignFlips += Actual <= 0.0;
       AuditOverestimates += Error > 1e-9;
-      errs() << "AUDIT_GAIN fn=" << F.getName() << " estimate=" << Best.Gain
+      errs() << "AUDIT_GAIN fn=" << F.getName() << " estimate=" << Expected.Gain
              << " actual=" << Actual << " error=" << Error
              << " delta_insts=" << BeforeCost.Instructions - AfterCost.Instructions
              << " delta_phis=" << BeforeCost.Phis - AfterCost.Phis
              << " delta_dispatch=" << BeforeCost.Dispatch - AfterCost.Dispatch
              << "\n";
     }
-    rebuildIDs();
-    auto After = captureSnaps(GPUDA.get());
-    for (const auto &KV : Before) {
-      auto It = After.find(KV.first);
-      if (It == After.end() || It->second != KV.second)
-        Affected.insert(KV.first);
-    }
-    for (auto It = Cache.begin(); It != Cache.end();) {
-      bool Invalid = false;
-      for (uint64_t ID : It->second.RegionIDs)
-        if (Affected.count(ID) || !After.count(ID)) {
-          Invalid = true;
-          break;
-        }
-      if (Invalid) {
-        It = Cache.erase(It);
-      } else {
-        ++It;
-      }
-    }
+    if (!GreedyNoCache)
+      Cache.invalidate(F, GPUDA.get(), Before, Touched);
   }
   if (AuditCascadeIters || AuditGain)
     errs() << "AUDIT_CASCADE fn=" << F.getName()
@@ -620,6 +670,13 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                     LoopInfo &LI, TargetTransformInfo &TTI,
                     AAResults *AA = nullptr) {
 
+  if (ReportStaticCost) {
+    if (!F.isDeclaration())
+      errs() << "DARM_STATIC_COST fn=" << F.getName()
+             << " cost=" << format("%.17g", staticCost(F).total()) << "\n";
+    return false;
+  }
+
   // if the target does not has branch divergence, just exit
   if (!TTI.hasBranchDivergence() && !ForceMerging)
     return false;
@@ -629,7 +686,7 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     return runAnalysisOnly(F, DT, PDT, LI, TTI);
   }
 
-  bool Changed = false, LocalChange = false;
+  bool Changed = false;
   if (EnablePreCanonicalize) {
     if (canonicalizeBeforeCFMelder(F)) {
       Changed = true;
@@ -680,427 +737,9 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
   }
 
-  // The legacy driver remains below until commit C removes its dead code.
   Changed |= runDispatchGreedy(F, DT, PDT, LI, TTI, AA, PassState);
   if (Changed)
     Utils::canonicalizePHIIncomingOrder(F);
-  return Changed;
-
-  // Fixed-point greedy driver with structural invalidation caching.
-  enum class GreedyCandKind {
-    TwoWay,
-    OpaqueTail,
-    GreedyFallback,
-    IntervalGroup,
-  };
-
-  struct GreedyCandidate {
-    BasicBlock *BB = nullptr;
-    BasicBlock *ExitBB = nullptr;
-    GreedyCandKind Kind = GreedyCandKind::TwoWay;
-    double Gain = 0.0;
-    SmallVector<IntervalGroupSpec, 8> Groups;
-    SmallVector<std::pair<unsigned, unsigned>, 16> GreedyReplayPairs;
-  };
-
-  struct BBSnap {
-    size_t InstCount = 0;
-    unsigned PredCount = 0;
-    SmallVector<BasicBlock *, 4> Succs;
-    bool Divergent = true;
-    bool operator==(const BBSnap &O) const {
-      return InstCount == O.InstCount && PredCount == O.PredCount &&
-             Divergent == O.Divergent && Succs == O.Succs;
-    }
-    bool operator!=(const BBSnap &O) const { return !(*this == O); }
-  };
-
-  struct CachedEval {
-    bool Profitable = false;
-    GreedyCandidate Cand;
-    BasicBlock *ExitBB = nullptr;
-    uint64_t Version = 0;
-    SmallVector<BasicBlock *, 16> RegionBlocks;
-  };
-
-  auto captureSnaps = [&](const GPUDivergenceAnalysis *CurGPUDA) {
-    DenseMap<BasicBlock *, BBSnap> Snaps;
-    for (BasicBlock &B : F) {
-      BBSnap S;
-      S.InstCount = B.size();
-      S.PredCount = pred_size(&B);
-      for (BasicBlock *Succ : successors(&B))
-        S.Succs.push_back(Succ);
-      S.Divergent = CurGPUDA ? CurGPUDA->isDivergent(*B.getTerminator()) : true;
-      Snaps[&B] = std::move(S);
-    }
-    return Snaps;
-  };
-
-  auto computeExitBB = [&](BasicBlock *BB,
-                           const GPUDivergenceAnalysis *CurGPUDA,
-                           bool &OutIsMW) -> BasicBlock * {
-    BasicBlock *MWExit = nullptr;
-    OutIsMW = MultiWayMelder::hasCandidateAt(BB, DT, PDT, LI, CurGPUDA,
-                                             ForceMerging, MWExit);
-    auto *PNode = PDT.getNode(BB);
-    BasicBlock *IDomExit =
-        (PNode && PNode->getIDom()) ? PNode->getIDom()->getBlock() : nullptr;
-    return (OutIsMW && MWExit && PDT.dominates(MWExit, BB)) ? MWExit : IDomExit;
-  };
-
-  auto collectRegionBlocks = [&](BasicBlock *EntryBB, BasicBlock *ExitBB,
-                                 SmallVectorImpl<BasicBlock *> &Out) {
-    Out.clear();
-    for (BasicBlock &B : F) {
-      if (!DT.dominates(EntryBB, &B))
-        continue;
-      if (ExitBB && (&B == ExitBB || !PDT.dominates(ExitBB, &B)))
-        continue;
-      Out.push_back(&B);
-    }
-  };
-
-  auto evaluateAt = [&](BasicBlock *BB, BasicBlock *ExitBB, bool IsMWValid,
-                        const GPUDivergenceAnalysis *CurGPUDA,
-                        GreedyCandidate &BestAtBB) -> bool {
-    bool Found = false;
-    BestAtBB = GreedyCandidate();
-    BestAtBB.BB = BB;
-    BestAtBB.ExitBB = ExitBB;
-
-    auto consider = [&](GreedyCandidate &&C) {
-      if (!ForceMerging && C.Gain <= 1e-9)
-        return;
-      if (!Found || C.Gain > BestAtBB.Gain + 1e-9 ||
-          (std::abs(C.Gain - BestAtBB.Gain) <= 1e-9 &&
-           static_cast<int>(C.Kind) > static_cast<int>(BestAtBB.Kind))) {
-        BestAtBB = std::move(C);
-        Found = true;
-      }
-    };
-
-    if (IsMWValid) {
-      MultiWayPattern Pat;
-      if (MultiWayMelder::recognizePatternAt(BB, DT, PDT, LI, CurGPUDA,
-                                             ForceMerging, Pat,
-                                             /*AllowOverMaxArms=*/true)) {
-        if (Pat.ExceededMaxArms) {
-          double G = 0.0;
-          SmallVector<std::pair<unsigned, unsigned>, 16> Replay;
-          if (MultiWayMelder::evaluateGreedyFallbackAt(
-                  BB, DT, PDT, LI, TTI, CurGPUDA, AA, ForceMerging, G, &Replay,
-                  F.getName(), &PassState)) {
-            GreedyCandidate C;
-            C.BB = BB;
-            C.ExitBB = ExitBB;
-            C.Kind = GreedyCandKind::GreedyFallback;
-            C.Gain = G;
-            C.GreedyReplayPairs = std::move(Replay);
-            consider(std::move(C));
-          }
-        } else {
-          double G = 0.0;
-          SmallVector<IntervalGroupSpec, 8> Groups;
-          if (MultiWayMelder::evaluateIntervalGroupingAt(
-                  F, BB, DT, PDT, LI, TTI, CurGPUDA, AA, ForceMerging, G,
-                  Groups, &PassState)) {
-            GreedyCandidate C;
-            C.BB = BB;
-            C.ExitBB = ExitBB;
-            C.Kind = GreedyCandKind::IntervalGroup;
-            C.Gain = G;
-            C.Groups = std::move(Groups);
-            consider(std::move(C));
-          }
-        }
-      }
-
-      double OTGain = 0.0;
-      if (MultiWayMelder::evaluateOpaqueTailAt(BB, DT, LI, TTI, CurGPUDA, AA,
-                                               ForceMerging, OTGain,
-                                               F.getName(), &PassState)) {
-        GreedyCandidate C;
-        C.BB = BB;
-        C.ExitBB = ExitBB;
-        C.Kind = GreedyCandKind::OpaqueTail;
-        C.Gain = OTGain;
-        consider(std::move(C));
-      }
-    }
-
-    if (Utils::isValidMergeLocation(*BB, PDT)) {
-      if (!SkipUniformBranchInDDG || !CurGPUDA || ForceMerging ||
-          CurGPUDA->isDivergent(*BB->getTerminator())) {
-        RegionAnalyzer RA(BB, DT, PDT);
-        RA.computeRegionMatch();
-        if (RA.hasAnyProfitableMatch()) {
-          RegionMelder RM(RA, &TTI, CurGPUDA, AA, &LI, &PassState);
-          RM.setSandboxDryRun(true, F.getName());
-          double G = 0.0;
-          if (RM.evaluateMergeGain(0, G) && (ForceMerging || G > 1e-9)) {
-            GreedyCandidate C;
-            C.BB = BB;
-            C.ExitBB = ExitBB;
-            C.Kind = GreedyCandKind::TwoWay;
-            C.Gain = G;
-            consider(std::move(C));
-          }
-        }
-      }
-    }
-
-    return Found;
-  };
-
-  auto applyCandidate = [&](const GreedyCandidate &C,
-                            const GPUDivergenceAnalysis *CurGPUDA) -> bool {
-    bool Applied = false;
-    switch (C.Kind) {
-    case GreedyCandKind::IntervalGroup: {
-      MultiWayPattern Pat;
-      if (MultiWayMelder::recognizePatternAt(C.BB, DT, PDT, LI, CurGPUDA,
-                                             ForceMerging, Pat,
-                                             /*AllowOverMaxArms=*/false)) {
-        Applied = MultiWayMelder::applyIntervalGrouping(
-            Pat, C.Groups, DT, PDT, LI, TTI, CurGPUDA, AA, ForceMerging,
-            /*IsSandbox=*/false, F.getName(), &PassState);
-      }
-      break;
-    }
-    case GreedyCandKind::GreedyFallback:
-      Applied = MultiWayMelder::applyGreedyFallbackAt(
-          C.BB, DT, PDT, LI, TTI, CurGPUDA, AA, ForceMerging,
-          &C.GreedyReplayPairs, /*IsSandbox=*/false, F.getName(), &PassState);
-      break;
-    case GreedyCandKind::OpaqueTail:
-      Applied = MultiWayMelder::applyOpaqueTailAt(
-          C.BB, DT, PDT, LI, TTI, CurGPUDA, AA, ForceMerging,
-          /*IsSandbox=*/false, F.getName(), &PassState);
-      break;
-    case GreedyCandKind::TwoWay: {
-      if (Utils::isValidMergeLocation(*C.BB, PDT)) {
-        RegionAnalyzer RA(C.BB, DT, PDT);
-        RA.computeRegionMatch();
-        if (RA.hasAnyProfitableMatch()) {
-          RegionMelder RM(RA, &TTI, CurGPUDA, AA, &LI, &PassState);
-          Applied = RM.merge(0);
-        }
-      }
-      break;
-    }
-    }
-    if (Applied) {
-      if (!NoSimplifyCFGAfterMelding)
-        Utils::simplifyFunction(F, TTI);
-      DT.recalculate(F);
-      PDT.recalculate(F);
-      LI.releaseMemory();
-      LI.analyze(DT);
-    }
-    return Applied;
-  };
-
-  SmallPtrSet<BasicBlock *, 16> RejectedBBs;
-  DenseMap<BasicBlock *, CachedEval> CandCache;
-  uint64_t IRVersion = 1;
-  uint64_t CacheHits = 0;
-  uint64_t CacheMisses = 0;
-  unsigned Commits = 0;
-
-  const unsigned InitialBBCount = static_cast<unsigned>(F.size());
-  const unsigned MaxCascadeIters = std::max(256u, 4u * InitialBBCount);
-  unsigned CascadeIters = 0;
-
-  std::unique_ptr<GPUDivergenceAnalysis> GPUDA;
-  if (TTI.hasBranchDivergence())
-    GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
-
-  do {
-    if (CascadeIters >= MaxCascadeIters) {
-      report_fatal_error(
-          "CFMelder fixed-point greedy loop exceeded MaxCascadeIters (" +
-          Twine(MaxCascadeIters) + ") on function '" + F.getName() + "'");
-    }
-    ++CascadeIters;
-    LocalChange = false;
-
-    // Assign deterministic RPO indices for tie-breaking equal gains.
-    ReversePostOrderTraversal<Function *> RPOT(&F);
-    DenseMap<BasicBlock *, unsigned> RPOIndex;
-    SmallVector<BasicBlock *, 64> RPOOrder;
-    for (BasicBlock *BB : RPOT) {
-      RPOIndex[BB] = static_cast<unsigned>(RPOOrder.size());
-      RPOOrder.push_back(BB);
-    }
-
-    bool HasBest = false;
-    GreedyCandidate BestCand;
-    unsigned BestRPO = std::numeric_limits<unsigned>::max();
-
-    for (BasicBlock *BB : RPOOrder) {
-      if (RejectedBBs.count(BB))
-        continue;
-
-      bool IsRMValid = Utils::isValidMergeLocation(*BB, PDT);
-      bool IsMWValid = false;
-      BasicBlock *ExitBB = computeExitBB(BB, GPUDA.get(), IsMWValid);
-      if (!IsRMValid && !IsMWValid)
-        continue;
-      if (!IsMWValid && SkipUniformBranchInDDG && GPUDA && !ForceMerging &&
-          !GPUDA->isDivergent(*BB->getTerminator())) {
-        RejectedBBs.insert(BB);
-        continue;
-      }
-
-      auto It = CandCache.find(BB);
-      if (It != CandCache.end()) {
-        ++CacheHits;
-      } else {
-        ++CacheMisses;
-        CachedEval Entry;
-        Entry.ExitBB = ExitBB;
-        Entry.Version = IRVersion;
-        collectRegionBlocks(BB, ExitBB, Entry.RegionBlocks);
-        Entry.Profitable =
-            evaluateAt(BB, ExitBB, IsMWValid, GPUDA.get(), Entry.Cand);
-        It = CandCache.insert({BB, std::move(Entry)}).first;
-      }
-
-      if (!It->second.Profitable)
-        continue;
-
-      const GreedyCandidate &C = It->second.Cand;
-      unsigned CurRPO = RPOIndex[BB];
-      if (!HasBest || C.Gain > BestCand.Gain + 1e-9 ||
-          (std::abs(C.Gain - BestCand.Gain) <= 1e-9 && CurRPO < BestRPO)) {
-        HasBest = true;
-        BestCand = C;
-        BestRPO = CurRPO;
-      }
-    }
-
-    if (!HasBest)
-      break;
-
-    // Snapshot pre-commit CFG/instructions and identify modified region +
-    // ancestor candidates so untouched candidates stay cached.
-    auto PreSnaps = captureSnaps(GPUDA.get());
-    SmallPtrSet<BasicBlock *, 32> PreModifiedRegion;
-    {
-      SmallVector<BasicBlock *, 16> RegBBs;
-      collectRegionBlocks(BestCand.BB, BestCand.ExitBB, RegBBs);
-      for (BasicBlock *B : RegBBs)
-        PreModifiedRegion.insert(B);
-      PreModifiedRegion.insert(BestCand.BB);
-      if (BestCand.ExitBB)
-        PreModifiedRegion.insert(BestCand.ExitBB);
-    }
-
-    SmallPtrSet<BasicBlock *, 32> InvalidateSet;
-    InvalidateSet.insert(BestCand.BB);
-    for (const auto &KV : CandCache) {
-      BasicBlock *CandBB = KV.first;
-      const CachedEval &E = KV.second;
-      if (PreModifiedRegion.count(CandBB) ||
-          (E.ExitBB && PreModifiedRegion.count(E.ExitBB)) ||
-          DT.dominates(CandBB, BestCand.BB)) {
-        InvalidateSet.insert(CandBB);
-        continue;
-      }
-      for (BasicBlock *RB : E.RegionBlocks) {
-        if (PreModifiedRegion.count(RB)) {
-          InvalidateSet.insert(CandBB);
-          break;
-        }
-      }
-    }
-
-    if (applyCandidate(BestCand, GPUDA.get())) {
-      LocalChange = true;
-      Changed = true;
-      ++Commits;
-      ++IRVersion;
-      if (ForceMerging)
-        RejectedBBs.insert(BestCand.BB);
-
-      if (TTI.hasBranchDivergence())
-        GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
-
-      auto PostSnaps = captureSnaps(GPUDA.get());
-      SmallPtrSet<BasicBlock *, 32> LiveBBs;
-      SmallPtrSet<BasicBlock *, 32> ChangedBBs;
-      for (BasicBlock &B : F) {
-        LiveBBs.insert(&B);
-        auto ItPre = PreSnaps.find(&B);
-        if (ItPre == PreSnaps.end() || ItPre->second != PostSnaps[&B])
-          ChangedBBs.insert(&B);
-      }
-
-      // Drop invalidated, erased, or CFG-modified entries from CandCache.
-      SmallVector<BasicBlock *, 32> ToErase;
-      for (const auto &KV : CandCache) {
-        BasicBlock *CandBB = KV.first;
-        const CachedEval &E = KV.second;
-        if (!LiveBBs.count(CandBB) || InvalidateSet.count(CandBB) ||
-            ChangedBBs.count(CandBB)) {
-          ToErase.push_back(CandBB);
-          continue;
-        }
-        bool CurMW = false;
-        BasicBlock *CurExit = computeExitBB(CandBB, GPUDA.get(), CurMW);
-        if (CurExit != E.ExitBB || (E.ExitBB && !LiveBBs.count(E.ExitBB))) {
-          ToErase.push_back(CandBB);
-          continue;
-        }
-        for (BasicBlock *RB : E.RegionBlocks) {
-          if (!LiveBBs.count(RB) || ChangedBBs.count(RB)) {
-            ToErase.push_back(CandBB);
-            break;
-          }
-        }
-      }
-      for (BasicBlock *BB : ToErase)
-        CandCache.erase(BB);
-
-      // Re-allow previously rejected blocks if their CFG changed.
-      SmallVector<BasicBlock *, 16> Unreject;
-      for (BasicBlock *RBB : RejectedBBs) {
-        if (!LiveBBs.count(RBB) || ChangedBBs.count(RBB))
-          Unreject.push_back(RBB);
-      }
-      for (BasicBlock *RBB : Unreject)
-        RejectedBBs.erase(RBB);
-    } else {
-      RejectedBBs.insert(BestCand.BB);
-      CandCache.erase(BestCand.BB);
-      LocalChange = true; // Continue evaluating remaining candidates.
-    }
-  } while (LocalChange);
-
-  if (AuditCascadeIters) {
-    uint64_t TotalLookups = CacheHits + CacheMisses;
-    double HitRate = TotalLookups > 0
-                         ? (100.0 * static_cast<double>(CacheHits) /
-                            static_cast<double>(TotalLookups))
-                         : 0.0;
-    errs() << "AUDIT_CASCADE fn=" << F.getName()
-           << " init_bbs=" << InitialBBCount
-           << " iters=" << CascadeIters
-           << " commits=" << Commits
-           << " cache_hits=" << CacheHits
-           << " cache_misses=" << CacheMisses
-           << " hit_rate=" << format("%.2f", HitRate)
-           << " cap=" << MaxCascadeIters
-           << " hit_cap=0\n";
-  }
-
-  // Canonicalize PHI incoming-block order deterministically by Function BB
-  // list order so repeated runs produce byte-identical IR (eliminating LLVM
-  // pointer-hash ordering in RegionReplicator/RegionMelder PHI updates).
-  if (Changed)
-    Utils::canonicalizePHIIncomingOrder(F);
-
   return Changed;
 }
 

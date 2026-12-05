@@ -307,13 +307,6 @@ void DispatchPoint::candidates(SmallVectorImpl<Candidate> &Out) const {
   }
 }
 
-bool DispatchPoint::isLegacyTwoWayMergeLocation(
-    PostDominatorTree &PDT) const {
-  return K == Chain && Arms.size() == 2 && DispatchBlocks.size() == 1 &&
-         Arms[0].Entry != Join && Arms[1].Entry != Join &&
-         Utils::isValidMergeLocation(*DispatchBlocks[0], PDT);
-}
-
 BasicBlock *DispatchPoint::reusableBranch(unsigned Left,
                                            unsigned Right) const {
   if (Left >= Arms.size() || Right >= Arms.size() || Left == Right ||
@@ -676,12 +669,12 @@ TemporaryDispatchPair::getCost(const DataLayout &DL) const {
       continue;
     auto *BI = dyn_cast<BranchInst>(E.From->getTerminator());
     if (BI && BI->isConditional() && BI->getSuccessor(0) == Gate &&
-        BI->getSuccessor(1) == Gate) {
+        BI->getSuccessor(1) == Gate)
       C.Dispatch += CM.CostSplit2Way;
-      if (auto *Condition = dyn_cast<Instruction>(BI->getCondition()))
-        if (Condition->hasOneUse())
-          C.Dispatch += CM.getInstructionWeight(Condition, DL);
-    }
+    // As in v6, each distinct switch arm counts as one dispatch branch.
+    // Redirecting the pair to Gate replaces two targets with one.
+    if (isa<SwitchInst>(E.From->getTerminator()))
+      C.Dispatch += CM.CostSplit2Way;
   }
   return C;
 }
