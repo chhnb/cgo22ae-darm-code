@@ -2,7 +2,13 @@
 ; CHECK: = select i1
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @test_opaque_tail_elseif(
-; CHECK: b2b.shared:
+; CHECK: br i1 %c0, label %[[GATE:[a-zA-Z0-9._]+]], label %b1
+; CHECK: b1:
+; CHECK: br label %[[GATE]]
+; CHECK: [[GATE]]:
+; CHECK: %[[TAKE:[0-9]+]] = phi i1 [ true, %b0 ], [ %c1, %b1 ]
+; CHECK: = phi i1 [ true, %b0 ], [ false, %b1 ]
+; CHECK: br i1 %[[TAKE]], label %merged.bb, label %tail.loop
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @test_b2r_cyclic_reject(
 ; Cyclic B2R must be rejected (0 selects).

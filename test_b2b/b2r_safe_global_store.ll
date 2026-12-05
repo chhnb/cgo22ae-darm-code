@@ -1,8 +1,23 @@
-; Adjacent two-way melding keeps the side store guarded.
+; K2-CHECK: *
+; UNIFIED-LABEL: define amdgpu_kernel void @test_b2r_safe_global_store(
+; UNIFIED: br i1 %outer_cond, label %[[SHARED:b2b.shared]], label %right.entry
+; UNIFIED: right.entry:
+; UNIFIED: %[[SIDE:[a-zA-Z0-9._]+]] = getelementptr {{.*}} %side_out,
+; UNIFIED-NEXT: store float 3.500000e+00, float addrspace(1)* %[[SIDE]]
+; UNIFIED: br i1 %cR, label %[[SHARED]], label %merge
+; UNIFIED: [[SHARED]]:
+; UNIFIED-NOT: %side_out
+; UNIFIED-NOT: rr.redun.load
+; UNIFIED: store float
+; UNIFIED: ret void
+; B2R merge guards global store via predication.split without unsafe speculation.
 ; CHECK-LABEL: define amdgpu_kernel void @test_b2r_safe_global_store(
-; CHECK: b2b.shared:
-; CHECK: = select i1
+; CHECK: predication.split:
 ; CHECK: store float
+; CHECK: predication.tail:
+; CHECK: = select i1
+; CHECK: merged.bb4:
+; CHECK: = select i1
 ; CHECK: ret void
 ; Test 10 (P1): Safe B2R Global Store Guard.
 ; Left is a single BB matching right.inner (heavy global loads + fma + store).

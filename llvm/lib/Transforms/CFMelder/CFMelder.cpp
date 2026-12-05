@@ -17,6 +17,7 @@
 #include "DispatchPoint.h"
 #include "MultiWayMelder.h"
 #include "RegionMelder.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Statistic.h"
@@ -39,6 +40,7 @@
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ValueHandle.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
@@ -185,15 +187,6 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     uint64_t ID;
     BlockIdentity(BasicBlock *BB, uint64_t ID) : Handle(BB), ID(ID) {}
   };
-  struct BlockSnap {
-    unsigned Insts = 0;
-    unsigned Preds = 0;
-    SmallVector<uint64_t, 4> Succs;
-    bool operator==(const BlockSnap &O) const {
-      return Insts == O.Insts && Preds == O.Preds && Succs == O.Succs;
-    }
-    bool operator!=(const BlockSnap &O) const { return !(*this == O); }
-  };
   struct CachedPair {
     bool Feasible = false;
     double Gain = 0.0;
@@ -243,7 +236,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
   };
   double AuditErrorSum = 0.0, AuditErrorMax = 0.0;
   unsigned AuditSignFlips = 0, AuditOverestimates = 0;
-  using Key = std::tuple<uint64_t, uint64_t, uint64_t, uint64_t>;
+  using Key = std::tuple<uint64_t, uint64_t, uint64_t>;
   std::vector<std::unique_ptr<BlockIdentity>> Identities;
   DenseMap<BasicBlock *, uint64_t> IDs;
   uint64_t NextID = 1;
@@ -275,20 +268,52 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     if (Join)
       Out.push_back(idFor(Join));
   };
-  auto captureSnaps = [&]() {
-    DenseMap<uint64_t, BlockSnap> Snaps;
-    for (BasicBlock &B : F) {
-      BlockSnap S;
-      S.Insts = B.size();
-      S.Preds = pred_size(&B);
-      for (BasicBlock *Succ : successors(&B))
-        S.Succs.push_back(idFor(Succ));
-      Snaps[idFor(&B)] = std::move(S);
+  auto captureSnaps = [&](const GPUDivergenceAnalysis *DA) {
+    DenseMap<const Instruction *, unsigned> Positions;
+    for (const BasicBlock &BB : F) {
+      unsigned Index = 0;
+      for (const Instruction &I : BB)
+        Positions[&I] = Index++;
+    }
+    auto operandHash = [&](Value *V) -> hash_code {
+      if (auto *BB = dyn_cast<BasicBlock>(V))
+        return hash_combine(V->getValueID(), idFor(BB));
+      if (auto *I = dyn_cast<Instruction>(V))
+        return hash_combine(V->getValueID(), idFor(I->getParent()),
+                            Positions.lookup(I));
+      if (auto *A = dyn_cast<Argument>(V))
+        return hash_combine(V->getValueID(), A->getArgNo());
+      // LLVM constants are uniqued by their type and value in this context.
+      return hash_value(V);
+    };
+    DenseMap<uint64_t, size_t> Snaps;
+    for (BasicBlock &BB : F) {
+      hash_code H = hash_combine(BB.size(), pred_size(&BB));
+      for (Instruction &I : BB) {
+        H = hash_combine(H, I.getOpcode(), I.getType(), I.getNumOperands(),
+                         I.getRawSubclassOptionalData(),
+                         DA && DA->isDivergent(I));
+        for (Value *V : I.operands())
+          H = hash_combine(H, operandHash(V));
+        if (auto *PN = dyn_cast<PHINode>(&I))
+          for (BasicBlock *Pred : PN->blocks())
+            H = hash_combine(H, idFor(Pred));
+        if (auto *Cmp = dyn_cast<CmpInst>(&I))
+          H = hash_combine(H, Cmp->getPredicate());
+        if (auto *Load = dyn_cast<LoadInst>(&I))
+          H = hash_combine(H, Load->isVolatile(), Load->getOrdering(),
+                           Load->getAlignment());
+        if (auto *Store = dyn_cast<StoreInst>(&I))
+          H = hash_combine(H, Store->isVolatile(), Store->getOrdering(),
+                           Store->getAlignment());
+      }
+      for (BasicBlock *Succ : successors(&BB))
+        H = hash_combine(H, idFor(Succ));
+      Snaps[idFor(&BB)] = H;
     }
     return Snaps;
   };
   std::map<Key, CachedPair> Cache;
-  DenseMap<uint64_t, uint64_t> RootVersion;
   std::set<Key> FailedCommits;
   uint64_t CacheHits = 0, CacheMisses = 0;
   unsigned Commits = 0, CommitFailures = 0;
@@ -300,7 +325,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
 
   auto isDivergent = [&](const DispatchPoint &DP,
-                         unsigned Right) -> bool {
+                         unsigned Left) -> bool {
     if (ForceMerging || !GPUDA)
       return true;
     if (DispatchK2Only)
@@ -308,23 +333,19 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     if (DP.K == DispatchPoint::Switch)
       return GPUDA->isDivergent(*cast<SwitchInst>(
           DP.DispatchBlocks[0]->getTerminator())->getCondition());
-    unsigned Last = std::min<unsigned>(Right, DP.DispatchBlocks.size() - 1);
-    for (unsigned I = 0; I <= Last; ++I)
-      if (GPUDA->isDivergent(*cast<BranchInst>(
-              DP.DispatchBlocks[I]->getTerminator())->getCondition()))
-        return true;
-    return false;
+    return DP.hasDivergentChainPrefix(
+        Left, [&](const Value &V) { return GPUDA->isDivergent(V); });
   };
 
   auto evaluate = [&](const DispatchPoint &DP, unsigned Left, unsigned Right,
                       DDGPassState &State, CachedPair &Out) -> bool {
     double &OutGain = Out.Gain;
     OutGain = 0.0;
-    bool Divergent = isDivergent(DP, Right);
+    bool Divergent = isDivergent(DP, Left);
     if (SkipUniformBranchInDDG && !Divergent)
       return false;
     BasicBlock *Gate = DP.reusableBranch(Left, Right);
-    TemporaryDispatchPair Prepared(DT, PDT, &State);
+    TemporaryDispatchPair Prepared(DT, PDT, LI, &State);
     if (!Gate) {
       if (!Prepared.prepare(DP, Left, Right, Divergent))
         return false;
@@ -389,7 +410,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
       DP.candidates(Candidates);
       for (const auto &C : Candidates) {
         Key K(idFor(BB), idFor(DP.Arms[C.Left].Entry),
-              idFor(DP.Arms[C.Right].Entry), RootVersion[idFor(BB)]);
+              idFor(DP.Arms[C.Right].Entry));
         if (FailedCommits.count(K))
           continue;
         auto It = Cache.find(K);
@@ -440,7 +461,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     if (!HasBest)
       break;
 
-    auto Before = captureSnaps();
+    auto Before = captureSnaps(GPUDA.get());
     SmallVector<uint64_t, 32> Touched;
     DispatchPoint DP;
     if (!DispatchPoint::recognizeAt(Best.Root, DT, PDT, DP,
@@ -456,14 +477,14 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     }
     std::set<uint64_t> Affected(Touched.begin(), Touched.end());
     BasicBlock *Gate = DP.reusableBranch(Best.Left, Best.Right);
-    bool Divergent = isDivergent(DP, Best.Right);
+    bool Divergent = isDivergent(DP, Best.Left);
     unsigned BeforeInstCount = AuditGain ? instructionCount(F) : 0;
     unsigned BeforeSwitchTargets =
         AuditGain && DP.K == DispatchPoint::Switch
             ? switchTargetCount(*cast<SwitchInst>(
                   DP.DispatchBlocks[0]->getTerminator()))
             : 0;
-    TemporaryDispatchPair Prepared(DT, PDT, &PassState);
+    TemporaryDispatchPair Prepared(DT, PDT, LI, &PassState);
     if (!Gate) {
       if (!Prepared.prepare(DP, Best.Left, Best.Right, Divergent)) {
         if (AuditGain)
@@ -520,9 +541,15 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
       }
     }
     if (!Applied) {
-      Prepared.rollback();
+#ifndef NDEBUG
+      report_fatal_error("CFMelder v7 selected pair failed to commit");
+#else
       if (AuditGain)
         report_fatal_error("CFMelder v7 selected pair failed to commit");
+      Prepared.rollback();
+      if (verifyFunction(F, &errs()))
+        report_fatal_error("CFMelder v7 invalid IR after failed merge");
+#endif
       FailedCommits.insert(Best.CacheKey);
       ++CommitFailures;
       continue;
@@ -555,7 +582,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
              << "\n";
     }
     rebuildIDs();
-    auto After = captureSnaps();
+    auto After = captureSnaps(GPUDA.get());
     for (const auto &KV : Before) {
       auto It = After.find(KV.first);
       if (It == After.end() || It->second != KV.second)
@@ -569,7 +596,6 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
           break;
         }
       if (Invalid) {
-        ++RootVersion[std::get<0>(It->first)];
         It = Cache.erase(It);
       } else {
         ++It;

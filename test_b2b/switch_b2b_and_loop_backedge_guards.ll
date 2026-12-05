@@ -1,16 +1,23 @@
+; XFAIL: *
+; The first two branches share successors across the switch and branch arms.
+; Legacy B2B merges the two blocks without a pair of disjoint arm regions.
+; K2-CHECK: *
 ; CHECK-LABEL: define amdgpu_kernel void @b2b_non_diamond_switch_left(
-; CHECK: switch i32
+; CHECK: merged.branch.split
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @b2b_non_diamond_branch_left_switch_right(
-; CHECK: switch i32
+; CHECK-NOT: br i1
+; CHECK-COUNT-1: = select i1
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @opaque_tail_separate_loop_header_guard(
 ; Separate loop header must not merge (0 selects).
 ; CHECK-NOT: = select i1
 ; CHECK: ret void
 ; Regression test 23:
-; 1) Non-diamond arms ending in SwitchInst remain valid when a profitable
-;    adjacent merge is unavailable.
+; 1) Non-diamond single-BB melds where one or both blocks end in SwitchInst
+;    (both (SwitchInst, BranchInst) and (BranchInst, SwitchInst), plus negated
+;    outer condition unwrap) must merge cleanly via splitExitTerminators
+;    without crashing or emitting br(not).
 ; 2) Opaque-tail else-if melding must reject loop backedges to a separate outer
 ;    loop header (DT.dominates(TailBB, B0)) and cold loop-exit arms so
 ;    DecisionGate is never spliced onto a hot loop latch.

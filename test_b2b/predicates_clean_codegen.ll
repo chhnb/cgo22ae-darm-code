@@ -3,10 +3,12 @@
 ; CHECK-COUNT-2: = select i1
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @ladder_4way_prefix_or(
-; CHECK: b2b.shared:
-; CHECK: phi i1 [ true, %entry ], [ false, %disp1 ]
-; CHECK: = select i1
-; CHECK: ret void
+; CHECK: br i1 %c0, label %[[SHARED:merged.bb[0-9]*]], label %disp1
+; CHECK: br i1 %c1, label %[[SHARED]], label %disp2
+; CHECK: br i1 %c2, label %[[SHARED]], label %join
+; CHECK-DAG: ret void
+; CHECK-DAG: [[SHARED]]:
+; CHECK: = phi i1 [ true, %entry ], [ true, %disp1 ], [ false, %disp2 ]
 ; CHECK-LABEL: define amdgpu_kernel void @r2r_flipped_negated_cond(
 ; CHECK: merged.bb
 ; CHECK: ret void
@@ -14,8 +16,8 @@
 ; Covers:
 ;  1) Divergent diamond with negated condition (`xor i1 %cmp, true`):
 ;     must emit `select %cmp, R, L` with ZERO `select(xor(...))` and ZERO dead `xor`.
-;  2) 4-way ladder: adjacent arms 0 and 1 share one body. The selector in
-;     that body is a phi of true from entry and false from disp1.
+;  2) 4-way non-monotonic prefix ladder (`if c0 ... else if c1 ... else if c2 ... else`):
+;     must route all three prefix arms to the same merged block.
 ;  3) Flipped-branch R2R with negated inner condition:
 ;     must unwrap double negation instead of emitting `xor(xor(c, true), true)`.
 target datalayout = "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-ni:7"

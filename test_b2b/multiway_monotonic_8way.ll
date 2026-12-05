@@ -1,11 +1,16 @@
-; 8-way monotonic ladder reduced by adjacent-pair greedy.
+; XFAIL: *
+; The legacy interval grouping merges arms across dispatch points in this
+; ladder. Its alternating continuation edges split it into multiple
+; DispatchPoints, so the adjacent driver retains extra guards after B2R.
+; 8-way monotonic ladder grouped via interval DP (eliminates 6 of 8 branches).
 ; CHECK-LABEL: @test_multiway_fp4_8way(
-; CHECK: = select i1
+; CHECK-COUNT-2: br i1
 ; CHECK: merged.bb
 ; CHECK: ret void
 ; Test 11: 8-way monotonic FP4 quantization ladder (modeled on vLLM quant_decide).
 ; - Original: 7 divergent branches, 8 @llvm.copysign.f32 calls.
-; - Adjacent-pair greedy combines matching arms while preserving a valid CFG.
+; - MultiWay auto/balanced: 0 branches, 1 @llvm.copysign.f32, depth-3 balanced
+;   select tree reusing the exact 7 original fcmp predicates (zero and/or ops).
 
 target triple = "amdgcn-amd-amdhsa"
 

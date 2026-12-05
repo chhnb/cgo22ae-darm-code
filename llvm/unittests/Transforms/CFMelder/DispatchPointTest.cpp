@@ -1,7 +1,9 @@
 #include "DispatchPoint.h"
 #include "DDGB2BMelder.h"
+#include "RegionMelder.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/Analysis/PostDominators.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
@@ -465,6 +467,175 @@ TEST(DispatchPointTest, FreshDivergenceReachesNewInnerMelder) {
   delete D;
 }
 
+TEST(DispatchPointTest, ChainKeepsMergedArmWithTwoIncomingEdges) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %c0, i1 %c1) {
+    entry:
+      br i1 %c0, label %merged, label %l2
+    l2:
+      br i1 %c1, label %merged, label %c
+    merged:
+      br label %join
+    c:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  ASSERT_EQ(DP.Arms.size(), 2u);
+  EXPECT_EQ(DP.Arms[0].Entry->getName(), "merged");
+  EXPECT_EQ(DP.Arms[0].InEdges.size(), 2u);
+  EXPECT_EQ(DP.Arms[1].Entry->getName(), "c");
+  SmallVector<DispatchPoint::Candidate, 4> Candidates;
+  DP.candidates(Candidates);
+  ASSERT_EQ(Candidates.size(), 1u);
+  EXPECT_EQ(Candidates[0].Left, 0u);
+  EXPECT_EQ(Candidates[0].Right, 1u);
+}
+
+TEST(DispatchPointTest, DivergenceStopsAtLeftArm) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %uniform, i1 %divergent) {
+    entry:
+      br i1 %uniform, label %a, label %l2
+    l2:
+      br i1 %divergent, label %b, label %c
+    a:
+      br label %join
+    b:
+      br label %join
+    c:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  ASSERT_EQ(DP.Arms.size(), 3u);
+  auto IsDivergent = [](const Value &V) { return V.getName() == "divergent"; };
+  EXPECT_FALSE(DP.hasDivergentChainPrefix(0, IsDivergent));
+  EXPECT_TRUE(DP.hasDivergentChainPrefix(1, IsDivergent));
+}
+
+TEST(DispatchPointTest, TemporaryGateMatchesExistingGateInLoop) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %p, i1 %q, i1 %r, i1 %again, i32 %v, i32* %out) {
+    entry:
+      br label %head
+    head:
+      br i1 %p, label %a, label %l2
+    l2:
+      br i1 %q, label %b, label %latch
+    a:
+      br i1 %r, label %a.body, label %a.end
+    a.body:
+      store i32 %v, i32* %out
+      br label %a.end
+    a.end:
+      br label %latch
+    b:
+      br i1 %r, label %b.body, label %b.end
+    b.body:
+      store i32 %v, i32* %out
+      br label %b.end
+    b.end:
+      br label %latch
+    latch:
+      br i1 %again, label %head, label %exit
+    exit:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  LoopInfo LI(DT);
+  BasicBlock *Head = F.getEntryBlock().getSingleSuccessor();
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(Head, DT, PDT, DP));
+  ASSERT_EQ(DP.Arms.size(), 3u);
+  DDGPassState State;
+  TemporaryDispatchPair Pair(DT, PDT, LI, &State);
+  ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
+  BasicBlock *Gate = Pair.getGate();
+  ASSERT_NE(LI.getLoopFor(Head), nullptr);
+  EXPECT_EQ(LI.getLoopFor(Gate), LI.getLoopFor(Head));
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+
+  auto Existing = parse(R"(
+    define void @f(i1 %p, i1 %q, i1 %r, i1 %again, i32 %v, i32* %out) {
+    entry:
+      br label %head
+    head:
+      br i1 %p, label %gate, label %l2
+    l2:
+      br i1 %q, label %gate, label %latch
+    a:
+      br i1 %r, label %a.body, label %a.end
+    a.body:
+      store i32 %v, i32* %out
+      br label %a.end
+    a.end:
+      br label %latch
+    b:
+      br i1 %r, label %b.body, label %b.end
+    b.body:
+      store i32 %v, i32* %out
+      br label %b.end
+    b.end:
+      br label %latch
+    gate:
+      %take = phi i1 [ true, %head ], [ false, %l2 ]
+      br i1 %take, label %a, label %b
+    latch:
+      br i1 %again, label %head, label %exit
+    exit:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(Existing);
+  Function &ExistingF = *Existing->getFunction("f");
+  DominatorTree ExistingDT(ExistingF);
+  PostDominatorTree ExistingPDT(ExistingF);
+  LoopInfo ExistingLI(ExistingDT);
+  BasicBlock *ExistingGate = ExistingF.getEntryBlock()
+                                 .getSingleSuccessor()->getTerminator()
+                                 ->getSuccessor(0);
+  DDGPassState ExistingState;
+  ExistingState.markFreshDivergentBlock(ExistingGate);
+  auto evaluate = [](BasicBlock *Block, DominatorTree &D,
+                     PostDominatorTree &PD, LoopInfo &L, DDGPassState &State,
+                     double &Gain) {
+    RegionAnalyzer RA(Block, D, PD);
+    RA.computeRegionMatch();
+    RegionMelder RM(RA, nullptr, nullptr, nullptr, &L, &State);
+    RM.setAllowNegativeGain(true);
+    return RA.hasAnyProfitableMatch() && RM.evaluateMergeGain(0, Gain);
+  };
+  double Gain, ExistingGain;
+  ASSERT_TRUE(evaluate(Gate, DT, PDT, LI, State, Gain));
+  ASSERT_TRUE(evaluate(ExistingGate, ExistingDT, ExistingPDT, ExistingLI,
+                       ExistingState, ExistingGain));
+  EXPECT_DOUBLE_EQ(Gain, ExistingGain);
+  Pair.rollback();
+  EXPECT_FALSE(verifyFunction(F, &errs()));
+}
+
 TEST(DispatchPointTest, K2ModeTreatsChainHeadAsOrdinaryBranch) {
   LLVMContext Ctx;
   auto M = parse(R"(
@@ -525,10 +696,11 @@ TEST(DispatchPointTest, TemporaryGateBridgesAndRestoresIRExactly) {
   ASSERT_EQ(DP.Arms.size(), 3u);
   std::string Before;
   raw_string_ostream BeforeOS(Before);
-  M->print(BeforeOS, nullptr);
+  M->print(BeforeOS, nullptr, /*ShouldPreserveUseListOrder=*/true);
   BeforeOS.flush();
   DDGPassState State;
-  TemporaryDispatchPair Pair(DT, PDT, &State);
+  LoopInfo LI(DT);
+  TemporaryDispatchPair Pair(DT, PDT, LI, &State);
   ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
   ASSERT_TRUE(Pair.getGate());
   EXPECT_TRUE(State.FreshDivergentBBs.count(Pair.getGate()));
@@ -555,7 +727,7 @@ TEST(DispatchPointTest, TemporaryGateBridgesAndRestoresIRExactly) {
   EXPECT_FALSE(verifyFunction(F, &errs()));
   std::string After;
   raw_string_ostream AfterOS(After);
-  M->print(AfterOS, nullptr);
+  M->print(AfterOS, nullptr, /*ShouldPreserveUseListOrder=*/true);
   AfterOS.flush();
   EXPECT_EQ(Before, After);
 }
@@ -592,17 +764,18 @@ TEST(DispatchPointTest, TemporarySwitchGateRestoresDuplicateEdgesAndPhis) {
   ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
   std::string Before;
   raw_string_ostream BeforeOS(Before);
-  M->print(BeforeOS, nullptr);
+  M->print(BeforeOS, nullptr, /*ShouldPreserveUseListOrder=*/true);
   BeforeOS.flush();
   DDGPassState State;
-  TemporaryDispatchPair Pair(DT, PDT, &State);
+  LoopInfo LI(DT);
+  TemporaryDispatchPair Pair(DT, PDT, LI, &State);
   ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
   EXPECT_FALSE(verifyFunction(F, &errs()));
   Pair.rollback();
   EXPECT_FALSE(verifyFunction(F, &errs()));
   std::string After;
   raw_string_ostream AfterOS(After);
-  M->print(AfterOS, nullptr);
+  M->print(AfterOS, nullptr, /*ShouldPreserveUseListOrder=*/true);
   AfterOS.flush();
   EXPECT_EQ(Before, After);
 }
@@ -635,7 +808,8 @@ TEST(DispatchPointTest, TemporarySwitchSelectorUsesSignedNegativeHull) {
   DispatchPoint DP;
   ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
   DDGPassState State;
-  TemporaryDispatchPair Pair(DT, PDT, &State);
+  LoopInfo LI(DT);
+  TemporaryDispatchPair Pair(DT, PDT, LI, &State);
   ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
   std::string IR;
   raw_string_ostream OS(IR);
@@ -681,17 +855,18 @@ TEST(DispatchPointTest, TemporaryGatePreservesLoopHeaderBackedgePhi) {
   ASSERT_EQ(DP.Arms.size(), 3u);
   std::string Before;
   raw_string_ostream BeforeOS(Before);
-  M->print(BeforeOS, nullptr);
+  M->print(BeforeOS, nullptr, /*ShouldPreserveUseListOrder=*/true);
   BeforeOS.flush();
   DDGPassState State;
-  TemporaryDispatchPair Pair(DT, PDT, &State);
+  LoopInfo LI(DT);
+  TemporaryDispatchPair Pair(DT, PDT, LI, &State);
   ASSERT_TRUE(Pair.prepare(DP, 0, 1, true));
   EXPECT_FALSE(verifyFunction(F, &errs()));
   Pair.rollback();
   EXPECT_FALSE(verifyFunction(F, &errs()));
   std::string After;
   raw_string_ostream AfterOS(After);
-  M->print(AfterOS, nullptr);
+  M->print(AfterOS, nullptr, /*ShouldPreserveUseListOrder=*/true);
   AfterOS.flush();
   EXPECT_EQ(Before, After);
 }

@@ -5,6 +5,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/PostDominators.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
@@ -190,42 +191,64 @@ bool DispatchPoint::recognizeAt(BasicBlock *BB, const DominatorTree &DT,
     if (!BI->isConditional() || BI->getSuccessor(0) == BI->getSuccessor(1))
       return false;
     Out.K = Chain;
-    BasicBlock *Cur = BB;
     SmallPtrSet<BasicBlock *, 8> DispatchBlocks;
-    while (true) {
-      if (!DispatchBlocks.insert(Cur).second)
-        return false;
-      auto *Branch = cast<BranchInst>(Cur->getTerminator());
-      BasicBlock *Left = Branch->getSuccessor(0);
-      BasicBlock *Right = Branch->getSuccessor(1);
-      DispatchArm LeftArm;
-      if (!validArm(Left, Join, DT, DispatchBlocks, LeftArm))
-        return false;
-      LeftArm.InEdges.push_back({Cur, 0});
+    for (BasicBlock *Cur = BB;;) {
       Out.DispatchBlocks.push_back(Cur);
-      Out.Arms.push_back(std::move(LeftArm));
+      DispatchBlocks.insert(Cur);
+      BasicBlock *Next = Cur->getTerminator()->getSuccessor(1);
+      if (Next == Join || Next->getSinglePredecessor() != Cur ||
+          DispatchBlocks.count(Next))
+        break;
+      auto *Branch = dyn_cast<BranchInst>(Next->getTerminator());
+      if (!Branch || !Branch->isConditional() ||
+          Branch->getSuccessor(0) == Branch->getSuccessor(1))
+        break;
+      Cur = Next;
+    }
 
-      auto *Next = Right == Join ? nullptr
-                                : dyn_cast<BranchInst>(Right->getTerminator());
-      if (!TwoWayOnly && Right != Join &&
-          Right->getSinglePredecessor() == Cur && Next &&
-          Next->isConditional() &&
-          Next->getSuccessor(0) != Next->getSuccessor(1) &&
-          !DispatchBlocks.count(Right)) {
-        SmallPtrSet<BasicBlock *, 8> WithNext;
-        WithNext.insert(Right);
-        DispatchArm Probe;
-        if (validArm(Next->getSuccessor(0), Join, DT, WithNext, Probe)) {
-          Cur = Right;
-          continue;
+    for (;;) {
+      Out.Arms.clear();
+      DenseMap<BasicBlock *, unsigned> Indices;
+      SmallVector<unsigned, 8> FirstLayer;
+      auto addEdge = [&](unsigned Layer, unsigned Succ) {
+        BasicBlock *From = Out.DispatchBlocks[Layer];
+        BasicBlock *Entry = From->getTerminator()->getSuccessor(Succ);
+        auto Insert = Indices.try_emplace(Entry, Out.Arms.size());
+        if (Insert.second) {
+          Out.Arms.emplace_back();
+          Out.Arms.back().Entry = Entry;
+          FirstLayer.push_back(Layer);
+        }
+        Out.Arms[Insert.first->second].InEdges.push_back({From, Succ});
+      };
+      for (unsigned I = 0; I < Out.DispatchBlocks.size(); ++I)
+        addEdge(I, 0);
+      addEdge(Out.DispatchBlocks.size() - 1, 1);
+
+      unsigned Keep = Out.DispatchBlocks.size();
+      SmallPtrSet<BasicBlock *, 32> Seen;
+      for (unsigned I = 0; I < Out.Arms.size(); ++I) {
+        DispatchArm &Arm = Out.Arms[I];
+        bool Valid = validArm(Arm.Entry, Join, DT, DispatchBlocks, Arm);
+        if (Valid)
+          for (BasicBlock *Block : Arm.RegionBlocks)
+            if (DispatchBlocks.count(Block) || !Seen.insert(Block).second) {
+              Valid = false;
+              break;
+            }
+        if (!Valid) {
+          Keep = FirstLayer[I];
+          break;
         }
       }
-      DispatchArm Last;
-      if (!validArm(Right, Join, DT, DispatchBlocks, Last))
+      if (Keep == Out.DispatchBlocks.size())
+        return Out.Arms.size() >= 2;
+      if (Keep == 0)
         return false;
-      Last.InEdges.push_back({Cur, 1});
-      Out.Arms.push_back(std::move(Last));
-      break;
+      while (Out.DispatchBlocks.size() > Keep) {
+        DispatchBlocks.erase(Out.DispatchBlocks.back());
+        Out.DispatchBlocks.pop_back();
+      }
     }
   } else {
     return false;
@@ -308,6 +331,31 @@ BasicBlock *DispatchPoint::reusableBranch(unsigned Left,
   return L.From;
 }
 
+bool DispatchPoint::hasDivergentChainPrefix(
+    unsigned Left, function_ref<bool(const Value &)> IsDivergent) const {
+  SmallPtrSet<BasicBlock *, 8> Sources;
+  for (const DispatchEdge &Edge : Arms[Left].InEdges)
+    Sources.insert(Edge.From);
+  for (BasicBlock *Block : DispatchBlocks) {
+    if (IsDivergent(*cast<BranchInst>(Block->getTerminator())->getCondition()))
+      return true;
+    Sources.erase(Block);
+    if (Sources.empty())
+      break;
+  }
+  return false;
+}
+
+void TemporaryDispatchPair::rememberUseOrder(Value *V) {
+  auto Insert = UseOrders.try_emplace(V);
+  if (!Insert.second)
+    return;
+  auto &Order = Insert.first->second;
+  unsigned Index = 0;
+  for (const Use &U : V->uses())
+    Order[{U.getUser(), U.getOperandNo()}] = Index++;
+}
+
 TemporaryDispatchPair::~TemporaryDispatchPair() { rollback(); }
 
 bool TemporaryDispatchPair::prepare(const DispatchPoint &DP, unsigned Left,
@@ -384,14 +432,22 @@ bool TemporaryDispatchPair::prepare(const DispatchPoint &DP, unsigned Left,
 
   Function *F = DP.Join->getParent();
   LLVMContext &Ctx = F->getContext();
-  for (BasicBlock *Target : {L.Entry, R.Entry}) {
-    TargetUseOrder Order;
-    Order.Target = Target;
-    for (Use &U : Target->uses())
-      Order.Uses.push_back(&U);
-    UseOrders.push_back(std::move(Order));
-  }
+  for (BasicBlock *Target : {L.Entry, R.Entry})
+    rememberUseOrder(Target);
+  for (const PhiState &S : Phis)
+    for (const auto &Incoming : S.Incoming)
+      rememberUseOrder(Incoming.first);
+
+  // A bridge may replace existing uses. Save their order before adding any
+  // selector or PHI operands to the same definitions.
+  for (BasicBlock *Block : DP.DispatchBlocks)
+    for (Instruction &I : *Block)
+      if (!I.use_empty() && !I.isTerminator())
+        rememberUseOrder(&I);
+
   Gate = BasicBlock::Create(Ctx, "", F, DP.Join);
+  if (Loop *Lp = LI.getLoopFor(DP.DispatchBlocks.front()))
+    Lp->addBasicBlockToLoop(Gate, LI);
   auto *Take = PHINode::Create(Type::getInt1Ty(Ctx), Edges.size(), "", Gate);
   TakePhi = Take;
   BranchInst::Create(L.Entry, R.Entry, Take, Gate);
@@ -486,10 +542,7 @@ bool TemporaryDispatchPair::prepare(const DispatchPoint &DP, unsigned Left,
     RegionBlocks.insert(BB);
   for (BasicBlock *BB : R.RegionBlocks)
     RegionBlocks.insert(BB);
-  SmallPtrSet<BasicBlock *, 8> Sources;
-  for (const DispatchEdge &E : Edges)
-    Sources.insert(E.From);
-  for (BasicBlock *P : Sources) {
+  for (BasicBlock *P : DP.DispatchBlocks) {
     if (DT.dominates(P, Gate))
       continue;
     for (Instruction &Def : *P) {
@@ -499,10 +552,11 @@ bool TemporaryDispatchPair::prepare(const DispatchPoint &DP, unsigned Left,
       SmallVector<Use *, 8> ArmUses;
       for (Use &U : Def.uses())
         if (auto *UI = dyn_cast<Instruction>(U.getUser()))
-          if (RegionBlocks.count(UI->getParent()) ||
-              (UI->getParent() == DP.Join && isa<PHINode>(UI) &&
-               RegionBlocks.count(
-                   cast<PHINode>(UI)->getIncomingBlock(U.getOperandNo()))))
+          if (!DT.dominates(&Def, U) &&
+              (RegionBlocks.count(UI->getParent()) ||
+               (UI->getParent() == DP.Join && isa<PHINode>(UI) &&
+                RegionBlocks.count(
+                    cast<PHINode>(UI)->getIncomingBlock(U.getOperandNo())))))
             ArmUses.push_back(&U);
       if (ArmUses.empty())
         continue;
@@ -516,7 +570,7 @@ bool TemporaryDispatchPair::prepare(const DispatchPoint &DP, unsigned Left,
                                 Def.getType()))
                           : static_cast<Value *>(UndefValue::get(Def.getType()));
       for (const DispatchEdge &E : Edges)
-        Bridge->addIncoming(E.From == P ? static_cast<Value *>(&Def) : Filler,
+        Bridge->addIncoming(DT.dominates(P, E.From) ? &Def : Filler,
                             E.From);
       for (Use *U : ArmUses) {
         RewrittenUses.push_back({U, &Def});
@@ -549,17 +603,19 @@ void TemporaryDispatchPair::rollback() {
   }
   if (MarkedDivergent)
     PassState->unmarkFreshDivergentBlock(Gate);
+  LI.removeBlock(Gate);
   Gate->dropAllReferences();
   Gate->eraseFromParent();
   Gate = nullptr;
   for (auto It = Predicates.rbegin(); It != Predicates.rend(); ++It)
     (*It)->eraseFromParent();
-  for (const TargetUseOrder &Order : UseOrders) {
+  for (const auto &Order : UseOrders) {
     auto rank = [&](const Use &U) {
-      auto It = std::find(Order.Uses.begin(), Order.Uses.end(), &U);
-      return static_cast<unsigned>(It - Order.Uses.begin());
+      auto ID = std::make_pair(U.getUser(), U.getOperandNo());
+      auto It = Order.second.find(ID);
+      return It == Order.second.end() ? Order.second.size() : It->second;
     };
-    Order.Target->sortUseList([&](const Use &A, const Use &B) {
+    Order.first->sortUseList([&](const Use &A, const Use &B) {
       return rank(A) < rank(B);
     });
   }

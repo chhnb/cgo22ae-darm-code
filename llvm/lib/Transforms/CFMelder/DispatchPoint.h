@@ -1,6 +1,8 @@
 #ifndef LLVM_LIB_TRANSFORMS_CFMELDER_DISPATCHPOINT_H
 #define LLVM_LIB_TRANSFORMS_CFMELDER_DISPATCHPOINT_H
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -9,6 +11,7 @@ namespace llvm {
 
 class PostDominatorTree;
 class DominatorTree;
+class LoopInfo;
 struct DDGPassState;
 class PHINode;
 class Use;
@@ -59,6 +62,9 @@ struct DispatchPoint {
   /// Default has the complement of every explicit switch case value.
   bool selectHull(unsigned Left, unsigned Right, bool &UseLeftHull) const;
 
+  bool hasDivergentChainPrefix(
+      unsigned Left, function_ref<bool(const Value &)> IsDivergent) const;
+
   /// The ordinary two-way branch already supplies a divergent block.
   BasicBlock *reusableBranch(unsigned Left, unsigned Right) const;
 };
@@ -71,18 +77,17 @@ class TemporaryDispatchPair {
     SmallVector<std::pair<Value *, BasicBlock *>, 4> Incoming;
     SmallVector<bool, 4> Moved;
   };
-  struct TargetUseOrder {
-    BasicBlock *Target = nullptr;
-    SmallVector<Use *, 8> Uses;
-  };
   DominatorTree &DT;
   PostDominatorTree &PDT;
+  LoopInfo &LI;
   DDGPassState *PassState;
   BasicBlock *Gate = nullptr;
   SmallVector<DispatchEdge, 8> Edges;
   SmallVector<BasicBlock *, 8> OriginalTargets;
   SmallVector<PhiState, 8> Phis;
-  SmallVector<TargetUseOrder, 2> UseOrders;
+  // PHI operand storage can move. Identify uses by their user and operand.
+  DenseMap<Value *, DenseMap<std::pair<const User *, unsigned>, unsigned>> UseOrders;
+  void rememberUseOrder(Value *V);
   PHINode *TakePhi = nullptr;
   SmallVector<PHINode *, 8> EntryPhis;
   SmallVector<PHINode *, 8> BridgePhis;
@@ -97,8 +102,8 @@ public:
     double Dispatch = 0.0;
   };
   TemporaryDispatchPair(DominatorTree &DT, PostDominatorTree &PDT,
-                        DDGPassState *PassState)
-      : DT(DT), PDT(PDT), PassState(PassState) {}
+                        LoopInfo &LI, DDGPassState *PassState)
+      : DT(DT), PDT(PDT), LI(LI), PassState(PassState) {}
   ~TemporaryDispatchPair();
   TemporaryDispatchPair(const TemporaryDispatchPair &) = delete;
   TemporaryDispatchPair &operator=(const TemporaryDispatchPair &) = delete;

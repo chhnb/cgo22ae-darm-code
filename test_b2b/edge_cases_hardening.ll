@@ -1,5 +1,8 @@
 ; CHECK-LABEL: define amdgpu_kernel void @switch_multi_direct_join_phi(
-; CHECK: b2b.shared:
+; CHECK: br i1 {{.*}}, label %[[SHARED:b2b.shared]], label %join
+; CHECK: [[SHARED]]:
+; CHECK: = select i1
+; CHECK: br label %join
 ; CHECK: ret void
 ; CHECK-LABEL: define amdgpu_kernel void @diamond_convergent_and_sdiv(
 ; CHECK: b2b.then:

@@ -78,3 +78,51 @@ EXEC branches 3 to 5, and `v_cndmask` 0 to 3. Total assembly instructions
 increase from 53 to 62. The separate eight-arm FP4 ladder has Flow blocks 13
 to 1 and EXEC branches 8 to 1 after v7, so a fixed StructurizeCFG correction
 is not supported by these two shapes. The cost model constants remain frozen.
+
+## B′ correction
+
+The 41-configuration run used seven workers on z390 and took 291 seconds,
+including the six compiler invocations per input. G1 and G2 matched on all
+41 configurations by output SHA-256. The updated runner also compares the IR
+files byte for byte. The audit output matched the production output on every
+input. See [B′ results](b-prime-results.json) for audit totals and test outcomes.
+
+The 26 FileCheck inputs ran in three modes with gain auditing and cache
+verification. There were 74 passes and four expected failures across two files.
+Both expected failures preserve the legacy checks.
+
+- `multiway_monotonic_8way.ll` remains a regression for legacy grouping
+  across separate dispatch points. Its mixed branch directions produce
+  multiple else chains. The adjacent driver emits four conditional branches
+  where the original FileCheck expects the legacy output shape.
+- `switch_b2b_and_loop_backedge_guards.ll` exercises v6 merges whose arms share
+  non-join successors. There is no pair of disjoint arm regions for the
+  unified driver. The original FileCheck passes separately in K2 mode.
+
+The B2R global-store test runs its original predication checks in K2 mode
+and independently checks that the unified driver keeps the side store in the
+original guarded block. The new three-arm test verifies two successive merges
+leave a single divide and store with no conditional branches.
+
+The LP iteration counter is charged only on an ILP cache miss that starts a
+solver run. An ILP cache lookup precedes the function budget check. No
+budget change was necessary for these G2 runs.
+
+For the single (A, B) merge in the three-level ladder, the ISA fixture gives
+arm C a volatile load to keep it separate. The number of Flow blocks was
+4 to 4, saveexec operations 6 to 6, explicit EXEC writes 6 to 7, and
+EXEC-conditional branches 6 to 5. There was one shared body in the output,
+with three cndmask operations. Static ISA instruction count was 60 to 73.
+
+Run the correctness suite with:
+
+```sh
+python3 experiments/v7_unified_greedy/verify.py \
+  --v6 /path/to/v6/opt --v7 /path/to/v7/opt \
+  --inputs /path/to/inputs.json --out /path/to/results --jobs 8
+```
+
+`inputs.json` maps the 41 configuration names to IR paths. The runner uses
+one pool for G1, G2, the audit run, and FileCheck, with independent compiler
+processes for each task. It keeps outputs, logs on failures, and JSON summaries
+in the selected results directory.
