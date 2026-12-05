@@ -57,6 +57,7 @@ add_llvm_component_library(LLVMCFMelder
 
   DEPENDS
   intrinsics_gen
+  # CFMelder.cpp includes the generated llvm/Frontend/OpenMP/OMP.h.inc.
   omp_gen
 
   LINK_COMPONENTS

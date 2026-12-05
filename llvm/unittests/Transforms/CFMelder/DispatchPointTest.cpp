@@ -1,6 +1,7 @@
 #include "DispatchPoint.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/Analysis/PostDominators.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/SourceMgr.h"
 #include "gtest/gtest.h"
@@ -11,6 +12,186 @@ namespace {
 static std::unique_ptr<Module> parse(StringRef IR, LLVMContext &Ctx) {
   SMDiagnostic Error;
   return parseAssemblyString(IR, Error, Ctx);
+}
+
+TEST(DispatchPointTest, OrdinaryTwoWayMatchesLegacyLocation) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %c) {
+    entry:
+      br i1 %c, label %a, label %b
+    a:
+      br label %join
+    b:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  EXPECT_TRUE(DP.isLegacyTwoWayMergeLocation(PDT));
+  SmallVector<DispatchPoint::Candidate, 4> Candidates;
+  DP.candidates(Candidates);
+  ASSERT_EQ(Candidates.size(), 1u);
+  EXPECT_EQ(Candidates[0].Left, 0u);
+  EXPECT_EQ(Candidates[0].Right, 1u);
+}
+
+TEST(DispatchPointTest, EmptyArmIsRetainedButNotCandidate) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %c) {
+    entry:
+      br i1 %c, label %a, label %join
+    a:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  ASSERT_EQ(DP.Arms.size(), 2u);
+  EXPECT_EQ(DP.Arms[1].Entry, DP.Join);
+  EXPECT_FALSE(DP.isLegacyTwoWayMergeLocation(PDT));
+  SmallVector<DispatchPoint::Candidate, 4> Candidates;
+  DP.candidates(Candidates);
+  EXPECT_TRUE(Candidates.empty());
+}
+
+TEST(DispatchPointTest, RecognizesMultiBlockArm) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %c) {
+    entry:
+      br i1 %c, label %a, label %b
+    a:
+      br label %a2
+    a2:
+      br label %join
+    b:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  ASSERT_EQ(DP.Arms.size(), 2u);
+  EXPECT_EQ(DP.Arms[0].RegionBlocks.size(), 2u);
+  EXPECT_TRUE(DP.isLegacyTwoWayMergeLocation(PDT));
+}
+
+TEST(DispatchPointTest, TruncatesChainAtInnerJoin) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %c1, i1 %c2) {
+    entry:
+      br i1 %c1, label %a, label %l2
+    a:
+      br label %join
+    l2:
+      br i1 %c2, label %b, label %c
+    b:
+      br label %j2
+    c:
+      br label %j2
+    j2:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint Outer, Inner;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, Outer));
+  ASSERT_EQ(Outer.Arms.size(), 2u);
+  EXPECT_EQ(Outer.Arms[1].Entry->getName(), "l2");
+  EXPECT_EQ(Outer.Join->getName(), "join");
+  ASSERT_TRUE(DispatchPoint::recognizeAt(Outer.Arms[1].Entry, DT, PDT, Inner));
+  ASSERT_EQ(Inner.Arms.size(), 2u);
+  EXPECT_EQ(Inner.Join->getName(), "j2");
+}
+
+TEST(DispatchPointTest, AcceptsLoopInArm) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %c, i32 %n) {
+    entry:
+      br i1 %c, label %loop, label %other
+    loop:
+      %i = phi i32 [ 0, %entry ], [ %next, %body ]
+      %again = icmp slt i32 %i, %n
+      br i1 %again, label %body, label %join
+    body:
+      %next = add i32 %i, 1
+      br label %loop
+    other:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint DP;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
+  ASSERT_EQ(DP.Arms.size(), 2u);
+  EXPECT_EQ(DP.Arms[0].RegionBlocks.size(), 2u);
+  SmallVector<DispatchPoint::Candidate, 4> Candidates;
+  DP.candidates(Candidates);
+  EXPECT_EQ(Candidates.size(), 1u);
+}
+
+TEST(DispatchPointTest, AcceptsSwitchNestedInArm) {
+  LLVMContext Ctx;
+  auto M = parse(R"(
+    define void @f(i1 %c, i32 %x) {
+    entry:
+      br i1 %c, label %inner, label %other
+    inner:
+      switch i32 %x, label %def [i32 1, label %a i32 2, label %b]
+    a:
+      br label %join
+    b:
+      br label %join
+    def:
+      br label %join
+    other:
+      br label %join
+    join:
+      ret void
+    }
+  )", Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  DispatchPoint Outer, Inner;
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, Outer));
+  ASSERT_EQ(Outer.Arms.size(), 2u);
+  EXPECT_EQ(Outer.Arms[0].RegionBlocks.size(), 4u);
+  ASSERT_TRUE(DispatchPoint::recognizeAt(Outer.Arms[0].Entry, DT, PDT, Inner));
+  EXPECT_EQ(Inner.K, DispatchPoint::Switch);
+  EXPECT_EQ(Inner.Arms.size(), 3u);
 }
 
 TEST(DispatchPointTest, ChainKeepsConditionalLoadInDispatchBlock) {
@@ -35,9 +216,10 @@ TEST(DispatchPointTest, ChainKeepsConditionalLoadInDispatchBlock) {
   )", Ctx);
   ASSERT_TRUE(M);
   Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
   PostDominatorTree PDT(F);
   DispatchPoint DP;
-  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), PDT, DP));
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
   EXPECT_EQ(DP.K, DispatchPoint::Chain);
   ASSERT_EQ(DP.DispatchBlocks.size(), 2u);
   EXPECT_EQ(DP.DispatchBlocks[1]->getName(), "l2");
@@ -71,9 +253,10 @@ TEST(DispatchPointTest, SwitchHolesExcludeDefaultCandidate) {
   )", Ctx);
   ASSERT_TRUE(M);
   Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
   PostDominatorTree PDT(F);
   DispatchPoint DP;
-  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), PDT, DP));
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
   ASSERT_EQ(DP.Arms.size(), 3u);
   EXPECT_EQ(DP.Arms[0].Entry->getName(), "a");
   EXPECT_EQ(DP.Arms[1].Entry->getName(), "b");
@@ -109,9 +292,10 @@ TEST(DispatchPointTest, RejectsSwitchFallthrough) {
   )", Ctx);
   ASSERT_TRUE(M);
   Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
   PostDominatorTree PDT(F);
   DispatchPoint DP;
-  EXPECT_FALSE(DispatchPoint::recognizeAt(&F.getEntryBlock(), PDT, DP));
+  EXPECT_FALSE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
 }
 
 TEST(DispatchPointTest, RejectsInterleavedCaseValues) {
@@ -137,9 +321,10 @@ TEST(DispatchPointTest, RejectsInterleavedCaseValues) {
   )", Ctx);
   ASSERT_TRUE(M);
   Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
   PostDominatorTree PDT(F);
   DispatchPoint DP;
-  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), PDT, DP));
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
   bool UseLeft = false;
   EXPECT_FALSE(DP.selectHull(0, 1, UseLeft));
 }
@@ -164,9 +349,10 @@ TEST(DispatchPointTest, CaseDirectedToDefaultIsInDefaultSet) {
   )", Ctx);
   ASSERT_TRUE(M);
   Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
   PostDominatorTree PDT(F);
   DispatchPoint DP;
-  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), PDT, DP));
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
   bool UseLeft = false;
   EXPECT_FALSE(DP.selectHull(0, 1, UseLeft));
 }
@@ -193,9 +379,10 @@ TEST(DispatchPointTest, OrdersNegativeCasesAsSignedValues) {
   )", Ctx);
   ASSERT_TRUE(M);
   Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
   PostDominatorTree PDT(F);
   DispatchPoint DP;
-  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), PDT, DP));
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
   EXPECT_EQ(DP.Arms[0].Entry->getName(), "negative");
   EXPECT_EQ(DP.Arms[1].Entry->getName(), "positive");
   bool UseLeft = false;
@@ -227,6 +414,7 @@ TEST(DispatchPointTest, RejectsChainWithExtraDispatchPredecessor) {
   )", Ctx);
   ASSERT_TRUE(M);
   Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
   PostDominatorTree PDT(F);
   DispatchPoint DP;
   BasicBlock *Root = nullptr;
@@ -234,7 +422,7 @@ TEST(DispatchPointTest, RejectsChainWithExtraDispatchPredecessor) {
     if (BB.getName() == "root")
       Root = &BB;
   ASSERT_TRUE(Root);
-  EXPECT_FALSE(DispatchPoint::recognizeAt(Root, PDT, DP));
+  EXPECT_FALSE(DispatchPoint::recognizeAt(Root, DT, PDT, DP));
 }
 
 TEST(DispatchPointTest, HandlesFortyWaySwitch) {
@@ -251,9 +439,10 @@ TEST(DispatchPointTest, HandlesFortyWaySwitch) {
   auto M = parse(IR, Ctx);
   ASSERT_TRUE(M);
   Function &F = *M->getFunction("f");
+  DominatorTree DT(F);
   PostDominatorTree PDT(F);
   DispatchPoint DP;
-  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), PDT, DP));
+  ASSERT_TRUE(DispatchPoint::recognizeAt(&F.getEntryBlock(), DT, PDT, DP));
   EXPECT_EQ(DP.Arms.size(), 41u);
   SmallVector<DispatchPoint::Candidate, 80> Candidates;
   DP.candidates(Candidates);

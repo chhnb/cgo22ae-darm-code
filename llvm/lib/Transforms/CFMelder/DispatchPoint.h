@@ -8,6 +8,7 @@
 namespace llvm {
 
 class PostDominatorTree;
+class DominatorTree;
 
 struct DispatchEdge {
   BasicBlock *From = nullptr;
@@ -19,6 +20,8 @@ struct DispatchArm {
   SmallVector<DispatchEdge, 4> InEdges;
   SmallVector<BasicBlock *, 8> RegionBlocks;
   SmallVector<ConstantInt *, 4> Values;
+  ConstantInt *MinValue = nullptr;
+  ConstantInt *MaxValue = nullptr;
   bool IsDefault = false;
 };
 
@@ -26,6 +29,7 @@ struct DispatchPoint {
   enum Kind { Chain, Switch } K = Chain;
   SmallVector<BasicBlock *, 8> DispatchBlocks;
   SmallVector<DispatchArm, 8> Arms;
+  SmallVector<ConstantInt *, 16> ExplicitCasesSorted;
   BasicBlock *Join = nullptr;
 
   struct Candidate {
@@ -35,8 +39,12 @@ struct DispatchPoint {
 
   /// Recognize a dispatch rooted at BB without changing the IR. Switch case
   /// values use signed order for sorting, hulls, and later selector synthesis.
-  static bool recognizeAt(BasicBlock *BB, PostDominatorTree &PDT,
+  static bool recognizeAt(BasicBlock *BB, const DominatorTree &DT,
+                          PostDominatorTree &PDT,
                           DispatchPoint &Out);
+
+  /// Match v6's two-way merge-location filter in k2-only mode.
+  bool isLegacyTwoWayMergeLocation(PostDominatorTree &PDT) const;
 
   /// Restricting candidates to adjacent arms bounds evaluation to O(K) per
   /// dispatch point. Adjacency is a compile-time search limit, not a
