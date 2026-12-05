@@ -1,3 +1,9 @@
+; Branch-flip-aware R2R merge collapses 2 divergent regions into 1 merged region.
+; CHECK-LABEL: define amdgpu_kernel void @test_r2r_flipped_branch(
+; CHECK: br i1
+; CHECK: merged.bb
+; CHECK: = select i1
+; CHECK: ret void
 ; Test 09 (P2): Branch-Flip-Aware R2R Isomorphism.
 ; Left region has if (cL) then { load + fmul + store } else skip (True -> body, False -> join).
 ; Right region has if (cR) then skip else { load + fmul + store } (True -> join, False -> body).

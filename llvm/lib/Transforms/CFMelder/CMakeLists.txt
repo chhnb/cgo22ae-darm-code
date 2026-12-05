@@ -45,7 +45,6 @@ add_llvm_component_library(LLVMCFMelder
   InstructionMatch.cpp
   MultiWayMelder.cpp
   RegionAnalyzer.cpp
-  RegionGroupingDP.cpp
   RegionMelder.cpp
   RegionReplicator.cpp
 

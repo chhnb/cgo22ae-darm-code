@@ -1,3 +1,14 @@
+; CHECK-LABEL: define amdgpu_kernel void @test_fp32_horner_const_select(
+; CHECK-NOT: br i1
+; CHECK-COUNT-1: = select i1
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @test_sequential_multiway_ladders(
+; CHECK-NOT: br i1
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @test_incomparable_sibling_subregions(
+; CHECK: sibA.head:
+; CHECK: sibB.head:
+; CHECK: ret void
 ; Regression tests for:
 ;   1. ISS-06: FP32 Horner-polynomial diamond with differing non-inline literal
 ;      constants on both arms (merging requires v_mov_b32 + v_cndmask_b32 per

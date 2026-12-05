@@ -1,3 +1,13 @@
+; CHECK-LABEL: define amdgpu_kernel void @test_switch_r2r(
+; CHECK: = select i1
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @test_opaque_tail_elseif(
+; CHECK: mw.elseif.gate:
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @test_b2r_cyclic_reject(
+; Cyclic B2R must be rejected (0 selects).
+; CHECK-NOT: = select i1
+; CHECK: ret void
 ; Test 19: General SwitchInst R2R melding, opaque-tail else-if sibling melding
 ; with structured DecisionGate + B1 bridge PHIs, and cyclic B2R rejection.
 

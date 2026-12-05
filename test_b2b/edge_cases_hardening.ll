@@ -1,3 +1,16 @@
+; CHECK-LABEL: define amdgpu_kernel void @switch_multi_direct_join_phi(
+; CHECK: mw.shared:
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @diamond_convergent_and_sdiv(
+; CHECK: b2b.then:
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @diamond_speculate_drops_nnan_ninf(
+; CHECK-NOT: br i1
+; CHECK-COUNT-2: = select i1
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @r2r_shared_dead_not(
+; CHECK: merged.bb
+; CHECK: ret void
 ; Case 16: Compiler Soundness & Hardening Edge-Case Tests
 ; Covers:
 ;  1) SwitchInst with multiple cases + default all directly targeting JoinBB:

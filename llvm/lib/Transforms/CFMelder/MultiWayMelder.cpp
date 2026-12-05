@@ -576,6 +576,7 @@ static bool recognizeLadder(BasicBlock *EntryBB, PostDominatorTree &PDT,
     return NBI && NBI->isConditional();
   };
 
+  bool ReachedTerminal = false;
   while (CurBB && Out.Arms.size() < kMultiWayMaxArms) {
     if (!SeenDispatch.insert(CurBB).second)
       return false;
@@ -664,13 +665,15 @@ static bool recognizeLadder(BasicBlock *EntryBB, PostDominatorTree &PDT,
       Out.TakeLeftOnTrue.push_back(true);
       Out.Arms.push_back(makeArm(S0, Reg0));
       Out.Arms.push_back(makeArm(S1, Reg1));
+      ReachedTerminal = true;
       break;
     } else {
       return false;
     }
   }
 
-  if (Out.Arms.size() < 3 || Out.Arms.size() > kMultiWayMaxArms)
+  if (!ReachedTerminal || Out.Arms.size() < 3 ||
+      Out.Arms.size() > kMultiWayMaxArms)
     return false;
   Out.ExceededMaxArms = (Out.Arms.size() > IntervalDPMaxArms);
 
@@ -3675,6 +3678,119 @@ bool MultiWayMelder::applyGreedyFallbackAt(
            "MultiWayMelder::applyGreedyFallbackAt generated invalid LLVM IR!");
   }
   return Changed;
+}
+
+bool MultiWayMelder::evaluateIntervalGroupingAt(
+    Function &F, BasicBlock *NodeBB, DominatorTree &DT,
+    PostDominatorTree &PDT, LoopInfo &LI, const TargetTransformInfo &TTI,
+    const GPUDivergenceAnalysis *GPUDA, AAResults *AA, bool ForceMerging,
+    double &OutGain, SmallVectorImpl<IntervalGroupSpec> &OutGroups,
+    DDGPassState *PassState) {
+  OutGain = 0.0;
+  OutGroups.clear();
+  if (MultiWayMode == MultiWayOrderMode::Off || !NodeBB)
+    return false;
+
+  MultiWayPattern MWPat;
+  if (!recognizePatternAt(NodeBB, DT, PDT, LI, GPUDA, ForceMerging, MWPat,
+                          /*AllowOverMaxArms=*/false))
+    return false;
+  const unsigned N = MWPat.Arms.size();
+  if (N < 3 || MWPat.ExceededMaxArms)
+    return false;
+
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  double OrigDisp = 0.0;
+  SmallVector<SmallVector<double, 16>, 16> Disp;
+  computeIntervalDispatchTable(MWPat, DL, OrigDisp, Disp);
+
+  SmallVector<SmallVector<double, 16>, 16> GVal(
+      N, SmallVector<double, 16>(N, -1e30));
+  SmallVector<SmallVector<SmallVector<std::string, 8>, 16>, 16> GStepKinds(
+      N, SmallVector<SmallVector<std::string, 8>, 16>(N));
+  for (unsigned K = 0; K < N; ++K)
+    GVal[K][K] = 0.0;
+
+  for (unsigned StartI = 0; StartI + 1 < N; ++StartI) {
+    ValueToValueMapTy VMap;
+    Function *TmpF = CloneFunction(&F, VMap);
+    WeakTrackingVH TmpNodeVH = VMap[NodeBB];
+    DominatorTree TmpDT(*TmpF);
+    PostDominatorTree TmpPDT(*TmpF);
+    LoopInfo TmpLI(TmpDT);
+    TargetLibraryInfoImpl TLII(Triple(TmpF->getParent()->getTargetTriple()));
+    TargetLibraryInfo TmpTLI(TLII);
+
+    if (auto *TmpNode =
+            dyn_cast_or_null<BasicBlock>(static_cast<Value *>(TmpNodeVH))) {
+      if (TmpNode->getParent() == TmpF) {
+        AssumptionCache TmpAC(*TmpF);
+        BasicAAResult TmpBAA(TmpF->getParent()->getDataLayout(), *TmpF, TmpTLI,
+                             TmpAC, &TmpDT);
+        AAResults TmpAA(TmpTLI);
+        TmpAA.addAAResult(TmpBAA);
+        MultiWayPattern TmpPat;
+        if (recognizePatternAt(TmpNode, TmpDT, TmpPDT, TmpLI, nullptr,
+                               /*Force=*/true, TmpPat,
+                               /*AllowOverMaxArms=*/false) &&
+            TmpPat.Arms.size() == N) {
+          IntervalRowResult Row = evaluateIntervalRowInSandbox(
+              TmpPat, StartI, TmpDT, TmpPDT, TmpLI, TTI, &TmpAA, F.getName(),
+              PassState);
+          for (unsigned J = StartI + 1; J < N; ++J) {
+            if (!Row.Feasible[J])
+              continue;
+            if (Row.CumOpGain[J] > GVal[StartI][J] + 1e-9) {
+              GVal[StartI][J] = Row.CumOpGain[J];
+              GStepKinds[StartI][J] = Row.StepKinds[J];
+            }
+          }
+        }
+      }
+    }
+    TmpF->eraseFromParent();
+  }
+
+  // Exact 1D interval DP over contiguous arm intervals [j..i-1].
+  SmallVector<double, 17> Best(N + 1, -1e30);
+  SmallVector<unsigned, 17> Prev(N + 1, 0);
+  Best[0] = 0.0;
+  for (unsigned I = 1; I <= N; ++I) {
+    for (unsigned J = 0; J < I; ++J) {
+      if (GVal[J][I - 1] <= -1e20)
+        continue;
+      double Cand = Best[J] + GVal[J][I - 1] - Disp[J][I - 1];
+      if (Cand > Best[I] + 1e-9) {
+        Best[I] = Cand;
+        Prev[I] = J;
+      }
+    }
+  }
+
+  double NetGain = Best[N] + OrigDisp;
+  SmallVector<IntervalGroupSpec, 8> BackGroups;
+  unsigned Cur = N;
+  bool AnyGroupMerged = false;
+  while (Cur > 0) {
+    unsigned J = Prev[Cur];
+    IntervalGroupSpec GS;
+    GS.Start = J;
+    GS.End = Cur - 1;
+    GS.OpKinds = GStepKinds[J][Cur - 1];
+    if (GS.End > GS.Start)
+      AnyGroupMerged = true;
+    BackGroups.push_back(std::move(GS));
+    Cur = J;
+  }
+  std::reverse(BackGroups.begin(), BackGroups.end());
+
+  const DARMCostModel &CM = getDARMCostModel();
+  if (!AnyGroupMerged || (!ForceMerging && !CM.isProfitableGain(NetGain)))
+    return false;
+
+  OutGain = NetGain;
+  OutGroups.assign(BackGroups.begin(), BackGroups.end());
+  return true;
 }
 
 } // namespace llvm

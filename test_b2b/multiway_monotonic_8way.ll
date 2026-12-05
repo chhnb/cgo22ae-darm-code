@@ -1,4 +1,8 @@
-; RUN: opt -cfmelder -cfmelder-b2b-mode=ddg -cfmelder-multiway-mode=auto -verify -S %s
+; 8-way monotonic ladder grouped via interval DP (eliminates 6 of 8 branches).
+; CHECK-LABEL: @test_multiway_fp4_8way(
+; CHECK-COUNT-2: br i1
+; CHECK: merged.bb
+; CHECK: ret void
 ; Test 11: 8-way monotonic FP4 quantization ladder (modeled on vLLM quant_decide).
 ; - Original: 7 divergent branches, 8 @llvm.copysign.f32 calls.
 ; - MultiWay auto/balanced: 0 branches, 1 @llvm.copysign.f32, depth-3 balanced

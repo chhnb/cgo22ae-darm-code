@@ -1,3 +1,9 @@
+; CHECK-LABEL: define amdgpu_kernel void @test_no_shadowing_and_fp64_div(
+; CHECK-NOT: br i1
+; CHECK: = select i1
+; CHECK: = fdiv double
+; CHECK: store double
+; CHECK: ret void
 ; Regression test 21:
 ; 1. Scheduler eligibility vs priority separation: an ineligible i1 comparison
 ;    (RegBias = 0, ImmediateNet <= 0) must never shadow a profitable VGPR-producing

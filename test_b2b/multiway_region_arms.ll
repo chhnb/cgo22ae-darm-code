@@ -1,3 +1,12 @@
+; CHECK-LABEL: define amdgpu_kernel void @test_switch_4way_triangle_arms(
+; CHECK: merged.bb
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @test_ladder_region_arms(
+; CHECK: merged.bb
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @test_switch_diamond_arms_with_internal_phi(
+; CHECK: merged.bb
+; CHECK: ret void
 ; Case 18: Multi-Way Isomorphic Multi-Block Acyclic SESE Region-Arm Melding
 ; Covers:
 ;   1) 4-way switch with isomorphic 2-block short-circuit triangle arms + default

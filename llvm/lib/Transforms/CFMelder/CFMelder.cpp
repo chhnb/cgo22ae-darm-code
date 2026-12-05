@@ -15,7 +15,6 @@
 #include "DARMCostModel.h"
 #include "DDGB2BMelder.h"
 #include "MultiWayMelder.h"
-#include "RegionGroupingDP.h"
 #include "RegionMelder.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -79,16 +78,10 @@ static cl::opt<bool>
     cl::desc("Do not simplify the CFG after control-flow melding"));
 
 static cl::opt<bool>
-    AuditRegionTreeDP(
-        "darm-audit-treedp", cl::init(false), cl::Hidden,
-        cl::desc("Log per-node (a/b/c) Tree DP values, chosen branches, and "
-                 "option-(c) re-evaluation counts/timing to stderr"));
-
-static cl::opt<bool>
     AuditCascadeIters(
         "darm-audit-cascade", cl::init(false), cl::Hidden,
-        cl::desc("Log cascade loop iteration count and safety-cap status per "
-                 "function"));
+        cl::desc("Log fixed-point greedy iteration count, commits, and cache "
+                 "hit rate per function"));
 
 static cl::opt<bool>
     EnablePreCanonicalize(
@@ -231,301 +224,413 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
   }
 
-  SmallPtrSet<BasicBlock *, 16> RejectedBBs;
+  // Fixed-point greedy driver with structural invalidation caching.
+  enum class GreedyCandKind {
+    TwoWay,
+    OpaqueTail,
+    GreedyFallback,
+    IntervalGroup,
+  };
 
-  // Unified RegionGroupingDP summary counters across all iterations on F
-  RegionGroupingDPStats GroupDPStats;
+  struct GreedyCandidate {
+    BasicBlock *BB = nullptr;
+    BasicBlock *ExitBB = nullptr;
+    GreedyCandKind Kind = GreedyCandKind::TwoWay;
+    double Gain = 0.0;
+    SmallVector<IntervalGroupSpec, 8> Groups;
+    SmallVector<std::pair<unsigned, unsigned>, 16> GreedyReplayPairs;
+  };
+
+  struct BBSnap {
+    size_t InstCount = 0;
+    unsigned PredCount = 0;
+    SmallVector<BasicBlock *, 4> Succs;
+    bool Divergent = true;
+    bool operator==(const BBSnap &O) const {
+      return InstCount == O.InstCount && PredCount == O.PredCount &&
+             Divergent == O.Divergent && Succs == O.Succs;
+    }
+    bool operator!=(const BBSnap &O) const { return !(*this == O); }
+  };
+
+  struct CachedEval {
+    bool Profitable = false;
+    GreedyCandidate Cand;
+    BasicBlock *ExitBB = nullptr;
+    uint64_t Version = 0;
+    SmallVector<BasicBlock *, 16> RegionBlocks;
+  };
+
+  auto captureSnaps = [&](const GPUDivergenceAnalysis *CurGPUDA) {
+    DenseMap<BasicBlock *, BBSnap> Snaps;
+    for (BasicBlock &B : F) {
+      BBSnap S;
+      S.InstCount = B.size();
+      S.PredCount = pred_size(&B);
+      for (BasicBlock *Succ : successors(&B))
+        S.Succs.push_back(Succ);
+      S.Divergent = CurGPUDA ? CurGPUDA->isDivergent(*B.getTerminator()) : true;
+      Snaps[&B] = std::move(S);
+    }
+    return Snaps;
+  };
+
+  auto computeExitBB = [&](BasicBlock *BB,
+                           const GPUDivergenceAnalysis *CurGPUDA,
+                           bool &OutIsMW) -> BasicBlock * {
+    BasicBlock *MWExit = nullptr;
+    OutIsMW = MultiWayMelder::hasCandidateAt(BB, DT, PDT, LI, CurGPUDA,
+                                             ForceMerging, MWExit);
+    auto *PNode = PDT.getNode(BB);
+    BasicBlock *IDomExit =
+        (PNode && PNode->getIDom()) ? PNode->getIDom()->getBlock() : nullptr;
+    return (OutIsMW && MWExit && PDT.dominates(MWExit, BB)) ? MWExit : IDomExit;
+  };
+
+  auto collectRegionBlocks = [&](BasicBlock *EntryBB, BasicBlock *ExitBB,
+                                 SmallVectorImpl<BasicBlock *> &Out) {
+    Out.clear();
+    for (BasicBlock &B : F) {
+      if (!DT.dominates(EntryBB, &B))
+        continue;
+      if (ExitBB && (&B == ExitBB || !PDT.dominates(ExitBB, &B)))
+        continue;
+      Out.push_back(&B);
+    }
+  };
+
+  auto evaluateAt = [&](BasicBlock *BB, BasicBlock *ExitBB, bool IsMWValid,
+                        const GPUDivergenceAnalysis *CurGPUDA,
+                        GreedyCandidate &BestAtBB) -> bool {
+    bool Found = false;
+    BestAtBB = GreedyCandidate();
+    BestAtBB.BB = BB;
+    BestAtBB.ExitBB = ExitBB;
+
+    auto consider = [&](GreedyCandidate &&C) {
+      if (!ForceMerging && C.Gain <= 1e-9)
+        return;
+      if (!Found || C.Gain > BestAtBB.Gain + 1e-9 ||
+          (std::abs(C.Gain - BestAtBB.Gain) <= 1e-9 &&
+           static_cast<int>(C.Kind) > static_cast<int>(BestAtBB.Kind))) {
+        BestAtBB = std::move(C);
+        Found = true;
+      }
+    };
+
+    if (IsMWValid) {
+      MultiWayPattern Pat;
+      if (MultiWayMelder::recognizePatternAt(BB, DT, PDT, LI, CurGPUDA,
+                                             ForceMerging, Pat,
+                                             /*AllowOverMaxArms=*/true)) {
+        if (Pat.ExceededMaxArms) {
+          double G = 0.0;
+          SmallVector<std::pair<unsigned, unsigned>, 16> Replay;
+          if (MultiWayMelder::evaluateGreedyFallbackAt(
+                  BB, DT, PDT, LI, TTI, CurGPUDA, AA, ForceMerging, G, &Replay,
+                  F.getName(), &PassState)) {
+            GreedyCandidate C;
+            C.BB = BB;
+            C.ExitBB = ExitBB;
+            C.Kind = GreedyCandKind::GreedyFallback;
+            C.Gain = G;
+            C.GreedyReplayPairs = std::move(Replay);
+            consider(std::move(C));
+          }
+        } else {
+          double G = 0.0;
+          SmallVector<IntervalGroupSpec, 8> Groups;
+          if (MultiWayMelder::evaluateIntervalGroupingAt(
+                  F, BB, DT, PDT, LI, TTI, CurGPUDA, AA, ForceMerging, G,
+                  Groups, &PassState)) {
+            GreedyCandidate C;
+            C.BB = BB;
+            C.ExitBB = ExitBB;
+            C.Kind = GreedyCandKind::IntervalGroup;
+            C.Gain = G;
+            C.Groups = std::move(Groups);
+            consider(std::move(C));
+          }
+        }
+      }
+
+      double OTGain = 0.0;
+      if (MultiWayMelder::evaluateOpaqueTailAt(BB, DT, LI, TTI, CurGPUDA, AA,
+                                               ForceMerging, OTGain,
+                                               F.getName(), &PassState)) {
+        GreedyCandidate C;
+        C.BB = BB;
+        C.ExitBB = ExitBB;
+        C.Kind = GreedyCandKind::OpaqueTail;
+        C.Gain = OTGain;
+        consider(std::move(C));
+      }
+    }
+
+    if (Utils::isValidMergeLocation(*BB, PDT)) {
+      if (!SkipUniformBranchInDDG || !CurGPUDA || ForceMerging ||
+          CurGPUDA->isDivergent(*BB->getTerminator())) {
+        RegionAnalyzer RA(BB, DT, PDT);
+        RA.computeRegionMatch();
+        if (RA.hasAnyProfitableMatch()) {
+          RegionMelder RM(RA, &TTI, CurGPUDA, AA, &LI, &PassState);
+          RM.setSandboxDryRun(true, F.getName());
+          double G = 0.0;
+          if (RM.evaluateMergeGain(0, G) && (ForceMerging || G > 1e-9)) {
+            GreedyCandidate C;
+            C.BB = BB;
+            C.ExitBB = ExitBB;
+            C.Kind = GreedyCandKind::TwoWay;
+            C.Gain = G;
+            consider(std::move(C));
+          }
+        }
+      }
+    }
+
+    return Found;
+  };
+
+  auto applyCandidate = [&](const GreedyCandidate &C,
+                            const GPUDivergenceAnalysis *CurGPUDA) -> bool {
+    bool Applied = false;
+    switch (C.Kind) {
+    case GreedyCandKind::IntervalGroup: {
+      MultiWayPattern Pat;
+      if (MultiWayMelder::recognizePatternAt(C.BB, DT, PDT, LI, CurGPUDA,
+                                             ForceMerging, Pat,
+                                             /*AllowOverMaxArms=*/false)) {
+        Applied = MultiWayMelder::applyIntervalGrouping(
+            Pat, C.Groups, DT, PDT, LI, TTI, CurGPUDA, AA, ForceMerging,
+            /*IsSandbox=*/false, F.getName(), &PassState);
+      }
+      break;
+    }
+    case GreedyCandKind::GreedyFallback:
+      Applied = MultiWayMelder::applyGreedyFallbackAt(
+          C.BB, DT, PDT, LI, TTI, CurGPUDA, AA, ForceMerging,
+          &C.GreedyReplayPairs, /*IsSandbox=*/false, F.getName(), &PassState);
+      break;
+    case GreedyCandKind::OpaqueTail:
+      Applied = MultiWayMelder::applyOpaqueTailAt(
+          C.BB, DT, PDT, LI, TTI, CurGPUDA, AA, ForceMerging,
+          /*IsSandbox=*/false, F.getName(), &PassState);
+      break;
+    case GreedyCandKind::TwoWay: {
+      if (Utils::isValidMergeLocation(*C.BB, PDT)) {
+        RegionAnalyzer RA(C.BB, DT, PDT);
+        RA.computeRegionMatch();
+        if (RA.hasAnyProfitableMatch()) {
+          RegionMelder RM(RA, &TTI, CurGPUDA, AA, &LI, &PassState);
+          Applied = RM.merge(0);
+        }
+      }
+      break;
+    }
+    }
+    if (Applied) {
+      if (!NoSimplifyCFGAfterMelding)
+        Utils::simplifyFunction(F, TTI);
+      DT.recalculate(F);
+      PDT.recalculate(F);
+      LI.releaseMemory();
+      LI.analyze(DT);
+    }
+    return Applied;
+  };
+
+  SmallPtrSet<BasicBlock *, 16> RejectedBBs;
+  DenseMap<BasicBlock *, CachedEval> CandCache;
+  uint64_t IRVersion = 1;
+  uint64_t CacheHits = 0;
+  uint64_t CacheMisses = 0;
+  unsigned Commits = 0;
+
   const unsigned InitialBBCount = static_cast<unsigned>(F.size());
   const unsigned MaxCascadeIters = std::max(256u, 4u * InitialBBCount);
   unsigned CascadeIters = 0;
 
-  // Termination argument for the cascade loop:
-  //   The loop continues only when `LocalChange` is true, i.e. at least one
-  //   profitable merge was committed during the iteration (each committed merge
-  //   eliminates a divergent branch/region or strictly increases cumulative
-  //   NetGain on a finite CFG). Within an iteration, any evaluated branch that
-  //   yields no profitable merge is inserted into `RejectedBBs`, so `RejectedBBs`
-  //   grows monotonically until either a merge commits or all candidate branches
-  //   are rejected and the loop terminates. Reaching `MaxCascadeIters` therefore
-  //   indicates a non-convergence bug rather than normal execution.
+  std::unique_ptr<GPUDivergenceAnalysis> GPUDA;
+  if (TTI.hasBranchDivergence())
+    GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
+
   do {
     if (CascadeIters >= MaxCascadeIters) {
       report_fatal_error(
-          "CFMelder cascade loop failed to converge within " +
-          Twine(MaxCascadeIters) + " iterations on function '" + F.getName() +
-          "' (non-convergence bug)");
+          "CFMelder fixed-point greedy loop exceeded MaxCascadeIters (" +
+          Twine(MaxCascadeIters) + ") on function '" + F.getName() + "'");
     }
     ++CascadeIters;
     LocalChange = false;
 
-    std::unique_ptr<GPUDivergenceAnalysis> GPUDA;
-    if (TTI.hasBranchDivergence()) {
-      GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
+    // Assign deterministic RPO indices for tie-breaking equal gains.
+    ReversePostOrderTraversal<Function *> RPOT(&F);
+    DenseMap<BasicBlock *, unsigned> RPOIndex;
+    SmallVector<BasicBlock *, 64> RPOOrder;
+    for (BasicBlock *BB : RPOT) {
+      RPOIndex[BB] = static_cast<unsigned>(RPOOrder.size());
+      RPOOrder.push_back(BB);
     }
 
-    {
-      //===----------------------------------------------------------------===//
-      // Principled 3-Option Bottom-Up Tree DP over the SESE Nesting Forest
-      //
-      // Optimality scope:
-      //   "Optimal" is defined strictly over the 3-option (a)/(b)/(c)
-      //   recurrence below with respect to the additive GPU NetGain objective
-      //   returned by RegionMelder::evaluateMergeGain() (loop-depth weighted
-      //   B2B NetGain, R2R RegionNetGain, and B2R B2RNetGain under the active
-      //   Stage-1 matcher). Because option (c) fixes each child to its optimal
-      //   subplan rather than enumerating suboptimal child combinations, this
-      //   is optimal within the (a)/(b)/(c) policy space, not an exhaustive
-      //   search over all child-subplan combinations.
-      //   No benchmark-specific or structural-guess heuristics are used.
-      //
-      // For each SESE merge-location node N in a non-trivial nesting tree
-      // (|T| >= 2), let Children(N) be its immediate nested SESE merge
-      // locations (pairwise disjoint subtrees). We compute:
-      //   (a) Skip N:
-      //       Val_a(N) = sum_{c in Children(N)} DP[c],
-      //       Plan_a(N) = concat_{c in Children(N)} Plan[c].
-      //   (b) Merge N directly on the original CFG (children are skipped):
-      //       Val_b(N) = Gain_N(orig CFG),
-      //       Plan_b(N) = [N] (if Val_b(N) > 0).
-      //   (c) First apply optimal child plans Plan_a(N) on a cloned sandbox
-      //       CFG of F (with CFG simplification + DT/PDT/LI/GPUDA/BasicAA),
-      //       then re-run RegionAnalyzer + evaluateMergeGain on N in that
-      //       post-children CFG:
-      //       Val_c(N) = Val_a(N) + Gain_N(post-children CFG),
-      //       Plan_c(N) = Plan_a(N) + [N] (if Gain_N(post-children) > 0).
-      //       (If Plan_a(N) is empty, post-children CFG == orig CFG so (c)
-      //       reduces to (b) with 0 clones. If post-children RegionAnalyzer
-      //       produces the exact same matched block pairs and instruction
-      //       counts as (b), Gain_N is reused from (b) without re-evaluating.)
-      //   DP[N] = max(Val_a(N), Val_b(N), Val_c(N)).
-      //===----------------------------------------------------------------===//
+    bool HasBest = false;
+    GreedyCandidate BestCand;
+    unsigned BestRPO = std::numeric_limits<unsigned>::max();
 
-      // 1. Collect all non-rejected valid divergent merge locations (both
-      //    2-way B2B/R2R/B2R entries and multi-way switch/ladder/opaque-tail
-      //    entries unified under the same SESE nesting forest).
-      SmallVector<BasicBlock *, 64> CandBBs;
-      SmallVector<BasicBlock *, 64> CandExits;
-      for (BasicBlock *BBPtr : post_order(&F)) {
-        if (RejectedBBs.count(BBPtr))
-          continue;
-        bool IsRMValid = Utils::isValidMergeLocation(*BBPtr, PDT);
-        BasicBlock *MWExit = nullptr;
-        bool IsMWValid = MultiWayMelder::hasCandidateAt(
-            BBPtr, DT, PDT, LI, GPUDA.get(), ForceMerging, MWExit);
-        if (!IsRMValid && !IsMWValid)
-          continue;
-        if (!IsMWValid && SkipUniformBranchInDDG && GPUDA && !ForceMerging &&
-            !GPUDA->isDivergent(*BBPtr->getTerminator())) {
-          RejectedBBs.insert(BBPtr);
-          continue;
-        }
-        auto *PNode = PDT.getNode(BBPtr);
-        BasicBlock *IDomExit =
-            (PNode && PNode->getIDom()) ? PNode->getIDom()->getBlock() : nullptr;
-        BasicBlock *ExitBB =
-            (IsMWValid && MWExit && PDT.dominates(MWExit, BBPtr)) ? MWExit
-                                                                  : IDomExit;
-        CandBBs.push_back(BBPtr);
-        CandExits.push_back(ExitBB);
-      }
+    for (BasicBlock *BB : RPOOrder) {
+      if (RejectedBBs.count(BB))
+        continue;
 
-      unsigned NC = CandBBs.size();
-      SmallVector<int, 64> Parent(NC, -1);
-      SmallVector<SmallVector<unsigned, 4>, 64> Children(NC);
-      for (unsigned V = 0; V < NC; ++V) {
-        int BestP = -1;
-        for (unsigned U = 0; U < NC; ++U) {
-          if (U == V)
-            continue;
-          if (!DT.dominates(CandBBs[U], CandBBs[V]))
-            continue;
-          BasicBlock *ExU = CandExits[U];
-          if (ExU && (CandBBs[V] == ExU || !PDT.dominates(ExU, CandBBs[V])))
-            continue;
-          if (BestP < 0 || DT.dominates(CandBBs[BestP], CandBBs[U]))
-            BestP = static_cast<int>(U);
-        }
-        if (BestP >= 0) {
-          Parent[V] = BestP;
-          Children[BestP].push_back(V);
-        }
-      }
-
-      // Build BB-keyed children map so RegionGroupingDP can query direct
-      // children and per-arm descendants cleanly.
-      DenseMap<BasicBlock *, SmallVector<BasicBlock *, 4>> AllChildrenMap;
-      for (unsigned U = 0; U < NC; ++U) {
-        auto &Vec = AllChildrenMap[CandBBs[U]];
-        for (unsigned C : Children[U])
-          Vec.push_back(CandBBs[C]);
-      }
-
-      // 2. Solve every nested tree (|T| >= 2) bottom-up via RegionGroupingDP.
-      struct RootPlanEntry {
-        BasicBlock *RootBB = nullptr;
-        double TopGain = 0.0;
-        SmallVector<TreePlanStep, 16> Plan;
-      };
-      SmallVector<RootPlanEntry, 16> ChosenRoots;
-      SmallVector<BasicBlock *, 64> IsolatedSingletons;
-      for (unsigned R = 0; R < NC; ++R) {
-        if (Parent[R] >= 0)
-          continue;
-        if (Children[R].empty()) {
-          IsolatedSingletons.push_back(CandBBs[R]);
-          continue;
-        }
-        SmallVector<unsigned, 16> PostNodes;
-        std::function<void(unsigned)> collectPost = [&](unsigned U) {
-          for (unsigned C : Children[U])
-            collectPost(C);
-          PostNodes.push_back(U);
-        };
-        collectPost(R);
-
-        DenseMap<BasicBlock *, double> NodeDP;
-        DenseMap<BasicBlock *, SmallVector<TreePlanStep, 16>> NodeBestPlan;
-        RegionGroupingNodeResult RootRes;
-
-        for (unsigned U : PostNodes) {
-          BasicBlock *UBB = CandBBs[U];
-          const auto &DirCh = AllChildrenMap[UBB];
-          RegionGroupingNodeResult NRes = RegionGroupingDP::solveNode(
-              F, UBB, DT, PDT, LI, TTI, GPUDA.get(), AA,
-              ForceMerging, SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
-              AuditRegionTreeDP, NodeDP, NodeBestPlan, DirCh, AllChildrenMap,
-              GroupDPStats, &PassState);
-          NodeDP[UBB] = NRes.BestGain;
-          NodeBestPlan[UBB] = NRes.BestPlan;
-          if (U == R)
-            RootRes = std::move(NRes);
-        }
-
-        BasicBlock *RBB = CandBBs[R];
-        if (RootRes.BestGain <= 0.0 || RootRes.BestPlan.empty()) {
-          for (unsigned U : PostNodes)
-            RejectedBBs.insert(CandBBs[U]);
-        } else {
-          RootPlanEntry Entry;
-          Entry.RootBB = RBB;
-          Entry.TopGain = RootRes.BestGain;
-          Entry.Plan = std::move(RootRes.BestPlan);
-          ChosenRoots.push_back(std::move(Entry));
-        }
-      }
-
-      // 3. Solve all non-rejected isolated singletons via RegionGroupingDP,
-      //    sort all chosen roots + singletons by TopGain descending, and commit
-      //    the whole-function plan in one sweep before the next iteration.
-      DenseMap<BasicBlock *, double> EmptyDP;
-      DenseMap<BasicBlock *, SmallVector<TreePlanStep, 16>> EmptyPlans;
-      SmallVector<BasicBlock *, 0> NoChildren;
-      for (BasicBlock *BBPtr : IsolatedSingletons) {
-        if (RejectedBBs.count(BBPtr))
-          continue;
-        RegionGroupingNodeResult SRes = RegionGroupingDP::solveNode(
-            F, BBPtr, DT, PDT, LI, TTI, GPUDA.get(), AA,
-            ForceMerging, SkipUniformBranchInDDG, NoSimplifyCFGAfterMelding,
-            AuditRegionTreeDP, EmptyDP, EmptyPlans, NoChildren,
-            AllChildrenMap, GroupDPStats, &PassState);
-        if (SRes.MergedAtNode && SRes.BestGain > 0.0 &&
-            !SRes.BestPlan.empty()) {
-          RootPlanEntry Entry;
-          Entry.RootBB = BBPtr;
-          Entry.TopGain = SRes.BestGain;
-          Entry.Plan = std::move(SRes.BestPlan);
-          ChosenRoots.push_back(std::move(Entry));
-        } else {
-          RejectedBBs.insert(BBPtr);
-        }
-      }
-
-      if (!ChosenRoots.empty()) {
-        std::stable_sort(
-            ChosenRoots.begin(), ChosenRoots.end(),
-            [](const RootPlanEntry &A, const RootPlanEntry &B) {
-              return A.TopGain > B.TopGain;
-            });
-
-        SmallVector<TreePlanStep, 64> FinalSteps;
-        for (const auto &RE : ChosenRoots)
-          FinalSteps.append(RE.Plan.begin(), RE.Plan.end());
-
-        SmallVector<std::pair<WeakTrackingVH, const TreePlanStep *>, 64>
-            ExecSteps;
-        ExecSteps.reserve(FinalSteps.size());
-        for (const TreePlanStep &St : FinalSteps)
-          ExecSteps.push_back({St.BB, &St});
-        bool AnyCommitted = false;
-        for (auto &ES : ExecSteps) {
-          auto *BB =
-              dyn_cast_or_null<BasicBlock>(static_cast<Value *>(ES.first));
-          if (!BB || BB->getParent() != &F)
-            continue;
-          if (AnyCommitted && TTI.hasBranchDivergence())
-            GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI,
-                                                            TTI);
-          if (RegionGroupingDP::applyStep(
-                  F, *ES.second, BB, DT, PDT, LI, TTI, GPUDA.get(), AA,
-                  ForceMerging, SkipUniformBranchInDDG,
-                  NoSimplifyCFGAfterMelding, /*IsSandbox=*/false,
-                  F.getName(), &PassState)) {
-            AnyCommitted = true;
-            LocalChange = true;
-          } else {
-            RejectedBBs.insert(BB);
-          }
-        }
-        if (LocalChange) {
-          Changed |= LocalChange;
-          continue;
-        }
-      }
-      if (LocalChange) {
-        Changed |= LocalChange;
+      bool IsRMValid = Utils::isValidMergeLocation(*BB, PDT);
+      bool IsMWValid = false;
+      BasicBlock *ExitBB = computeExitBB(BB, GPUDA.get(), IsMWValid);
+      if (!IsRMValid && !IsMWValid)
+        continue;
+      if (!IsMWValid && SkipUniformBranchInDDG && GPUDA && !ForceMerging &&
+          !GPUDA->isDivergent(*BB->getTerminator())) {
+        RejectedBBs.insert(BB);
         continue;
       }
+
+      auto It = CandCache.find(BB);
+      if (It != CandCache.end()) {
+        ++CacheHits;
+      } else {
+        ++CacheMisses;
+        CachedEval Entry;
+        Entry.ExitBB = ExitBB;
+        Entry.Version = IRVersion;
+        collectRegionBlocks(BB, ExitBB, Entry.RegionBlocks);
+        Entry.Profitable =
+            evaluateAt(BB, ExitBB, IsMWValid, GPUDA.get(), Entry.Cand);
+        It = CandCache.insert({BB, std::move(Entry)}).first;
+      }
+
+      if (!It->second.Profitable)
+        continue;
+
+      const GreedyCandidate &C = It->second.Cand;
+      unsigned CurRPO = RPOIndex[BB];
+      if (!HasBest || C.Gain > BestCand.Gain + 1e-9 ||
+          (std::abs(C.Gain - BestCand.Gain) <= 1e-9 && CurRPO < BestRPO)) {
+        HasBest = true;
+        BestCand = C;
+        BestRPO = CurRPO;
+      }
     }
-    Changed |= LocalChange;
+
+    if (!HasBest)
+      break;
+
+    // Snapshot pre-commit CFG/instructions and identify modified region +
+    // ancestor candidates so untouched candidates stay cached.
+    auto PreSnaps = captureSnaps(GPUDA.get());
+    SmallPtrSet<BasicBlock *, 32> PreModifiedRegion;
+    {
+      SmallVector<BasicBlock *, 16> RegBBs;
+      collectRegionBlocks(BestCand.BB, BestCand.ExitBB, RegBBs);
+      for (BasicBlock *B : RegBBs)
+        PreModifiedRegion.insert(B);
+      PreModifiedRegion.insert(BestCand.BB);
+      if (BestCand.ExitBB)
+        PreModifiedRegion.insert(BestCand.ExitBB);
+    }
+
+    SmallPtrSet<BasicBlock *, 32> InvalidateSet;
+    InvalidateSet.insert(BestCand.BB);
+    for (const auto &KV : CandCache) {
+      BasicBlock *CandBB = KV.first;
+      const CachedEval &E = KV.second;
+      if (PreModifiedRegion.count(CandBB) ||
+          (E.ExitBB && PreModifiedRegion.count(E.ExitBB)) ||
+          DT.dominates(CandBB, BestCand.BB)) {
+        InvalidateSet.insert(CandBB);
+        continue;
+      }
+      for (BasicBlock *RB : E.RegionBlocks) {
+        if (PreModifiedRegion.count(RB)) {
+          InvalidateSet.insert(CandBB);
+          break;
+        }
+      }
+    }
+
+    if (applyCandidate(BestCand, GPUDA.get())) {
+      LocalChange = true;
+      Changed = true;
+      ++Commits;
+      ++IRVersion;
+      if (ForceMerging)
+        RejectedBBs.insert(BestCand.BB);
+
+      if (TTI.hasBranchDivergence())
+        GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
+
+      auto PostSnaps = captureSnaps(GPUDA.get());
+      SmallPtrSet<BasicBlock *, 32> LiveBBs;
+      SmallPtrSet<BasicBlock *, 32> ChangedBBs;
+      for (BasicBlock &B : F) {
+        LiveBBs.insert(&B);
+        auto ItPre = PreSnaps.find(&B);
+        if (ItPre == PreSnaps.end() || ItPre->second != PostSnaps[&B])
+          ChangedBBs.insert(&B);
+      }
+
+      // Drop invalidated, erased, or CFG-modified entries from CandCache.
+      SmallVector<BasicBlock *, 32> ToErase;
+      for (const auto &KV : CandCache) {
+        BasicBlock *CandBB = KV.first;
+        const CachedEval &E = KV.second;
+        if (!LiveBBs.count(CandBB) || InvalidateSet.count(CandBB) ||
+            ChangedBBs.count(CandBB)) {
+          ToErase.push_back(CandBB);
+          continue;
+        }
+        bool CurMW = false;
+        BasicBlock *CurExit = computeExitBB(CandBB, GPUDA.get(), CurMW);
+        if (CurExit != E.ExitBB || (E.ExitBB && !LiveBBs.count(E.ExitBB))) {
+          ToErase.push_back(CandBB);
+          continue;
+        }
+        for (BasicBlock *RB : E.RegionBlocks) {
+          if (!LiveBBs.count(RB) || ChangedBBs.count(RB)) {
+            ToErase.push_back(CandBB);
+            break;
+          }
+        }
+      }
+      for (BasicBlock *BB : ToErase)
+        CandCache.erase(BB);
+
+      // Re-allow previously rejected blocks if their CFG changed.
+      SmallVector<BasicBlock *, 16> Unreject;
+      for (BasicBlock *RBB : RejectedBBs) {
+        if (!LiveBBs.count(RBB) || ChangedBBs.count(RBB))
+          Unreject.push_back(RBB);
+      }
+      for (BasicBlock *RBB : Unreject)
+        RejectedBBs.erase(RBB);
+    } else {
+      RejectedBBs.insert(BestCand.BB);
+      CandCache.erase(BestCand.BB);
+      LocalChange = true; // Continue evaluating remaining candidates.
+    }
   } while (LocalChange);
 
   if (AuditCascadeIters) {
+    uint64_t TotalLookups = CacheHits + CacheMisses;
+    double HitRate = TotalLookups > 0
+                         ? (100.0 * static_cast<double>(CacheHits) /
+                            static_cast<double>(TotalLookups))
+                         : 0.0;
     errs() << "AUDIT_CASCADE fn=" << F.getName()
            << " init_bbs=" << InitialBBCount
            << " iters=" << CascadeIters
+           << " commits=" << Commits
+           << " cache_hits=" << CacheHits
+           << " cache_misses=" << CacheMisses
+           << " hit_rate=" << format("%.2f", HitRate)
            << " cap=" << MaxCascadeIters
            << " hit_cap=0\n";
-  }
-
-  if (AuditRegionTreeDP &&
-      (GroupDPStats.TotalNodes > 0 || GroupDPStats.Sandboxes > 0)) {
-    std::string HistStr;
-    raw_string_ostream HOS(HistStr);
-    SmallVector<std::pair<unsigned, unsigned>, 8> HItems(
-        GroupDPStats.ArmCountHist.begin(), GroupDPStats.ArmCountHist.end());
-    std::sort(HItems.begin(), HItems.end());
-    HOS << "{";
-    for (unsigned I = 0; I < HItems.size(); ++I) {
-      if (I > 0)
-        HOS << ",";
-      HOS << HItems[I].first << ":" << HItems[I].second;
-    }
-    HOS << "}";
-    errs() << "AUDIT_TREEDP_SUMMARY fn=" << F.getName()
-           << " nodes=" << GroupDPStats.TotalNodes
-           << " clones=" << GroupDPStats.Sandboxes
-           << " op_calls=" << GroupDPStats.OpCalls
-           << " reeval=" << GroupDPStats.Reevals
-           << " reused=" << GroupDPStats.Reused
-           << " mw_nodes=" << GroupDPStats.MultiWayNodes
-           << " greedy_fb=" << GroupDPStats.GreedyFallbacks
-           << " elseif_cmp=" << GroupDPStats.ElseIfCompetes
-           << " elseif_diff=" << GroupDPStats.ElseIfDiffs
-           << " n_hist=" << HOS.str()
-           << " total_ms=" << format("%.2f", GroupDPStats.TotalEvalMs)
-           << " choices_a=" << GroupDPStats.ChoicesA
-           << " choices_b=" << GroupDPStats.ChoicesB
-           << " choices_c=" << GroupDPStats.ChoicesC << "\n";
   }
 
   // Canonicalize PHI incoming-block order deterministically by Function BB

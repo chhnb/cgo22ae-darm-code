@@ -173,29 +173,43 @@ def ensure_tag_binary(name: str, cache_dir: Path, rebuild: bool = False) -> Path
     return cached
 
 
-def run_unit_tests(opt_v43: Path):
+def run_unit_tests(opt_bin: Path):
     lls = sorted((REPO_ROOT / "test_b2b").glob("*.ll"))
     assert lls, "No test_b2b/*.ll files found"
+    fc_bin = opt_bin.parent / "FileCheck"
+    if not fc_bin.exists():
+        fc_bin = REPO_ROOT / "build/bin/FileCheck"
+    assert fc_bin.exists(), f"FileCheck binary not found at {fc_bin}"
     modes = [
-        ("builtin-ILP+insts", ["-cfmelder", "-darm-cost-mode=insts"]),
-        ("builtin-ILP+TreeDP", ["-cfmelder"]),
-        ("LagFlow", ["-cfmelder", "-darm-use-builtin-ilp=false"]),
+        ("ILP+cycles", ["-cfmelder"], True),
+        ("LagFlow+cycles", ["-cfmelder", "-darm-use-builtin-ilp=false"], True),
+        ("ILP+insts", ["-cfmelder", "-darm-cost-mode=insts"], False),
     ]
     passed = 0
     total = len(lls) * len(modes)
     for ll in lls:
-        is_multi_arch = (ll.name == "22_multi_arch_occupancy_profiles.ll")
-        for mname, flags in modes:
-            extra = ["-darm-cost-mode=insts"] if (is_multi_arch and "-darm-cost-mode=insts" not in flags) else []
-            run_cmd([opt_v43] + flags + extra + ["-verify", ll, "-disable-output"], timeout=120)
+        is_non906 = (ll.name == "non_gfx906_cycles_guard.ll")
+        for mname, flags, check_fc in modes:
+            extra = ["-darm-cost-mode=insts"] if (is_non906 and "-darm-cost-mode=insts" not in flags) else []
+            p = run_cmd([opt_bin, "-S"] + flags + extra + ["-verify", ll], timeout=120)
+            if check_fc:
+                pfc = subprocess.run(
+                    [str(fc_bin), str(ll)],
+                    input=p.stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                )
+                assert pfc.returncode == 0, f"FileCheck FAILED on {ll.name} ({mname}):\n{pfc.stderr[-600:]}"
             passed += 1
-        if is_multi_arch:
-            p = run_cmd([opt_v43, "-cfmelder", "-darm-cost-mode=cycles",
+        if is_non906:
+            p = run_cmd([opt_bin, "-cfmelder", "-darm-cost-mode=cycles",
                          ll, "-disable-output"], timeout=120, check=False)
             assert p.returncode != 0 and "only calibrated for gfx906" in p.stderr, (
                 f"Expected non-gfx906 fatal error in cycles mode on {ll.name}, got rc={p.returncode}\n{p.stderr[-400:]}"
             )
-    print(f"[unit] {passed}/{total} PASS ({len(lls)} tests x 3 modes + non-gfx906 guard check)", flush=True)
+    print(f"[unit] {passed}/{total} PASS ({len(lls)} FileCheck tests x 3 modes + non-gfx906 guard check)", flush=True)
 
 
 def generate_all_irs(

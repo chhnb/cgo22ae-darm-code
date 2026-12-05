@@ -1,3 +1,13 @@
+; CHECK-LABEL: define amdgpu_kernel void @diamond_negated_cond(
+; CHECK-NOT: br i1
+; CHECK-COUNT-2: = select i1
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @ladder_4way_prefix_or(
+; CHECK: merged.bb
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @r2r_flipped_negated_cond(
+; CHECK: merged.bb
+; CHECK: ret void
 ; Case 14: Clean IR CodeGen Canonicalization Tests
 ; Covers:
 ;  1) Divergent diamond with negated condition (`xor i1 %cmp, true`):

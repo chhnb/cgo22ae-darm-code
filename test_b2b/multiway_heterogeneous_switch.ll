@@ -1,4 +1,8 @@
-; RUN: opt -cfmelder -cfmelder-b2b-mode=ddg -cfmelder-multiway-mode=auto -verify -S %s
+; Heterogeneous switch keeps cold arm separate and merges compatible arms.
+; CHECK-LABEL: @test_multiway_hetero_switch(
+; CHECK: arm7_cold:
+; CHECK: merged.bb
+; CHECK: ret void
 ; Test 12: Heterogeneous 8-way switch demonstrating Cost-Guided Clustering + Early Stop.
 ; - Cluster A (cases 0, 2, 5, 7): heavy global load + FMA + global store on %A
 ; - Cluster B (cases 1, 4): heavy global load + sqrt + fdiv + store on %B

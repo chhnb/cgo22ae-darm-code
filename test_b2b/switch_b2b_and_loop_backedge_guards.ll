@@ -1,3 +1,14 @@
+; CHECK-LABEL: define amdgpu_kernel void @b2b_non_diamond_switch_left(
+; CHECK: merged.branch.split
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @b2b_non_diamond_branch_left_switch_right(
+; CHECK-NOT: br i1
+; CHECK-COUNT-1: = select i1
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @opaque_tail_separate_loop_header_guard(
+; Separate loop header must not merge (0 selects).
+; CHECK-NOT: = select i1
+; CHECK: ret void
 ; Regression test 23:
 ; 1) Non-diamond single-BB melds where one or both blocks end in SwitchInst
 ;    (both (SwitchInst, BranchInst) and (BranchInst, SwitchInst), plus negated

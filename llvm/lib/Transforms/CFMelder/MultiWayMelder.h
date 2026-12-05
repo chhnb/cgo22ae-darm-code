@@ -50,11 +50,10 @@ struct MultiWayPattern {
 };
 
 /// Specification of one contiguous interval cluster [Start..End] produced by
-/// RegionGroupingDP.
+/// multi-way interval grouping.
 struct IntervalGroupSpec {
   unsigned Start = 0; // Inclusive arm index
   unsigned End = 0;   // Inclusive arm index
-  bool UseBestVersion = false; // false = orig(A_k), true = best(A_k)
   SmallVector<std::string, 8> OpKinds; // Per-step op ("B2B"/"B2R"/"R2B"/"R2R")
 };
 
@@ -115,6 +114,15 @@ public:
       MultiWayPattern &SandboxPat, unsigned StartIdx, DominatorTree &DT,
       PostDominatorTree &PDT, LoopInfo &LI, const TargetTransformInfo &TTI,
       AAResults *AA, StringRef OrigFnName = "",
+      DDGPassState *PassState = nullptr);
+
+  /// Evaluate exact 1D interval grouping DP for a multi-way pattern at NodeBB
+  /// (3 <= N <= getMaxIntervalDPArms()) on the current IR.
+  static bool evaluateIntervalGroupingAt(
+      Function &F, BasicBlock *NodeBB, DominatorTree &DT,
+      PostDominatorTree &PDT, LoopInfo &LI, const TargetTransformInfo &TTI,
+      const GPUDivergenceAnalysis *GPUDA, AAResults *AA, bool ForceMerging,
+      double &OutGain, SmallVectorImpl<IntervalGroupSpec> &OutGroups,
       DDGPassState *PassState = nullptr);
 
   /// Execute a chosen contiguous interval grouping plan Groups on Pat's

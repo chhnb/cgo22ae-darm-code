@@ -1,3 +1,8 @@
+; Unprofitable merge: must NOT merge (keep original divergent branch and 0 selects).
+; CHECK-LABEL: define amdgpu_kernel void @unprofitable_trap(
+; CHECK: br i1
+; CHECK-NOT: = select i1
+; CHECK: ret void
 ; Case 4: Unprofitable merge trap (unrelated operands on cheap ALU + incompatible side effects)
 ; DARM blindly commits merges that add selects and split CFG; DDG NetGain rejects cleanly!
 target datalayout = "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-ni:7"

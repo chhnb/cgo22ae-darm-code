@@ -1,3 +1,12 @@
+; B2R merge guards global store via predication.split without unsafe speculation.
+; CHECK-LABEL: define amdgpu_kernel void @test_b2r_safe_global_store(
+; CHECK: predication.split:
+; CHECK: store float
+; CHECK: predication.tail:
+; CHECK: = select i1
+; CHECK: merged.bb4:
+; CHECK: = select i1
+; CHECK: ret void
 ; Test 10 (P1): Safe B2R Global Store Guard.
 ; Left is a single BB matching right.inner (heavy global loads + fma + store).
 ; Right is a region whose entry has a global memory store to %side_out (NOT

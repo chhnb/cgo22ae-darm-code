@@ -1788,53 +1788,35 @@ void RegionMelder::mergeOutsideDefsAtEntry() {
   // recompute control-flow analyses
   MA.recomputeControlFlowAnalyses();
 
-  // check if there are any def-use chains that are broken
+  // Check all blocks dominated by the divergent branch (outside UnifyingBB)
+  // for def-use chains broken by merging at UnifyingBB.
   for (auto &BB : *MA.getParentFunction()) {
-    // only need to check basic blocks detween top entry and unify BB
     if (MA.getDT()->dominates(MA.getDivergentBlock(), &BB) &&
-        MA.getPDT()->dominates(UnifyingBB, &BB)) {
-      // iterate over all users and check for broken def-uses
+        &BB != UnifyingBB && !MA.getDT()->dominates(UnifyingBB, &BB)) {
       for (auto &Def : make_range(BB.begin(), BB.end())) {
         SmallVector<Instruction *, 32> BrokenUsers;
         for (auto &Use : make_range(Def.use_begin(), Def.use_end())) {
           Instruction *User = dyn_cast<Instruction>(Use.getUser());
-          // User->print(errs()); errs() << "\n";
-          if (!MA.getDT()->dominates(&Def, Use)) {
-
+          if (User && !MA.getDT()->dominates(&Def, Use) &&
+              MA.getDT()->dominates(UnifyingBB, User->getParent())) {
             BrokenUsers.push_back(User);
           }
         }
         PHINode *NewUnifyingPHI = nullptr;
         for (Instruction *BrokenUser : BrokenUsers) {
-          // errs() << "borken user\n";
-          // add a new phi node in the unifying block
           if (!NewUnifyingPHI) {
             NewUnifyingPHI = PHINode::Create(Def.getType(), 0, "unify.phi",
                                               &*UnifyingBB->begin());
-
-            BasicBlock *TopLeftSucc =
-                MA.getDivergentBlock()->getTerminator()->getSuccessor(0);
-            // which path the def is in?
-            bool DefInLeft = MA.getDT()->dominates(TopLeftSucc, Def.getParent());
-
-            // add incoming values for phi
-            if (DefInLeft) {
-              for (auto &LeftPred : LeftEntryPreds) {
-                NewUnifyingPHI->addIncoming(&Def, LeftPred);
+            auto addPreds = [&](const SmallVectorImpl<BasicBlock *> &Preds) {
+              for (BasicBlock *Pred : Preds) {
+                Value *InVal = MA.getDT()->dominates(Def.getParent(), Pred)
+                                   ? static_cast<Value *>(&Def)
+                                   : llvm::UndefValue::get(Def.getType());
+                NewUnifyingPHI->addIncoming(InVal, Pred);
               }
-              for (auto &RightPred : RightEntryPreds) {
-                NewUnifyingPHI->addIncoming(
-                    llvm::UndefValue::get(NewUnifyingPHI->getType()), RightPred);
-              }
-            } else {
-              for (auto &LeftPred : LeftEntryPreds) {
-                NewUnifyingPHI->addIncoming(
-                    llvm::UndefValue::get(NewUnifyingPHI->getType()), LeftPred);
-              }
-              for (auto &RightPred : RightEntryPreds) {
-                NewUnifyingPHI->addIncoming(&Def, RightPred);
-              }
-            }
+            };
+            addPreds(LeftEntryPreds);
+            addPreds(RightEntryPreds);
           }
           BrokenUser->replaceUsesOfWith(&Def, NewUnifyingPHI);
         }

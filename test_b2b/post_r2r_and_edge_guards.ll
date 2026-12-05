@@ -1,3 +1,13 @@
+; CHECK-LABEL: define amdgpu_kernel void @test_opaque_tail_backedge_guard(
+; Backedge-guarded opaque tail must not merge (0 selects).
+; CHECK-NOT: = select i1
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @test_cold_switch_in_loop_kernel(
+; CHECK: mw.shared
+; CHECK: ret void
+; CHECK-LABEL: define amdgpu_kernel void @test_post_r2r_nested_switch(
+; CHECK: = select i1
+; CHECK: ret void
 ; Test 20: Regression coverage for recent CFMelder hardening & post-R2R passes:
 ;   1) tryMeldOpaqueTailElseIfPair backedge guard (TailBB == B0 must not break dominance)
 ;   2) MultiWayMelder single-block SwitchInst in a kernel containing a separate loop
