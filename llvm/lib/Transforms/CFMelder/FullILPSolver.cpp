@@ -74,6 +74,40 @@ computeSegKinds(unsigned NL, unsigned NR, const std::vector<uint8_t> &GL,
   return Kinds;
 }
 
+static std::vector<unsigned>
+computeGuardScores(const Stage1Instance &Inst, const std::vector<uint8_t> &GL,
+                   const std::vector<uint8_t> &GR,
+                   const std::vector<unsigned> &HL,
+                   const std::vector<unsigned> &HR, unsigned Layers) {
+  std::vector<unsigned> Scores(Layers);
+  for (unsigned U = 0; U < Inst.GuardScoresL.size(); ++U)
+    if (GL[U])
+      Scores[HL[U]] += Inst.GuardScoresL[U];
+  for (unsigned V = 0; V < Inst.GuardScoresR.size(); ++V)
+    if (GR[V])
+      Scores[HR[V]] += Inst.GuardScoresR[V];
+  return Scores;
+}
+
+static double guardSplitCost(const Stage1Instance &Inst,
+                             const FullILPConfig &Cfg,
+                             const std::vector<uint8_t> &GL,
+                             const std::vector<uint8_t> &GR,
+                             const std::vector<unsigned> &HL,
+                             const std::vector<unsigned> &HR,
+                             const std::vector<std::string> &Kinds,
+                             unsigned Num1Way, unsigned Num2Way) {
+  double Cost = Cfg.CostSplit1Way * Num1Way + Cfg.CostSplit2Way * Num2Way;
+  if (Cfg.RetainedExtra1Way == 0.0 && Cfg.RetainedExtra2Way == 0.0)
+    return Cost;
+  auto Scores = computeGuardScores(Inst, GL, GR, HL, HR, Kinds.size());
+  for (unsigned K = 0; K < Kinds.size(); ++K)
+    if (Scores[K] >= llvm::DARMCostModel::GuardSkipThreshold)
+      Cost += Kinds[K] == "2way" ? Cfg.RetainedExtra2Way
+                                : Cfg.RetainedExtra1Way;
+  return Cost;
+}
+
 /// Find a minimal cycle of matched pairs (u, v) in the contracted graph
 /// (G_L U G_R) / M via shortest-path BFS from each matched supernode back to
 /// itself. Returns empty vector iff contracted graph is acyclic.
@@ -202,7 +236,6 @@ static DerivedSolution deriveFullSolution(const Stage1Instance &Inst,
   DerivedSolution D;
   const unsigned NL = Inst.NL, NR = Inst.NR;
   const unsigned NumC = Inst.Cands.size(), NumS = Inst.Selects.size();
-  const double Kappa1 = Cfg.CostSplit1Way;
   const double Kappa2 = Cfg.CostSplit2Way;
   const double Kappa0 = (Cfg.OuterBranchCredit >= 0.0)
                             ? Cfg.OuterBranchCredit
@@ -386,7 +419,8 @@ static DerivedSolution deriveFullSolution(const Stage1Instance &Inst,
       SelCost += Inst.Selects[SIdx].Sigma;
 
   D.ObjStage1 = MatchBen - SelCost + ExitConst;
-  D.SplitCost2Way = Kappa1 * D.Num1Way + Kappa2 * D.Num2Way;
+  D.SplitCost2Way = guardSplitCost(Inst, Cfg, D.GL, D.GR, D.HL, D.HR,
+                                   D.SegKinds, D.Num1Way, D.Num2Way);
   // Canonical unified objective (without ExitConst, subtracting UnmodeledExitSel)
   // via DARMCostModel::evaluate(), plus shifted ObjFull2Way for internal A1/A2
   // primal-dual arithmetic (which differs only by constant ExitConst + UnmodeledExitSel).
@@ -1188,7 +1222,19 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
   const unsigned ALBase = LamRBase + NR * KEff;
   const unsigned ARBase = ALBase + KEff;
   const unsigned BBase = ARBase + KEff;
-  const unsigned TotalVars = BBase + KEff;
+  const unsigned SkipThreshold = llvm::DARMCostModel::GuardSkipThreshold;
+  unsigned MaxScore = 0;
+  for (unsigned Score : Inst.GuardScoresL)
+    MaxScore += Score;
+  for (unsigned Score : Inst.GuardScoresR)
+    MaxScore += Score;
+  const double Extra1 = Cfg.RetainedExtra1Way;
+  const double ExtraBoth = Cfg.RetainedExtra2Way - Extra1;
+  const bool UseGuardScores = MaxScore >= SkipThreshold &&
+                              (Extra1 != 0.0 || ExtraBoth != 0.0);
+  const unsigned RetainBase = BBase + KEff;
+  const unsigned RetainBothBase = RetainBase + (UseGuardScores ? KEff : 0);
+  const unsigned TotalVars = RetainBothBase + (UseGuardScores ? KEff : 0);
 
   // Best feasible warm start overall (BestWS) and subproblem-feasible (SubWS)
   const DerivedSolution *BestWS = nullptr;
@@ -1246,6 +1292,10 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
       H.changeColCost(static_cast<HighsInt>(ALBase + K), -Kappa1);
       H.changeColCost(static_cast<HighsInt>(ARBase + K), -Kappa1);
       H.changeColCost(static_cast<HighsInt>(BBase + K), 2.0 * Kappa1 - Kappa2);
+      if (UseGuardScores) {
+        H.changeColCost(static_cast<HighsInt>(RetainBase + K), -Extra1);
+        H.changeColCost(static_cast<HighsInt>(RetainBothBase + K), -ExtraBoth);
+      }
     }
     if (IsMIP) {
       // On compact models (NumC+NumS <= 2000), keep y_s continuous in [0,1]
@@ -1456,6 +1506,65 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
       }
     }
 
+    if (UseGuardScores) {
+      for (unsigned K = 0; K < KEff; ++K) {
+        const auto ActiveL = static_cast<HighsInt>(ALBase + K);
+        const auto ActiveR = static_cast<HighsInt>(ARBase + K);
+        const auto Both = static_cast<HighsInt>(BBase + K);
+        const auto Retain = static_cast<HighsInt>(RetainBase + K);
+        const auto RetainBoth = static_cast<HighsInt>(RetainBothBase + K);
+
+        // With content costs, the objective alone need not force a and b
+        // to describe the actual number of populated sides.
+        auto requirePopulatedSide = [&](HighsInt Active, unsigned LamBase,
+                                        unsigned Count) {
+          std::vector<HighsInt> Cols{Active};
+          std::vector<double> Vals(Count + 1, -1.0);
+          Vals[0] = 1.0;
+          for (unsigned I = 0; I < Count; ++I)
+            Cols.push_back(static_cast<HighsInt>(LamBase + I * KEff + K));
+          H.addRow(-kHighsInf, 0.0, static_cast<HighsInt>(Cols.size()),
+                   Cols.data(), Vals.data());
+        };
+        requirePopulatedSide(ActiveL, LamLBase, NL);
+        requirePopulatedSide(ActiveR, LamRBase, NR);
+        const HighsInt BothCols[] = {ActiveL, ActiveR, Both};
+        const double BothVals[] = {1.0, 1.0, -1.0};
+        H.addRow(-kHighsInf, 1.0, 3, BothCols, BothVals);
+
+        // Retain iff the sum of payload scores is at least the threshold.
+        std::vector<HighsInt> Cols;
+        std::vector<double> Vals;
+        auto addScores = [&](const std::vector<unsigned> &Scores,
+                             unsigned LamBase) {
+          for (unsigned I = 0; I < Scores.size(); ++I) {
+            if (!Scores[I])
+              continue;
+            Cols.push_back(static_cast<HighsInt>(LamBase + I * KEff + K));
+            Vals.push_back(Scores[I]);
+          }
+        };
+        addScores(Inst.GuardScoresL, LamLBase);
+        addScores(Inst.GuardScoresR, LamRBase);
+        Cols.push_back(Retain);
+        Vals.push_back(-static_cast<double>(SkipThreshold));
+        H.addRow(0.0, kHighsInf, static_cast<HighsInt>(Cols.size()),
+                 Cols.data(), Vals.data());
+        Vals.back() = -static_cast<double>(MaxScore - SkipThreshold + 1);
+        H.addRow(-kHighsInf, SkipThreshold - 1,
+                 static_cast<HighsInt>(Cols.size()), Cols.data(), Vals.data());
+
+        // RetainBoth equals Retain AND Both.
+        const HighsInt RetainCols[] = {RetainBoth, Retain};
+        const HighsInt TwoWayCols[] = {RetainBoth, Both};
+        const double UpperVals[] = {1.0, -1.0};
+        H.addRow(-kHighsInf, 0.0, 2, RetainCols, UpperVals);
+        H.addRow(-kHighsInf, 0.0, 2, TwoWayCols, UpperVals);
+        const HighsInt LowerCols[] = {Retain, Both, RetainBoth};
+        H.addRow(-kHighsInf, 1.0, 3, LowerCols, BothVals);
+      }
+    }
+
     // H == sum_k (aL_k + aR_k - b_k)
     std::vector<HighsInt> HCols = {static_cast<HighsInt>(HVar)};
     std::vector<double> HVals = {1.0};
@@ -1483,6 +1592,12 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
         SCVals.push_back(Kappa1);
         SCCols.push_back(static_cast<HighsInt>(BBase + K));
         SCVals.push_back(-(2.0 * Kappa1 - Kappa2));
+        if (UseGuardScores) {
+          SCCols.push_back(static_cast<HighsInt>(RetainBase + K));
+          SCVals.push_back(Extra1);
+          SCCols.push_back(static_cast<HighsInt>(RetainBothBase + K));
+          SCVals.push_back(ExtraBoth);
+        }
       }
       H.addRow(-kHighsInf, CCap, static_cast<HighsInt>(SCCols.size()),
                SCCols.data(), SCVals.data());
@@ -1538,6 +1653,10 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
           SolObj.col_value[LamRBase + V * KEff + SubWS->HR[V]] = 1.0;
       }
       SolObj.col_value[HVar] = static_cast<double>(SubWS->H);
+      auto Scores = UseGuardScores
+                        ? computeGuardScores(Inst, SubWS->GL, SubWS->GR,
+                                             SubWS->HL, SubWS->HR, KEff)
+                        : std::vector<unsigned>();
       for (unsigned K = 0; K < KEff; ++K) {
         bool HasL = false, HasR = false;
         for (unsigned U = 0; U < NL; ++U)
@@ -1549,6 +1668,10 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
         SolObj.col_value[ALBase + K] = HasL ? 1.0 : 0.0;
         SolObj.col_value[ARBase + K] = HasR ? 1.0 : 0.0;
         SolObj.col_value[BBase + K] = (HasL && HasR) ? 1.0 : 0.0;
+        if (UseGuardScores && Scores[K] >= SkipThreshold) {
+          SolObj.col_value[RetainBase + K] = 1.0;
+          SolObj.col_value[RetainBothBase + K] = HasL && HasR ? 1.0 : 0.0;
+        }
       }
       if (WithTopo) {
         for (unsigned U = 0; U < NL; ++U)
@@ -1795,7 +1918,9 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
           else
             HasEmpty = true;
         }
-        double RawCost = Kappa1 * CN1 + Kappa2 * CN2;
+        double RawCost =
+            guardSplitCost(Inst, Cfg, FinalDer.GL, FinalDer.GR, CandHL, CandHR,
+                           CandKinds, CN1, CN2);
         if (!HasEmpty && RawCost < FinalDer.SplitCost2Way - 1e-7 &&
             verifyLayerAssignment(Inst, Chosen, FinalDer.GL, FinalDer.GR,
                                   CandHL, CandHR, CandH, Cfg.MaxBranchSplits)) {

@@ -35,6 +35,8 @@ struct FullILPConfig {
   bool IsCanonicalDiamond = true;
   double CostSplit1Way = 4.0;
   double CostSplit2Way = 7.0;
+  double RetainedExtra1Way = 0.0;
+  double RetainedExtra2Way = 0.0;
   /// Optional normalized eliminated outer-branch credit (>= 0 overrides
   /// IsCanonicalDiamond ? CostSplit2Way : 0.0) in per-merged-wavefront units.
   double OuterBranchCredit = -1.0;

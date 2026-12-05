@@ -166,6 +166,21 @@ struct DARMCostModel {
   double CostSelectUnit = 1.0;        // Cost per 32-bit divergent select (v_cndmask_b32)
   double CostSplit1Way = 4.0;         // AMDGPU EXEC-mask + branch cost for a 1-way if split (kappa1)
   double CostSplit2Way = 7.0;         // AMDGPU EXEC-mask + branch cost for a 2-way if-else split (kappa2)
+  // Cost of a segment whose payload is expected to keep an EXECZ skip.
+  double CostRetainedSplit1Way = 4.0;
+  double CostRetainedSplit2Way = 7.0;
+  static constexpr unsigned GuardSkipThreshold = 12;
+
+  /// Add per-instruction scores for the payload of one guard segment.
+  /// A score of at least GuardSkipThreshold predicts a retained EXECZ skip.
+  static unsigned guardInstructionScore(const Instruction &I);
+
+  double guardSegmentCost(unsigned Score, bool TwoWay) const {
+    if (Score >= GuardSkipThreshold)
+      return TwoWay ? CostRetainedSplit2Way : CostRetainedSplit1Way;
+    return TwoWay ? CostSplit2Way : CostSplit1Way;
+  }
+
   double MinNetGainThreshold = 0.0;   // Minimum GPU NetGain required to commit (strict > 0 when 0.0)
   // Scratch load overhead per 32-bit word for B2R predicated RMW.
   double SafeRMWLoadPer32bWord = 3.0;

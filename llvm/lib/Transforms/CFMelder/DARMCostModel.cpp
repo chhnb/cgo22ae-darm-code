@@ -69,6 +69,14 @@ double interpOcc(double Occ, const double (&Vals)[kOccGridSize]) {
 constexpr double kBr1DivCycles[kOccGridSize] = {40.7, 18.9, 9.7, 7.6, 7.2, 7.2};
 constexpr double kBr2DivCycles[kOccGridSize] = {57.2, 24.9, 11.7, 9.3, 8.3, 8.3};
 
+// Guard control cost at the same occupancy knots, measured with mixed
+// wave64 masks by measure_gfx906_guard_cost.py. Use the larger of the LDS
+// and global-store estimates when the final memory class is unknown.
+constexpr double kBr1RetainedCycles[kOccGridSize] =
+    {52.01, 25.98, 10.97, 9.19, 12.11, 9.94};
+constexpr double kBr2RetainedCycles[kOccGridSize] =
+    {64.11, 30.06, 20.79, 19.88, 11.28, 10.98};
+
 // Latency-exposed load/atomic costs (cycles/wave64) across occupancy grid.
 constexpr double kLoadLDS32Cycles[kOccGridSize]     = {63.0, 31.4, 15.3, 9.9, 7.3, 7.3};
 constexpr double kLoadLDS64Cycles[kOccGridSize]     = {63.1, 31.4, 15.8, 15.3, 15.3, 15.3};
@@ -88,6 +96,30 @@ constexpr double kAtomicGL2_64Cycles[kOccGridSize]  = {317.0, 155.6, 79.5, 65.3,
 constexpr double kAtomicGHBM_32Cycles[kOccGridSize] = {558.9, 285.2, 147.1, 97.8, 74.0, 69.7};
 
 } // namespace
+
+unsigned DARMCostModel::guardInstructionScore(const Instruction &I) {
+  if (isa<PHINode>(I) || isa<DbgInfoIntrinsic>(I) || isa<BitCastInst>(I))
+    return 0;
+  // SIPreEmitPeephole tests the post-RA interval, including generated waits,
+  // spills and control flow. Use a conservative IR proxy for the payload.
+  if (I.mayReadOrWriteMemory() || isa<FenceInst>(I) ||
+      isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I) ||
+      isa<ReturnInst>(I) || isa<SwitchInst>(I))
+    return GuardSkipThreshold;
+  if (auto *Br = dyn_cast<BranchInst>(&I))
+    return Br->isConditional() ? GuardSkipThreshold : 1;
+  if (auto *Call = dyn_cast<CallBase>(&I)) {
+    auto *II = dyn_cast<IntrinsicInst>(Call);
+    if (!II || I.mayHaveSideEffects())
+      return GuardSkipThreshold;
+    StringRef Name = II->getCalledFunction()->getName();
+    if (Name.startswith("llvm.amdgcn.readlane") ||
+        Name.startswith("llvm.amdgcn.readfirstlane") ||
+        Name.startswith("llvm.amdgcn.writelane"))
+      return GuardSkipThreshold;
+  }
+  return 1;
+}
 
 DARMCostModel llvm::getDARMCostModel() {
   DARMCostModel M;
@@ -110,6 +142,8 @@ DARMCostModel llvm::getDARMCostModel() {
     M.CostSelectUnit = 4.0;
     M.CostSplit1Way = interpOcc(M.ActiveOccupancy, kBr1DivCycles);
     M.CostSplit2Way = interpOcc(M.ActiveOccupancy, kBr2DivCycles);
+    M.CostRetainedSplit1Way = interpOcc(M.ActiveOccupancy, kBr1RetainedCycles);
+    M.CostRetainedSplit2Way = interpOcc(M.ActiveOccupancy, kBr2RetainedCycles);
     M.SafeRMWLoadPer32bWord = interpOcc(M.ActiveOccupancy, kLoadScratch32Cycles);
     M.NonFoldableFlipXorCost = 4.0;
   } else {

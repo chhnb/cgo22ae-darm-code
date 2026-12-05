@@ -1018,6 +1018,10 @@ buildB2BStage1Instance(const B2BStageContext &Ctx, unsigned &OutCompatPairCount)
       [&](const Value *A, const Value *B) { return Ctx.getSigma(A, B); },
       &OutCompatPairCount);
   S1Inst.NMergedScale = Ctx.NMerged;
+  for (const Instruction *I : Ctx.DDGL.Insts)
+    S1Inst.GuardScoresL.push_back(Ctx.CM.guardInstructionScore(*I));
+  for (const Instruction *I : Ctx.DDGR.Insts)
+    S1Inst.GuardScoresR.push_back(Ctx.CM.guardInstructionScore(*I));
 
   // Account for canonical-diamond exit-PHI external selects (UnmodeledExitSel)
   // directly inside Stage1Instance so Stage-1 ObjFull matches Stage-2 NetGain
@@ -1066,6 +1070,8 @@ static void solveB2BStage1Matching(
   ICfg.IsCanonicalDiamond = Ctx.IsCanonicalDiamond;
   ICfg.CostSplit1Way = Ctx.CM.CostSplit1Way;
   ICfg.CostSplit2Way = Ctx.CM.CostSplit2Way;
+  ICfg.RetainedExtra1Way = Ctx.CM.CostRetainedSplit1Way - ICfg.CostSplit1Way;
+  ICfg.RetainedExtra2Way = Ctx.CM.CostRetainedSplit2Way - ICfg.CostSplit2Way;
   ICfg.OuterBranchCredit = Ctx.OuterBrNorm;
   ICfg.MaxBranchSplits = Ctx.CM.MaxBranchSplitsPerBlock;
   ICfg.LagMaxIters = Ctx.CM.LagrangianMaxIters;
@@ -2153,6 +2159,14 @@ evaluateSegmentsCost(const B2BStageContext &Ctx,
         Cost.NumBranch2Way++;
       else if (HasL || HasR)
         Cost.NumBranch1Way++;
+      unsigned GuardScore = 0;
+      for (const Instruction *I : Seg.BranchLeftInsts)
+        GuardScore += Ctx.CM.guardInstructionScore(*I);
+      for (const Instruction *I : Seg.BranchRightInsts)
+        GuardScore += Ctx.CM.guardInstructionScore(*I);
+      if (HasL || HasR)
+        Cost.GuardSegmentCost +=
+            Ctx.NMerged * Ctx.CM.guardSegmentCost(GuardScore, HasL && HasR);
 
       for (Instruction *U : Seg.BranchLeftInsts) {
         if (Ctx.Melder.canSafelySpeculate(U))
@@ -2186,9 +2200,7 @@ evaluateSegmentsCost(const B2BStageContext &Ctx,
   Cost.IsCanonicalDiamond = Ctx.IsCanonicalDiamond;
   Cost.NMergedCount = Ctx.NMerged;
   Cost.OuterBranchCredit = Ctx.OuterBrCredit;
-  double NewSplitCost =
-      Ctx.NMerged * (Cost.NumBranch1Way * Ctx.CM.CostSplit1Way +
-                     Cost.NumBranch2Way * Ctx.CM.CostSplit2Way);
+  double NewSplitCost = Cost.GuardSegmentCost;
   if (Ctx.IsCanonicalDiamond) {
     Cost.SplitCostDelta = NewSplitCost - Ctx.OuterBrCredit;
   } else {

@@ -228,6 +228,8 @@ struct Stage1Instance {
   unsigned NL = 0, NR = 0;
   std::vector<uint8_t> NonSpecL; // 1 iff !canSafelySpeculate (exact Stage-2 set)
   std::vector<uint8_t> NonSpecR;
+  // IR retention score for an instruction assigned to a guarded layer.
+  std::vector<unsigned> GuardScoresL, GuardScoresR;
   std::vector<std::pair<unsigned, unsigned>> EdgesL;
   std::vector<std::pair<unsigned, unsigned>> EdgesR;
   std::vector<Stage1Cand> Cands;
@@ -1537,6 +1539,10 @@ computeStage1StructuralHash(const Stage1Instance &Inst, bool IsCanonicalDiamond)
   for (unsigned V = 0; V < Inst.NR; ++V)
     fnvU32(V < Inst.NonSpecR.size() ? static_cast<uint32_t>(Inst.NonSpecR[V])
                                     : 0u);
+  for (unsigned Score : Inst.GuardScoresL)
+    fnvU32(Score);
+  for (unsigned Score : Inst.GuardScoresR)
+    fnvU32(Score);
   fnvU32(static_cast<uint32_t>(Inst.EdgesL.size()));
   for (const auto &E : Inst.EdgesL) {
     fnvU32(E.first);

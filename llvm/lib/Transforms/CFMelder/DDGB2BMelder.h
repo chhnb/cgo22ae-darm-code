@@ -29,6 +29,7 @@ extern cl::opt<bool> SkipUniformBranchInDDG;
 struct B2BCostBreakdown {
   double DivBenefit = 0.0;      // Saved divergent execution (measured ISA W)
   double SelectCost = 0.0;      // Cost of v_cndmask / select instructions added
+  double GuardSegmentCost = 0.0; // Generated guards in dynamic wavefront units
   double SplitCostDelta = 0.0;  // Net CFG split cost vs original 1x 2-way split
   double SpecCost = 0.0;        // Resource cost of speculated pure I-G insts
   int PeakVGPROrig = 0;         // Block-local peak VGPR before merge
@@ -46,13 +47,11 @@ struct B2BCostBreakdown {
   double GuardedSpecSaving = 0.0;  // Spec cost saved by ops placed in BRANCH
 
   DARMCostTerms toCostTerms() const {
-    const DARMCostModel &CM = getDARMCostModel();
     DARMCostTerms T;
     T.MergedBenefit = DivBenefit;
     T.SpecCost = SpecCost;
     T.SelectCost = SelectCost;
-    T.GuardSegmentCost = NMergedCount * (NumBranch1Way * CM.CostSplit1Way +
-                                         NumBranch2Way * CM.CostSplit2Way);
+    T.GuardSegmentCost = GuardSegmentCost;
     T.EliminatedBranchCredit = IsCanonicalDiamond ? OuterBranchCredit : 0.0;
     return T;
   }

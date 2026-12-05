@@ -802,8 +802,15 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
 
       SmallVector<IsoPairInfo, 16> PairInfos;
       PairInfos.reserve(SortedIsoPairs.size());
-      double RunningUB =
-          OuterCredit - (ExitMismatch ? OuterNBr * CM.CostSplit2Way : 0.0);
+      // splitExitTerminators puts only the cloned terminators in the guards.
+      double ExitGuardCost = 0.0;
+      if (ExitMismatch) {
+        unsigned Score =
+            CM.guardInstructionScore(*ExitBlocks.first->getTerminator()) +
+            CM.guardInstructionScore(*ExitBlocks.second->getTerminator());
+        ExitGuardCost = OuterNBr * CM.guardSegmentCost(Score, /*TwoWay=*/true);
+      }
+      double RunningUB = OuterCredit - ExitGuardCost;
 
       for (const auto &KV : SortedIsoPairs) {
         BasicBlock *BL = KV.first;
@@ -908,10 +915,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       }
       if (PrunedMidIso)
         continue;
-      // Exit mismatch generates a real 2-way divergent branch + 2 split blocks
-      // in splitExitTerminators -> cost OuterNBr * kappa2.
-      if (ExitMismatch)
-        R2RTerms.GuardSegmentCost += OuterNBr * CM.CostSplit2Way;
+      R2RTerms.GuardSegmentCost += ExitGuardCost;
 
       double Gain = CM.evaluate(R2RTerms);
       if (TotalMerged > 0 &&
@@ -1019,10 +1023,13 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
             if (BI->isConditional())
               RepSelectCost +=
                   CM.getSelectCost(BI->getCondition(), ConstTrue, DL);
-          bool HasGuardedSideEffect = false;
+          unsigned GuardScore = 0;
+          unsigned PendingScore = 0;
+          bool HasGuard = false;
           for (Instruction &I : *BB) {
             if (I.isTerminator() || isa<PHINode>(&I))
               continue;
+            bool NeedsGuard = false;
             if (auto *SI = dyn_cast<StoreInst>(&I)) {
               if (RegionReplicator::isSafeForPredicatedRMW(SI, MA.getDT(),
                                                            DivTerm)) {
@@ -1032,14 +1039,23 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
                     CM.getSafeRMWLoadCost(
                                  SI->getValueOperand()->getType(), DL);
               } else {
-                HasGuardedSideEffect = true;
+                NeedsGuard = true;
               }
             } else if (!DDGB2BMelder::isSafeToSpeculateUnconditionally(&I)) {
-              HasGuardedSideEffect = true;
+              NeedsGuard = true;
+            }
+            unsigned Score = CM.guardInstructionScore(I);
+            if (NeedsGuard) {
+              GuardScore += PendingScore + Score;
+              PendingScore = 0;
+              HasGuard = true;
+            } else if (HasGuard) {
+              // The emitter absorbs intervening operations on the same side.
+              PendingScore += Score;
             }
           }
-          if (HasGuardedSideEffect)
-            RepGuardCost += CM.CostSplit1Way; // GuardedBBs = kappa1
+          if (HasGuard)
+            RepGuardCost += CM.guardSegmentCost(GuardScore, /*TwoWay=*/false);
         }
       }
 

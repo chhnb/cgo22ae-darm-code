@@ -95,6 +95,12 @@ def main():
         if checked.returncode:
             (args.out / f"{path.stem}.{mode}.filecheck.log").write_bytes(checked.stderr)
             return "XFAIL" if xfail else "FAIL"
+        if any(line.startswith("; CHECK-AUDIT:") for line in directives):
+            audited = run([filecheck_bin, "--check-prefix=CHECK-AUDIT", path],
+                          result.stderr)
+            if audited.returncode:
+                (args.out / f"{path.stem}.{mode}.audit.log").write_bytes(audited.stderr)
+                return "FAIL"
         if path.name == "non_gfx906_cycles_guard.ll":
             guard = run([args.v7, "-cfmelder", "-darm-cost-mode=cycles",
                          "-disable-output", path])

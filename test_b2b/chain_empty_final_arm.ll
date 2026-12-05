@@ -1,19 +1,18 @@
-; The true edge of the last dispatch is empty. Pair the outer arm with
-; the false edge and preserve the direct exit when only the skip is true.
+; The true edge of the last dispatch is empty. Preserve the direct exit
+; when the outer condition is false and the skip condition is true.
 ; CHECK-LABEL: define amdgpu_kernel void @chain_empty_false_speculative(
 ; CHECK: entry:
 ; CHECK: %c = icmp ult i32 %tid, 16
-; CHECK-NEXT: %skip = icmp eq i32 %n, 7
-; CHECK-NEXT: %[[NOT:[0-9]+]] = xor i1 %skip, true
-; CHECK-NEXT: %[[TAKE:[0-9]+]] = or i1 %c, %[[NOT]]
-; CHECK-NEXT: br i1 %[[TAKE]], label %[[SHARED:b2b.shared]], label %join
+; CHECK-NEXT: %[[SKIP:[0-9]+]] = icmp eq i32 %n, 7
+; CHECK-NEXT: %[[BYPASS:[a-zA-Z0-9.]+]] = select i1 %c, i1 false, i1 %[[SKIP]]
+; CHECK-NEXT: br i1 %[[BYPASS]], label %[[JOIN:merged.bb[0-9]+]], label %[[SHARED:merged.bb[0-9]+]]
 ; CHECK-NOT: next:
 ; CHECK: [[SHARED]]: {{.*}}preds = %entry
 ; CHECK-NEXT: %[[SEL:[a-zA-Z0-9.]+]] = select i1 %c, i32 %a, i32 %b
 ; CHECK-NEXT: %[[DIV:[0-9]+]] = sdiv i32 %[[SEL]], %denom
 ; CHECK-NEXT: store i32 %[[DIV]], i32 addrspace(1)* %out
-; CHECK-NEXT: br label %join
-; CHECK: join:
+; CHECK-NEXT: br label %[[JOIN]]
+; CHECK: [[JOIN]]: {{.*}}preds = %entry, %[[SHARED]]
 ; CHECK-NEXT: ret void
 ; CHECK-NEXT: }
 ;

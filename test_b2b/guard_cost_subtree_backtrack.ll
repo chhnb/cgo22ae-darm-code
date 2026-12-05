@@ -1,17 +1,26 @@
-; The NQU backtrack arm matches part of the continuation after the LDS
-; update. The original two-region split becomes a guard on the store, and
-; every lane reaches the shared backtrack calculation after that guard.
-; CHECK-LABEL: define amdgpu_kernel void @nqu_subtree(
+; The inner backtrack arms can merge, and the outer subtree candidate would
+; need to guard an LDS store. Keep the original outer split and the store on
+; its original edge, with neither an inner split nor a new store guard.
+; CHECK-LABEL: define amdgpu_kernel void @nqu_retained_execz_guard(
 ; CHECK: while.body:
-; CHECK: %[[PTR:[a-zA-Z0-9._]+]] = getelementptr i32, i32 addrspace(3)* %state
-; CHECK: br i1 %exhausted, label %[[TAIL:[a-zA-Z0-9._]+]], label %[[STORE:[a-zA-Z0-9._]+]]
-; CHECK: [[STORE]]:
-; CHECK-NEXT: store i32 {{%[a-zA-Z0-9._]+}}, i32 addrspace(3)* %[[PTR]], align 4
-; CHECK-NEXT: br label %[[TAIL]]
-; CHECK: [[TAIL]]:
-; CHECK-NEXT: {{.*}} = select i1 %exhausted, i1 true, i1
-; CHECK-NEXT: {{.*}} = add nsw i32 %depth, -1
-; CHECK-NOT: br i1
+; CHECK-NOT: predication.split
+; CHECK: br i1 %exhausted, label %join, label %if.else
+; CHECK: if.else:
+; CHECK-NEXT: %p = getelementptr i32, i32 addrspace(3)* %state
+; CHECK-NEXT: %updated = or i32 %used, 32
+; CHECK-NEXT: store i32 %updated, i32 addrspace(3)* %p, align 4
+; CHECK-NEXT: %no.choice = icmp eq i32 %used, 0
+; CHECK-NEXT: %next = add nsw i32 %depth, 1
+; CHECK-NEXT: %at.limit = icmp eq i32 %next, %limit
+; CHECK-NEXT: %[[INNER:[0-9]+]] = select i1 %no.choice, i1 true, i1 %at.limit
+; CHECK-NEXT: br label %join
+; CHECK-EMPTY:
+; CHECK-NEXT: join:
+; CHECK-NEXT: %[[BACK:[0-9]+]] = phi i1 [ true, %while.body ], [ %[[INNER]], %if.else ]
+; CHECK: %[[DEC:[0-9]+]] = add nsw i32 %depth, -1
+; CHECK-NEXT: %result = select i1 %[[BACK]], i32 %[[DEC]], i32
+; CHECK-NOT: br
+; CHECK-NOT: predication.split
 ; CHECK: store i32 %result, i32 addrspace(1)* %slot
 ; CHECK-NEXT: ret void
 
@@ -20,7 +29,7 @@ target triple = "amdgcn-amd-amdhsa"
 
 declare i32 @llvm.amdgcn.workitem.id.x() #0
 
-define amdgpu_kernel void @nqu_subtree(i32 addrspace(1)* %out,
+define amdgpu_kernel void @nqu_retained_execz_guard(i32 addrspace(1)* %out,
                                       i32 addrspace(3)* %state,
                                       i32 %depth, i32 %mask, i32 %limit) {
 while.body:
