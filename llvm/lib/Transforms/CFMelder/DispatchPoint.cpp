@@ -468,6 +468,11 @@ bool TemporaryDispatchPair::prepare(const DispatchPoint &DP, unsigned Left,
     for (const auto &Incoming : S.Incoming)
       rememberUseOrder(Incoming.first);
 
+  const DARMCostModel CM = getDARMCostModel();
+  double PreChainCreditP = 0.0;
+  if (DP.K == DispatchPoint::Chain)
+    PreChainCreditP = CM.outerBranchCredit(Edges[0].From, &DT, &PDT);
+
   Gate = BasicBlock::Create(Ctx, "", F, DP.Join);
   if (Loop *Lp = LI.getLoopFor(DP.DispatchBlocks.front()))
     Lp->addBasicBlockToLoop(Gate, LI);
@@ -480,6 +485,21 @@ bool TemporaryDispatchPair::prepare(const DispatchPoint &DP, unsigned Left,
   PDT.recalculate(*F);
   if (ChainJoin)
     bridgeChainUses();
+
+  if (DP.K == DispatchPoint::Chain) {
+    if (!ChainJoin) {
+      DispatchCredit = PreChainCreditP;
+    } else {
+      unsigned ScoreQ = 0;
+      for (const Instruction &I : *SecondDispatch)
+        if (!isa<PHINode>(&I) && !I.isTerminator())
+          ScoreQ += CM.guardInstructionScore(I);
+      DispatchCredit = std::max(
+          0.0, PreChainCreditP - CM.guardSegmentCost(ScoreQ, /*TwoWay=*/false));
+    }
+  } else {
+    DispatchCredit = CM.outerBranchCredit(Gate, &DT, &PDT);
+  }
 
   assert(Gate->getUniquePredecessor() && "gate must have one predecessor");
   if (IsDivergent && PassState) {
@@ -823,6 +843,7 @@ void TemporaryDispatchPair::clear() {
   UseOrders.clear();
   Predicates.clear();
   RewrittenUses.clear();
+  DispatchCredit = 0.0;
   TakePhi = nullptr;
   TestPhi = nullptr;
   EntryPhis.clear();
@@ -853,8 +874,8 @@ TemporaryDispatchPair::getCost(const DataLayout &DL) const {
     C.Bridge += phiCost(PN);
   // In a chain, Q's old branch pays for the new branch in J. P becomes
   // a one-way split. For a switch, two distinct targets become one.
-  C.Dispatch = ChainJoin ? CM.CostSplit2Way - CM.CostSplit1Way
-                         : CM.CostSplit2Way;
+  // Use the retained-skip credit computed symmetrically with outerBranchCredit.
+  C.Dispatch = DispatchCredit;
   return C;
 }
 

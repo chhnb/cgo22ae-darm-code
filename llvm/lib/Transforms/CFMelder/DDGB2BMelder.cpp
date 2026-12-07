@@ -7,6 +7,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -70,12 +71,54 @@ static cl::opt<unsigned> ILPMaxCands(
 // Debug printing helpers
 //===----------------------------------------------------------------------===//
 
+/// Known ROCm OCML scalar elementwise math functions that are strictly
+/// lane-local (zero cross-lane/wavefront communication, zero memory writes,
+/// nounwind, value-only arguments). ROCm Clang attaches `convergent` to all
+/// external device declarations by default, which otherwise prevents melding
+/// identical pure math calls across divergent arms.
+static bool isKnownLaneLocalPureOCML(const CallBase *CB) {
+  if (!CB || !CB->doesNotThrow() || CB->hasOperandBundles() ||
+      CB->isInlineAsm())
+    return false;
+  const Function *Callee = CB->getCalledFunction();
+  if (!Callee)
+    return false;
+  Type *RetTy = CB->getType();
+  if (!RetTy || RetTy->isVoidTy() || RetTy->isPointerTy() ||
+      RetTy->isTokenTy())
+    return false;
+  for (const Value *Arg : CB->args()) {
+    Type *ATy = Arg->getType();
+    if (!ATy || ATy->isPointerTy() || ATy->isTokenTy() || ATy->isLabelTy())
+      return false;
+  }
+  StringRef Name = Callee->getName();
+  if (!Name.startswith("__ocml_"))
+    return false;
+  StringRef Rest = Name.drop_front(7);
+  if (Rest.endswith("_f64") || Rest.endswith("_f32") || Rest.endswith("_f16"))
+    Rest = Rest.drop_back(4);
+  else
+    return false;
+  return llvm::StringSwitch<bool>(Rest)
+      .Cases("sin", "cos", "tan", "asin", "acos", "atan", "atan2", true)
+      .Cases("sinh", "cosh", "tanh", "asinh", "acosh", "atanh", true)
+      .Cases("exp", "exp2", "exp10", "expm1", "log", "log2", "log10", "log1p",
+             true)
+      .Cases("sqrt", "rsqrt", "cbrt", "pow", "pown", "powr", "hypot", true)
+      .Cases("fma", "fmod", "remainder", "fabs", "copysign", "fmin", "fmax",
+             true)
+      .Cases("floor", "ceil", "trunc", "round", "rint", "nearbyint", true)
+      .Cases("erf", "erfc", "tgamma", "lgamma", true)
+      .Cases("isfinite", "isinf", "isnan", "signbit", "ldexp", "ilogb",
+             "scalbn", true)
+      .Default(false);
+}
+
 bool B2BPlan::isProfitable() const {
   const DARMCostModel &CM = getDARMCostModel();
   unsigned TotalSplits = Cost.NumBranch1Way + Cost.NumBranch2Way;
   if (Cost.NumMerged == 0 && TotalSplits > 0)
-    return false;
-  if (TotalSplits > CM.MaxBranchSplitsPerBlock)
     return false;
   return CM.isProfitableGain(Cost.getNetGain());
 }
@@ -147,6 +190,8 @@ struct BlockDDG {
     // 2. Alias-aware memory & side-effect dependence edges
     auto isMemBarrierOrOpaque = [](const Instruction *I) -> bool {
       if (auto *CB = dyn_cast<CallBase>(I)) {
+        if (isKnownLaneLocalPureOCML(CB))
+          return false;
         if (CB->isConvergent() || CB->mayHaveSideEffects() ||
             CB->mayReadOrWriteMemory())
           return true;
@@ -168,6 +213,9 @@ struct BlockDDG {
     SmallVector<unsigned, 16> MemNodes;
     for (unsigned I = 0; I < N; ++I) {
       Instruction *Inst = Insts[I];
+      if (auto *CB = dyn_cast<CallBase>(Inst))
+        if (isKnownLaneLocalPureOCML(CB))
+          continue;
       bool IsConvergentCall =
           isa<CallBase>(Inst) && cast<CallBase>(Inst)->isConvergent();
       if (Inst->mayReadOrWriteMemory() || Inst->mayHaveSideEffects() ||
@@ -378,7 +426,9 @@ bool DDGB2BMelder::canMatchInstructions(Instruction *L, Instruction *R) {
   // token/label args, and immarg parameters (critical for AMDGPU intrinsics!).
   if (auto *CI1 = dyn_cast<CallInst>(L)) {
     auto *CI2 = cast<CallInst>(R);
-    if (CI1->isConvergent() || CI2->isConvergent())
+    bool PureOCML =
+        isKnownLaneLocalPureOCML(CI1) && isKnownLaneLocalPureOCML(CI2);
+    if (!PureOCML && (CI1->isConvergent() || CI2->isConvergent()))
       return false;
     if (CI1->hasOperandBundles() || CI2->hasOperandBundles())
       return false;
@@ -2283,7 +2333,8 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   const double SpecRCount = 0.0;
   const double SpecLMult = 0.0;
   const double SpecRMult = 0.0;
-  const double OuterBrCredit = Plan.IsCanonicalDiamond ? CM.CostSplit2Way : 0.0;
+  const double OuterBrCredit =
+      Plan.IsCanonicalDiamond ? CM.outerDiamondCredit(LeftBB, RightBB) : 0.0;
   const double OuterBrNorm = OuterBrCredit;
 
   if (Plan.IsCanonicalDiamond && !AllowUnprofitablePlan) {

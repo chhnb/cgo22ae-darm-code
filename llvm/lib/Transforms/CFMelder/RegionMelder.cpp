@@ -392,6 +392,73 @@ void RegionMelder::setOperendsForBr(BranchInst *LeftBr, BranchInst *RightBr,
 void RegionMelder::splitExitTerminators(Instruction *LeftTerm,
                                         Instruction *RightTerm,
                                         Instruction *MergedTerm) {
+  // Fast path: when both exit terminators are unconditional branches to the
+  // same post-dominator JoinBB outside the melded region, fold JoinBB's PHI
+  // incoming values via selects in MergedParent and emit a single unconditional
+  // branch instead of leaving a dead divergent split branch at the region exit.
+  auto *LeftBr = dyn_cast<BranchInst>(LeftTerm);
+  auto *RightBr = dyn_cast<BranchInst>(RightTerm);
+  BasicBlock *LeftExitBB = LeftTerm->getParent();
+  BasicBlock *RightExitBB = RightTerm->getParent();
+  if (LeftBr && RightBr && LeftBr->isUnconditional() &&
+      RightBr->isUnconditional() && LeftExitBB != RightExitBB &&
+      LeftBr->getSuccessor(0) == RightBr->getSuccessor(0)) {
+    BasicBlock *JoinBB = LeftBr->getSuccessor(0);
+    BasicBlock *MergedParent = MergedTerm->getParent();
+    bool CanFoldSameTarget =
+        !LeftBbToMergedBb.count(JoinBB) && !RightBbToMergedBb.count(JoinBB);
+    if (CanFoldSameTarget) {
+      for (PHINode &PN : JoinBB->phis()) {
+        if (PN.getBasicBlockIndex(LeftExitBB) < 0 ||
+            PN.getBasicBlockIndex(RightExitBB) < 0 ||
+            PN.getBasicBlockIndex(MergedParent) >= 0) {
+          CanFoldSameTarget = false;
+          break;
+        }
+      }
+    }
+    if (CanFoldSameTarget) {
+      Value *SplitCond = MA.getDivergentCondition();
+      Value *OrigCond = SplitCond;
+      bool Flipped = DDGB2BMelder::stripNotCondition(SplitCond);
+      if (Flipped) {
+        if (auto *OrigI = dyn_cast_or_null<Instruction>(OrigCond))
+          DeadUnwrappedConds.push_back(OrigI);
+      }
+      IRBuilder<> SelB(MergedTerm);
+      DDGB2BMelder::CleanSelectCache ExitSelCache;
+      for (PHINode &PN : JoinBB->phis()) {
+        int IdxL = PN.getBasicBlockIndex(LeftExitBB);
+        int IdxR = PN.getBasicBlockIndex(RightExitBB);
+        Value *ValL = PN.getIncomingValue(IdxL);
+        Value *ValR = PN.getIncomingValue(IdxR);
+        if (OrigToMergedValues.count(ValL))
+          ValL = OrigToMergedValues[ValL];
+        if (OrigToMergedValues.count(ValR))
+          ValR = OrigToMergedValues[ValR];
+        if (Flipped)
+          std::swap(ValL, ValR);
+        Value *MergedV = DDGB2BMelder::createCleanSelect(
+            SplitCond, ValL, ValR, SelB, "exit.phi.sel", &ExitSelCache);
+        if (IdxL > IdxR) {
+          PN.removeIncomingValue(IdxL, /*DeletePHIIfEmpty=*/false);
+          PN.removeIncomingValue(IdxR, /*DeletePHIIfEmpty=*/false);
+        } else {
+          PN.removeIncomingValue(IdxR, /*DeletePHIIfEmpty=*/false);
+          PN.removeIncomingValue(IdxL, /*DeletePHIIfEmpty=*/false);
+        }
+        PN.addIncoming(MergedV, MergedParent);
+      }
+      BranchInst *NewBr = BranchInst::Create(JoinBB, MergedParent);
+      MergedTerm->eraseFromParent();
+      MergedValuesToLeftValues[NewBr] = LeftTerm;
+      MergedValuesToRightValues[NewBr] = RightTerm;
+      OrigToMergedValues[LeftTerm] = NewBr;
+      OrigToMergedValues[RightTerm] = NewBr;
+      return;
+    }
+  }
+
   // For terminators in exit blocks (or single-BB non-diamond merges where
   // ExitBlockL is null): create two split blocks, clone LeftTerm and RightTerm
   // (whether BranchInst, SwitchInst, etc.), remap their non-BB SSA operands,
@@ -693,9 +760,11 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
   if (SilentDryRun)
     Melder.setSilentDryRun();
 
-  // Static mode (p = 1.0): outer branch credit is 1.0 * CostSplit2Way.
+  // Static mode (p = 1.0): outer branch credit is symmetric with
+  // guardSegmentCost() for retained EXECZ skips.
   auto getOuterBranchCredit = [&]() -> std::pair<double, double> {
-    return {1.0, CM.CostSplit2Way};
+    return {1.0, CM.outerBranchCredit(MA.getDivergentBlock(), MA.getDT(),
+                                      MA.getPDT())};
   };
 
   // 1) Pure single-BB (B2B) without region-side candidate enumeration
@@ -1016,13 +1085,17 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         if (!isSafeToReplicateRegion(RToRep, ExpandedBlock, LI)) {
           continue;
         }
-        auto ActiveBlocks =
-            RegionReplicator::computeExpandedReachableBlocks(RToRep, Cand);
-        for (BasicBlock *BB : ActiveBlocks) {
+        // Every conditional branch in RToRep gets a replicated `br i1 true`
+        // merged via `select i1` in setOperends, not only ActiveBlocks.
+        for (BasicBlock *BB : RToRep->blocks()) {
           if (auto *BI = dyn_cast<BranchInst>(BB->getTerminator()))
             if (BI->isConditional())
               RepSelectCost +=
                   CM.getSelectCost(BI->getCondition(), ConstTrue, DL);
+        }
+        auto ActiveBlocks =
+            RegionReplicator::computeExpandedReachableBlocks(RToRep, Cand);
+        for (BasicBlock *BB : ActiveBlocks) {
           unsigned GuardScore = 0;
           unsigned PendingScore = 0;
           bool HasGuard = false;
@@ -1062,7 +1135,8 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       BasicBlock *CandMergeBB = nullptr;
       bool CandIsCanon = DDGB2BMelder::isCanonicalDiamond(
           MA.getDivergentBlock(), Left, Right, CandMergeBB);
-      double CandOuterCredit = CandIsCanon ? CM.CostSplit2Way : 0.0;
+      double CandOuterCredit =
+          CandIsCanon ? CM.outerDiamondCredit(Left, Right) : 0.0;
       double PairUB = Melder.estimateBlockPairNetGainUpperBound(
           Left, Right, CandIsCanon, CandMergeBB, CandOuterCredit);
       double UB = PairUB +

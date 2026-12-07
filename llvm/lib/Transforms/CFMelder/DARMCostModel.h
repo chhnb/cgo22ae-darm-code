@@ -23,6 +23,9 @@
 
 namespace llvm {
 
+class DominatorTree;
+class PostDominatorTree;
+
 /// Target `select` lowering cost table normalized so that
 /// `select i32 (var, var)` = 1.0 (one `v_cndmask_b32` on gfx906).
 struct SelectSigmaTable {
@@ -180,6 +183,16 @@ struct DARMCostModel {
       return TwoWay ? CostRetainedSplit2Way : CostRetainedSplit1Way;
     return TwoWay ? CostSplit2Way : CostSplit1Way;
   }
+
+  /// Credit for eliminating a 2-way divergent branch whose arms are LeftBB and
+  /// RightBB (canonical B2B diamond), symmetric with guardSegmentCost().
+  double outerDiamondCredit(const BasicBlock *LeftBB,
+                            const BasicBlock *RightBB) const;
+
+  /// Credit for eliminating a 2-way divergent branch at DivBB, symmetric with
+  /// guardSegmentCost() over the blocks strictly inside [DivBB, IPDom).
+  double outerBranchCredit(const BasicBlock *DivBB, const DominatorTree *DT,
+                           const PostDominatorTree *PDT) const;
 
   double MinNetGainThreshold = 0.0;   // Minimum GPU NetGain required to commit (strict > 0 when 0.0)
   // Scratch load overhead per 32-bit word for B2R predicated RMW.

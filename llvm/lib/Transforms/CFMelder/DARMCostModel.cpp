@@ -7,10 +7,14 @@
 //===----------------------------------------------------------------------===//
 
 #include "DARMCostModel.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Analysis/PostDominators.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
@@ -119,6 +123,67 @@ unsigned DARMCostModel::guardInstructionScore(const Instruction &I) {
       return GuardSkipThreshold;
   }
   return 1;
+}
+
+double DARMCostModel::outerDiamondCredit(const BasicBlock *LeftBB,
+                                         const BasicBlock *RightBB) const {
+  unsigned Score = 0;
+  auto scoreBB = [&](const BasicBlock *BB) {
+    if (!BB)
+      return;
+    for (const Instruction &I : *BB) {
+      if (isa<PHINode>(&I) || I.isTerminator())
+        continue;
+      Score += guardInstructionScore(I);
+      if (Score >= GuardSkipThreshold)
+        return;
+    }
+  };
+  scoreBB(LeftBB);
+  if (Score < GuardSkipThreshold)
+    scoreBB(RightBB);
+  return guardSegmentCost(Score, /*TwoWay=*/true);
+}
+
+double DARMCostModel::outerBranchCredit(const BasicBlock *DivBB,
+                                        const DominatorTree *DT,
+                                        const PostDominatorTree *PDT) const {
+  if (!DivBB || !DT || !PDT)
+    return CostSplit2Way;
+  auto *DivBr = dyn_cast<BranchInst>(DivBB->getTerminator());
+  if (!DivBr || !DivBr->isConditional())
+    return CostSplit2Way;
+  BasicBlock *IPDom = nullptr;
+  if (auto *PDNode = PDT->getNode(const_cast<BasicBlock *>(DivBB)))
+    if (auto *IDom = PDNode->getIDom())
+      IPDom = IDom->getBlock();
+
+  unsigned Score = 0;
+  SmallVector<const BasicBlock *, 16> Work;
+  SmallPtrSet<const BasicBlock *, 32> Visited;
+  for (const BasicBlock *Succ : successors(DivBB)) {
+    if (Succ != IPDom && DT->dominates(DivBB, Succ) &&
+        (!IPDom || PDT->dominates(IPDom, Succ)) &&
+        Visited.insert(Succ).second)
+      Work.push_back(Succ);
+  }
+  while (!Work.empty()) {
+    const BasicBlock *BB = Work.pop_back_val();
+    for (const Instruction &I : *BB) {
+      if (isa<PHINode>(&I) || I.isTerminator())
+        continue;
+      Score += guardInstructionScore(I);
+      if (Score >= GuardSkipThreshold)
+        return CostRetainedSplit2Way;
+    }
+    for (const BasicBlock *Succ : successors(BB)) {
+      if (Succ != IPDom && DT->dominates(DivBB, Succ) &&
+          (!IPDom || PDT->dominates(IPDom, Succ)) &&
+          Visited.insert(Succ).second)
+        Work.push_back(Succ);
+    }
+  }
+  return guardSegmentCost(Score, /*TwoWay=*/true);
 }
 
 DARMCostModel llvm::getDARMCostModel() {

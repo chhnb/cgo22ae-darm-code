@@ -111,6 +111,7 @@ class TemporaryDispatchPair {
   SmallVector<PHINode *, 8> BridgePhis;
   SmallVector<Instruction *, 8> Predicates;
   SmallVector<std::pair<Use *, Value *>, 8> RewrittenUses;
+  double DispatchCredit = 0.0;
   bool MarkedDivergent = false;
 
   void prepareChain(const DispatchArm &L, const DispatchArm &R);
