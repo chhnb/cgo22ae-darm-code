@@ -33,7 +33,7 @@ def sha256(path: Path) -> str:
 
 
 def geomean(vals):
-    return math.exp(sum(math.log(v) for v in vals) / len(vals))
+    return math.exp(sum(math.log(v) for v in vals) / len(vals)) if vals else None
 
 
 def cfg_for(name: str, bs: int) -> str:
@@ -243,8 +243,8 @@ def main():
         oracle = {}
         ref_dumps = None
         for r in enabled:
-            res = sample_one(case, r, "oracle", verify=True)
-            dumps = sorted((parent / r / "dumps").glob("*.bin"))
+            res = sample_one(case, r, "warmup-oracle", verify=True)
+            dumps = sorted((parent / r).glob("oracle.d2h*.bin"))
             if r == "Base":
                 ref_dumps = dumps
                 res["d2h_compare"] = {"ok": bool(dumps), "bit_exact": True}
@@ -262,12 +262,13 @@ def main():
             order = passing[rd % len(passing):] + passing[:rd % len(passing)] if passing else []
             for r in order:
                 s = sample_one(case, r, f"r{rd:02d}", verify=False)
+                s["role"] = r
                 s["round"] = rd
                 samples.append(s)
         save_json(parent / "samples.json", samples)
         meds = {}
         for r in ROLES:
-            vals = [s["kernel_ms"] for s in samples if s["role"] == r and s["status"] == "PASS"]
+            vals = [s["ms"] for s in samples if s["role"] == r and s["status"] == "PASS"]
             if vals:
                 meds[r] = statistics.median(vals)
         if all(r in meds for r in ROLES):
@@ -305,7 +306,7 @@ def main():
 
         meds = {}
         for r in ROLES:
-            vals = [s["kernel_ms"] for s in samples if s["role"] == r and s["status"] == "PASS"]
+            vals = [s["ms"] for s in samples if s["role"] == r and s["status"] == "PASS"]
             meds[r] = statistics.median(vals) if vals else None
         row = {
             "benchmark": name,
@@ -331,15 +332,18 @@ def main():
     all_ob = [float(r["Ours_vs_Base"]) for r in rows if r["Ours_vs_Base"]]
     all_od = [float(r["Ours_vs_DARM"]) for r in rows if r["Ours_vs_DARM"]]
     fig7 = [r for r in rows if not (r["benchmark"] == "SRAD" and r["block_size"] in (16, 32)) and r["benchmark"] != "GPU_EX"]
+    fig7_db = [float(r["DARM_vs_Base"]) for r in fig7 if r["DARM_vs_Base"]]
+    fig7_ob = [float(r["Ours_vs_Base"]) for r in fig7 if r["Ours_vs_Base"]]
+    fig7_od = [float(r["Ours_vs_DARM"]) for r in fig7 if r["Ours_vs_DARM"]]
     summary = {
         "n_all": len(rows),
         "all_DARM_vs_Base": round(geomean(all_db), 4) if all_db else None,
         "all_Ours_vs_Base": round(geomean(all_ob), 4) if all_ob else None,
         "all_Ours_vs_DARM": round(geomean(all_od), 4) if all_od else None,
         "n_fig7": len(fig7),
-        "fig7_DARM_vs_Base": round(geomean([float(r["DARM_vs_Base"]) for r in fig7 if r["DARM_vs_Base"]]), 4) if fig7 else None,
-        "fig7_Ours_vs_Base": round(geomean([float(r["Ours_vs_Base"]) for r in fig7 if r["Ours_vs_Base"]]), 4) if fig7 else None,
-        "fig7_Ours_vs_DARM": round(geomean([float(r["Ours_vs_DARM"]) for r in fig7 if r["Ours_vs_DARM"]]), 4) if fig7 else None,
+        "fig7_DARM_vs_Base": round(geomean(fig7_db), 4) if fig7_db else None,
+        "fig7_Ours_vs_Base": round(geomean(fig7_ob), 4) if fig7_ob else None,
+        "fig7_Ours_vs_DARM": round(geomean(fig7_od), 4) if fig7_od else None,
     }
     save_json(out / "table1_geomeans.json", summary)
     print("=== Table 1 Geomeans ===", json.dumps(summary, indent=2), flush=True)

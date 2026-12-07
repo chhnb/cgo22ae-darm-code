@@ -246,7 +246,8 @@ def main():
                 continue
 
             try:
-                ok = build_mod["lower"](cfg, role, info, aft, target)
+                build_mod["lower"](info, cfg, target, aft, False)
+                ok = (target / "kernel.hsaco").exists()
                 dt = time.monotonic() - t0
                 save_json(rec, {
                     "ok": bool(ok),
