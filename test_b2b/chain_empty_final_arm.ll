@@ -18,22 +18,21 @@
 ;
 ; CHECK-LABEL: define amdgpu_kernel void @chain_empty_false_short_circuit(
 ; CHECK: entry:
-; CHECK: br i1 %c, label %[[J:[0-9]+]], label %next
-; CHECK: next: {{.*}}preds = %entry
+; CHECK: %c = icmp ult i32 %tid, 16
+; CHECK-NEXT: %[[SKIP:[0-9]+]] = icmp ult i32 %tid, 32
+; CHECK-NEXT: br i1 %c, label %predication.tail, label %predication.split
+; CHECK: predication.split: {{.*}}preds = %entry
 ; CHECK-NEXT: store i32 %tid, i32 addrspace(1)* %side
-; CHECK-NEXT: %skip = icmp ult i32 %tid, 32
-; CHECK-NEXT: %[[NOT:[0-9]+]] = xor i1 %skip, true
-; CHECK-NEXT: br label %[[J]]
-; CHECK: [[J]]: {{.*}}preds = %next, %entry
-; CHECK-NEXT: %[[TAKE:[0-9]+]] = phi i1 [ true, %entry ], [ %[[NOT]], %next ]
-; CHECK-NEXT: %[[SEL:[0-9]+]] = phi i1 [ true, %entry ], [ false, %next ]
-; CHECK-NEXT: br i1 %[[TAKE]], label %[[SHARED:b2b.shared]], label %join
-; CHECK: [[SHARED]]: {{.*}}preds = %[[J]]
-; CHECK-NEXT: %[[VALUE:[a-zA-Z0-9.]+]] = select i1 %[[SEL]], i32 %a, i32 %b
+; CHECK-NEXT: br label %predication.tail
+; CHECK: predication.tail: {{.*}}preds = %entry, %predication.split
+; CHECK-NEXT: %[[BYPASS:[a-zA-Z0-9.]+]] = select i1 %c, i1 false, i1 %[[SKIP]]
+; CHECK-NEXT: br i1 %[[BYPASS]], label %[[JOIN:merged.bb[0-9]+]], label %[[SHARED:merged.bb[0-9]+]]
+; CHECK: [[SHARED]]: {{.*}}preds = %predication.tail
+; CHECK-NEXT: %[[VALUE:[a-zA-Z0-9.]+]] = select i1 %c, i32 %a, i32 %b
 ; CHECK-NEXT: %[[DIV:[0-9]+]] = sdiv i32 %[[VALUE]], %denom
 ; CHECK-NEXT: store i32 %[[DIV]], i32 addrspace(1)* %out
-; CHECK-NEXT: br label %join
-; CHECK: join:
+; CHECK-NEXT: br label %[[JOIN]]
+; CHECK: [[JOIN]]: {{.*}}preds = %predication.tail, %[[SHARED]]
 ; CHECK-NEXT: ret void
 ; CHECK-NEXT: }
 

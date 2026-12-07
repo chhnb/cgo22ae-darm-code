@@ -6,14 +6,13 @@
 ; CHECK: %m = and i32 %tid, 3
 ; CHECK-NEXT: %c0 = icmp eq i32 %m, 0
 ; CHECK-NEXT: %[[C1:[0-9]+]] = icmp eq i32 %m, 1
-; CHECK-NEXT: %[[AB:[a-zA-Z0-9.]+]] = select i1 %c0, i1 true, i1 %[[C1]]
 ; CHECK-NEXT: %[[C2:[0-9]+]] = icmp eq i32 %m, 2
-; CHECK-NEXT: %[[AC:[0-9]+]] = select i1 %c0, i1 true, i1 %[[C2]]
-; CHECK-NEXT: %[[ANY:[a-zA-Z0-9.]+]] = select i1 %[[AB]], i1 true, i1 %[[AC]]
+; CHECK-NEXT: %[[BC:[a-zA-Z0-9.]+]] = select i1 %[[C1]], i1 true, i1 %[[C2]]
+; CHECK-NEXT: %[[ANY:[a-zA-Z0-9.]+]] = select i1 %c0, i1 true, i1 %[[BC]]
 ; CHECK-NEXT: br i1 %[[ANY]], label %[[SHARED:merged.bb[0-9]+]], label %[[JOIN:merged.bb[0-9]+]]
 ; CHECK: [[SHARED]]: {{.*}}preds = %entry
-; CHECK-NEXT: %[[ADDR_AB:[0-9]+]] = select i1 %c0, float addrspace(1)* %A, float addrspace(1)* %B
-; CHECK-NEXT: %[[ADDR:[a-zA-Z0-9.]+]] = select i1 %[[AB]], float addrspace(1)* %[[ADDR_AB]], float addrspace(1)* %C
+; CHECK-NEXT: %[[ADDR_BC:[0-9]+]] = select i1 %[[C1]], float addrspace(1)* %B, float addrspace(1)* %C
+; CHECK-NEXT: %[[ADDR:[a-zA-Z0-9.]+]] = select i1 %c0, float addrspace(1)* %A, float addrspace(1)* %[[ADDR_BC]]
 ; CHECK-NEXT: %[[PTR:[0-9]+]] = getelementptr inbounds float, float addrspace(1)* %[[ADDR]], i64 %idx
 ; CHECK-NEXT: %[[LOAD:[0-9]+]] = load float, float addrspace(1)* %[[PTR]], align 4
 ; CHECK-NOT: load
@@ -21,8 +20,8 @@
 ; CHECK: br label %[[JOIN]]
 ; CHECK: [[JOIN]]: {{.*}}preds = %entry, %[[SHARED]]
 ; CHECK-NEXT: %{{[0-9]+}} = phi float [ undef, %entry ], [ {{.*}}, %[[SHARED]] ]
-; CHECK-NEXT: %{{[0-9]+}} = phi float [ undef, %entry ], [ {{.*}}, %[[SHARED]] ]
 ; CHECK-NEXT: %{{[0-9]+}} = phi float [ 0.000000e+00, %entry ], [ {{.*}}, %[[SHARED]] ]
+; CHECK-NEXT: %{{[0-9]+}} = phi float [ undef, %entry ], [ {{.*}}, %[[SHARED]] ]
 ; CHECK-NOT: load
 ; CHECK-NOT: br
 ; CHECK: ret void
