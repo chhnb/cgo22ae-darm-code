@@ -35,7 +35,6 @@ BASELINE="$RESULTS_ROOT/2026-12-06-darm-artifact-baseline"
 LEGACY="$RESULTS_ROOT/2026-12-06-nqu-rocm42"
 ROCM42_BIN="$LEGACY/toolchain/opt/rocm-4.2.0/llvm/bin"
 BENCH_REPO="$AB_RERUN/published/cgo22ae-darm-benchmarks"
-VERIFY_SO="/home/chh/darm-amdgpu-dag-b2b-eval/out/verify/libverify_d2h.so"
 LOCK_FILE="$RESULTS_ROOT/gfx906.lock"
 [ -n "$DARM_OPT" ] || DARM_OPT="$BASELINE/provenance/darm-opt"
 
@@ -47,6 +46,8 @@ mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 D2H_DIFF="$OUT_DIR/d2h_diff"
 gcc -O2 "$SCRIPT_DIR/d2h_diff.c" -lm -o "$D2H_DIFF"
+VERIFY_SO="$OUT_DIR/libverify_d2h.so"
+gcc -O2 -shared -fPIC "$SCRIPT_DIR/verify_d2h.c" -ldl -o "$VERIFY_SO"
 
 # 26 CGO'22 benchmark configurations: NAME|BS|SRC|LEVEL|ARGS|EXTRA_HOST_FLAGS|EXTRA_LINK_LIBS
 CASES=(

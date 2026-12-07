@@ -13,6 +13,7 @@
     ├── build_opt.sh                # 一键编译 opt / FileCheck（开启 HiGHS）并跑回归测试
     ├── lib_common.sh               # 公共 Bash 工具（中位数/几何平均/llc/bundler）
     ├── d2h_diff.c                  # Table 1 浮点输出 buffer 1e-4 容差校验工具
+    ├── verify_d2h.c                # Table 1 D2H 输出拦截 LD_PRELOAD 校验库
     ├── run_table1.sh               # 纯 Bash 复刻 Table 1（CGO'22 26 个配置）
     ├── run_table2.sh               # 纯 Bash 复刻 Table 2（10 个开源原生 GPU 应用）
     ├── run_all.sh                  # 总控入口（自动汇总生成 all_36_results.csv）
@@ -22,7 +23,7 @@
 ## 环境依赖（`z390` 默认路径已预配置）
 
 - GPU：AMD Radeon VII (`gfx906`)
-- 工具链：ROCm 6.3.4（`/opt/rocm-6.3.4`）、ROCm 4.2（`/home/chh/v7-results/2026-12-06-nqu-rocm42/toolchain/opt/rocm-4.2.0`）、HiGHS 1.10.0（`/home/chh/cgo22ae-darm-v7/tools/cmake`）
+- 工具链：ROCm 6.3.4（`/opt/rocm-6.3.4`）、ROCm 4.2（`/home/chh/v7-results/2026-12-06-nqu-rocm42/toolchain/opt/rocm-4.2.0`）、HiGHS 1.10.0（`/home/chh/v7-results/highs-1.10.0/cmake`）
 - 只读基准输入与二进制 fixture：`/home/chh/v7-results`（包含 `darm-opt` 对照二进制、CGO'22 共享输入 IR 及 `vLLM_quant / HLLD / CED-NMS / TPACF` 的只读 fixture）
 
 ## 三步一键复刻

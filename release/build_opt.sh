@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build}"
-HIGHS_DIR="${HIGHS_DIR:-/home/chh/cgo22ae-darm-v7/tools/cmake}"
+HIGHS_DIR="${HIGHS_DIR:-/home/chh/v7-results/highs-1.10.0/cmake}"
 PROVENANCE_LIB="${PROVENANCE_LIB:-/home/chh/v7-results/2026-12-06-darm-artifact-baseline/provenance}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}"
 CC_BIN="${CC_BIN:-$(command -v amdclang || command -v clang)}"
