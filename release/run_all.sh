@@ -35,6 +35,7 @@ while [ $# -gt 0 ]; do
 done
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 COMMON=(
   --ours-opt "$OURS_OPT"
   --darm-opt "$DARM_OPT"

@@ -45,6 +45,7 @@ export ROCR_VISIBLE_DEVICES=0
 export LD_LIBRARY_PATH="$LEGACY/toolchain/lib/x86_64-linux-gnu:$BASELINE/provenance:$RELEASE_DIR:${LD_LIBRARY_PATH:-}"
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
 # 6 Frozen-IR / fixture benchmarks: NAME|CFG_ID|RUNNER|DARM_NOREP|SOURCE
 FROZEN_CASES=(
