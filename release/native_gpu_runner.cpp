@@ -48,6 +48,31 @@ struct Cartesian {
 };
 static_assert(sizeof(Cartesian) == 32, "ACFKernel ABI");
 
+struct HiVec2 { double x, y; };
+struct HiTen2 { double xx, xy, yx, yy; };
+static inline uint32_t hi_neib_handle(uint32_t local_id, uint32_t global_id) {
+  return ((local_id + 1u) & 7u) | (global_id << 3);
+}
+static inline uint32_t hi_bound_handle(uint32_t bound_id) { return (bound_id << 3); }
+
+struct BGParam {
+  unsigned int halowidth;
+  int spherical;
+  double eps;
+  double delta;
+  double g;
+  double CFL;
+  double yo;
+  double Radius;
+};
+template <class T> struct BGBlockP {
+  int *active, *level, *LeftBot, *RightBot, *TopLeft, *BotLeft;
+  T *yo;
+};
+template <class T> struct BGEvolvingP { T *zs, *h, *u, *v; };
+template <class T> struct BGGradientsP { T *dhdx, *dhdy, *dzsdx, *dzsdy, *dudx, *dudy, *dvdx, *dvdy; };
+template <class T> struct BGFluxP { T *Fhu, *Fqux, *Su, *Fqvx, *Fhv, *Fqvy, *Sv, *Fquy; };
+
 static double median_vec(std::vector<double> v) {
   if (v.empty()) return 0.0;
   std::sort(v.begin(), v.end());
@@ -71,6 +96,9 @@ int main(int argc, char **argv) {
   else if (kcase == "rsbench_faddeeva") ksym = "rsbench_faddeeva_kernel";
   else if (kcase == "HLLD") ksym = "_ZN3mhd26Calculate_HLLD_Fluxes_CUDAEPKdS1_S1_Pdidii";
   else if (kcase == "CED-NMS") ksym = "_Z19non_max_supp_kernelPKhPhS0_ii";
+  else if (kcase == "HiPIMS_NSWEs2nd") ksym = "hipims_nswes2nd_cartesian";
+  else if (kcase == "BGFlood_ButtingerY") ksym = "bgflood_buttinger_y_f32";
+  else if (kcase == "BGFlood_ButtingerX_f64") ksym = "bgflood_buttinger_x_f64";
   else {
     fprintf(stderr, "Unknown case: %s\n", kcase.c_str());
     return 1;
@@ -481,6 +509,286 @@ int main(int argc, char **argv) {
         2, rounds);
 
     HIP_CHECK(hipFree(ddata)); HIP_CHECK(hipFree(dout)); HIP_CHECK(hipFree(dtheta));
+
+  } else if (kcase == "HiPIMS_NSWEs2nd") {
+    // 512 x 512 = 262,144 cell urban flood shallow-water mesh (dx = 2.0 m)
+    const uint32_t NX = 512, NY = 512;
+    const uint32_t N = NX * NY;
+    const double dx = 2.0, vol = dx * dx;
+    std::vector<uint8_t> is_obs(N, 0);
+    for (uint32_t y = 0; y < NY; ++y) {
+      for (uint32_t x = 0; x < NX; ++x) {
+        bool bx = ((x % 16) >= 5 && (x % 16) <= 10);
+        bool by = ((y % 16) >= 5 && (y % 16) <= 10);
+        bool uz = ((x + y / 2) % 32) < 22;
+        bool pier = (((x * 7 + y * 13) % 97) == 0);
+        if ((bx && by && uz) || pier) is_obs[y * NX + x] = 1;
+      }
+    }
+    std::vector<double> h_grav(N, 9.81), h_h(N, 0.0), h_z(N, 0.0), h_vol(N, vol);
+    std::vector<HiVec2> h_u(N, {0.0, 0.0}), h_hgrad(N, {0.0, 0.0}), h_egrad(N, {0.0, 0.0});
+    std::vector<HiTen2> h_ugrad(N, {0.0, 0.0, 0.0, 0.0});
+    uint64_t hrng = 0x20261208ULL;
+    for (uint32_t y = 0; y < NY; ++y) {
+      for (uint32_t x = 0; x < NX; ++x) {
+        uint32_t idx = y * NX + x;
+        double fx = (x + 0.5) * dx, fy = (y + 0.5) * dx;
+        h_z[idx] = 0.004 * fx + 0.35 * std::sin(0.03 * fx) * std::cos(0.025 * fy)
+                 + 0.15 * std::sin(0.11 * fx + 0.07 * fy);
+        double front = 260.0 + 90.0 * std::sin(0.015 * fy) + 45.0 * std::cos(0.04 * fy);
+        double r = urand(hrng, 0.0, 1.0);
+        double depth = 0.0;
+        if (fx < front) {
+          if (r < 0.08) depth = 0.0;
+          else if (r < 0.18) depth = urand(hrng, 1e-5, 0.05);
+          else depth = 0.4 + 3.2 * std::exp(-0.002 * std::fabs(fx - front + 60.0)) + urand(hrng, 0.0, 0.8);
+        } else if (fx < front + 120.0) {
+          if (r < 0.42) depth = 0.0;
+          else if (r < 0.65) depth = urand(hrng, 1e-6, 0.08);
+          else depth = urand(hrng, 0.08, 1.6);
+        } else {
+          double chan = std::fabs(fy - (512.0 + 220.0 * std::sin(0.012 * fx)));
+          if (chan < 65.0) depth = (r < 0.15) ? 0.0 : urand(hrng, 0.05, 1.8);
+          else if (r < 0.55) depth = 0.0;
+          else depth = urand(hrng, 0.001, 0.45);
+        }
+        if (is_obs[idx]) depth = 0.0;
+        h_h[idx] = depth;
+        if (depth > 1e-10) {
+          double c = std::sqrt(9.81 * depth);
+          h_u[idx] = {urand(hrng, -1.8, 2.2) * c, urand(hrng, -1.2, 1.2) * c};
+        }
+      }
+    }
+    double inv2dx = 0.25 / dx;
+    for (uint32_t y = 0; y < NY; ++y) {
+      for (uint32_t x = 0; x < NX; ++x) {
+        uint32_t idx = y * NX + x;
+        uint32_t xm = (x > 0) ? idx - 1 : idx, xp = (x + 1 < NX) ? idx + 1 : idx;
+        uint32_t ym = (y > 0) ? idx - NX : idx, yp = (y + 1 < NY) ? idx + NX : idx;
+        h_hgrad[idx] = {(h_h[xp] - h_h[xm]) * inv2dx, (h_h[yp] - h_h[ym]) * inv2dx};
+        h_egrad[idx] = {((h_h[xp] + h_z[xp]) - (h_h[xm] + h_z[xm])) * inv2dx,
+                        ((h_h[yp] + h_z[yp]) - (h_h[ym] + h_z[ym])) * inv2dx};
+        h_ugrad[idx] = {(h_u[xp].x - h_u[xm].x) * inv2dx, (h_u[yp].x - h_u[ym].x) * inv2dx,
+                        (h_u[xp].y - h_u[xm].y) * inv2dx, (h_u[yp].y - h_u[ym].y) * inv2dx};
+      }
+    }
+    std::vector<uint32_t> h_neibs(4 * N);
+    std::vector<double> b_grav, b_h, b_z;
+    std::vector<HiVec2> b_u;
+    const int dx4[4] = {0, 1, 0, -1}, dy4[4] = {-1, 0, 1, 0};
+    for (uint32_t y = 0; y < NY; ++y) {
+      for (uint32_t x = 0; x < NX; ++x) {
+        uint32_t idx = y * NX + x;
+        for (uint32_t f = 0; f < 4; ++f) {
+          int nx = (int)x + dx4[f], ny = (int)y + dy4[f];
+          bool is_b = (nx < 0 || nx >= (int)NX || ny < 0 || ny >= (int)NY);
+          uint32_t nidx = is_b ? 0u : ((uint32_t)ny * NX + (uint32_t)nx);
+          if (!is_b && is_obs[nidx]) is_b = true;
+          if (is_b) {
+            uint32_t bid = (uint32_t)b_h.size();
+            b_grav.push_back(9.81);
+            b_h.push_back((nx < 0) ? 1.5 : h_h[idx]);
+            b_z.push_back(h_z[idx] + 0.05);
+            b_u.push_back((nx < 0) ? HiVec2{1.2, 0.0} : HiVec2{-h_u[idx].x, h_u[idx].y});
+            h_neibs[f * N + idx] = hi_bound_handle(bid);
+          } else {
+            h_neibs[f * N + idx] = hi_neib_handle(f, nidx);
+          }
+        }
+      }
+    }
+    auto dcopy = [](const auto &vec) {
+      using E = typename std::decay<decltype(vec)>::type::value_type;
+      E *p = nullptr;
+      HIP_CHECK(hipMalloc(&p, std::max<size_t>(1, vec.size()) * sizeof(E)));
+      if (!vec.empty()) HIP_CHECK(hipMemcpy(p, vec.data(), vec.size() * sizeof(E), hipMemcpyHostToDevice));
+      return p;
+    };
+    double *d_grav = dcopy(h_grav), *d_bgrav = dcopy(b_grav);
+    double *d_h = dcopy(h_h), *d_bh = dcopy(b_h);
+    double *d_z = dcopy(h_z), *d_bz = dcopy(b_z);
+    HiVec2 *d_u = dcopy(h_u), *d_bu = dcopy(b_u);
+    HiVec2 *d_hgrad = dcopy(h_hgrad), *d_egrad = dcopy(h_egrad);
+    HiTen2 *d_ugrad = dcopy(h_ugrad);
+    uint32_t *d_neibs = dcopy(h_neibs);
+    double *d_vol = dcopy(h_vol);
+    double *d_hadv = nullptr; HiVec2 *d_hUadv = nullptr;
+    HIP_CHECK(hipMalloc(&d_hadv, (size_t)N * sizeof(double)));
+    HIP_CHECK(hipMalloc(&d_hUadv, (size_t)N * sizeof(HiVec2)));
+
+    uint32_t phi_size = N, neib_len = N;
+    void *args[] = {&d_grav, &d_bgrav, &d_h, &d_bh, &d_z, &d_bz, &d_u, &d_bu,
+                    &d_hgrad, &d_egrad, &d_ugrad, &phi_size, &d_neibs, &neib_len,
+                    &d_vol, &d_hadv, &d_hUadv};
+    std::vector<double> ref_h(N), got_h(N);
+    std::vector<HiVec2> ref_u(N), got_u(N);
+
+    run_timed_loop(
+        [&]() {
+          HIP_CHECK(hipMemset(d_hadv, 0, (size_t)N * sizeof(double)));
+          HIP_CHECK(hipMemset(d_hUadv, 0, (size_t)N * sizeof(HiVec2)));
+        },
+        [&](Variant &v) {
+          HIP_CHECK(hipModuleLaunchKernel(v.fn, N / 256, 1, 1, 256, 1, 1, 0, 0, args, nullptr));
+        },
+        [&](size_t, bool is_ref) -> bool {
+          if (is_ref) {
+            HIP_CHECK(hipMemcpy(ref_h.data(), d_hadv, (size_t)N * sizeof(double), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(ref_u.data(), d_hUadv, (size_t)N * sizeof(HiVec2), hipMemcpyDeviceToHost));
+            for (uint32_t i = 0; i < N; ++i)
+              if (!std::isfinite(ref_h[i]) || !std::isfinite(ref_u[i].x) || !std::isfinite(ref_u[i].y)) return false;
+            return true;
+          }
+          HIP_CHECK(hipMemcpy(got_h.data(), d_hadv, (size_t)N * sizeof(double), hipMemcpyDeviceToHost));
+          HIP_CHECK(hipMemcpy(got_u.data(), d_hUadv, (size_t)N * sizeof(HiVec2), hipMemcpyDeviceToHost));
+          for (uint32_t i = 0; i < N; ++i) {
+            if (!std::isfinite(got_h[i]) || !std::isfinite(got_u[i].x) || !std::isfinite(got_u[i].y)) return false;
+            double eh = std::fabs(got_h[i] - ref_h[i]);
+            double ex = std::fabs(got_u[i].x - ref_u[i].x);
+            double ey = std::fabs(got_u[i].y - ref_u[i].y);
+            if (eh > 1e-11 * std::max(1.0, std::fabs(ref_h[i])) ||
+                ex > 1e-11 * std::max(1.0, std::fabs(ref_u[i].x)) ||
+                ey > 1e-11 * std::max(1.0, std::fabs(ref_u[i].y))) return false;
+          }
+          return true;
+        },
+        3, rounds);
+
+    HIP_CHECK(hipFree(d_grav)); HIP_CHECK(hipFree(d_bgrav));
+    HIP_CHECK(hipFree(d_h)); HIP_CHECK(hipFree(d_bh));
+    HIP_CHECK(hipFree(d_z)); HIP_CHECK(hipFree(d_bz));
+    HIP_CHECK(hipFree(d_u)); HIP_CHECK(hipFree(d_bu));
+    HIP_CHECK(hipFree(d_hgrad)); HIP_CHECK(hipFree(d_egrad)); HIP_CHECK(hipFree(d_ugrad));
+    HIP_CHECK(hipFree(d_neibs)); HIP_CHECK(hipFree(d_vol));
+    HIP_CHECK(hipFree(d_hadv)); HIP_CHECK(hipFree(d_hUadv));
+
+  } else if (kcase == "BGFlood_ButtingerY" || kcase == "BGFlood_ButtingerX_f64") {
+    auto run_bg = [&](auto type_tag, bool is_y, double tol) {
+      using T = decltype(type_tag);
+      const int NBX = 64, NBY = 32, NBLK = NBX * NBY;
+      const int halowidth = 1, blkwidth = 16;
+      const int blkmemwidth = blkwidth + 2 * halowidth;
+      const int blksize = blkmemwidth * blkmemwidth;
+      const size_t TOT = (size_t)NBLK * blksize;
+
+      BGParam XParam{ (unsigned int)halowidth, 0, 0.0001, 2.0, 9.81, 0.5, 0.0, 6371220.0 };
+      std::vector<int> h_act(NBLK), h_lev(NBLK), h_RB(NBLK), h_LB(NBLK), h_TL(NBLK), h_BL(NBLK);
+      std::vector<T> h_byo(NBLK);
+      for (int by = 0; by < NBY; ++by) {
+        for (int bx = 0; bx < NBX; ++bx) {
+          int ib = by * NBX + bx;
+          h_act[ib] = ib;
+          int dist = std::abs(bx - NBX / 2) + std::abs(by - NBY / 2);
+          h_lev[ib] = (dist < 10) ? 2 : ((dist < 22) ? 1 : 0);
+          h_byo[ib] = (T)(by * blkwidth * 2.0);
+          h_RB[ib] = by * NBX + std::min(NBX - 1, bx + 1);
+          h_LB[ib] = by * NBX + std::max(0, bx - 1);
+          h_TL[ib] = std::min(NBY - 1, by + 1) * NBX + bx;
+          h_BL[ib] = std::max(0, by - 1) * NBX + bx;
+        }
+      }
+      std::vector<T> h_zb(TOT), h_h(TOT), h_zs(TOT), h_u(TOT), h_v(TOT);
+      std::vector<T> h_dhdx(TOT), h_dhdy(TOT), h_dzsdx(TOT), h_dzsdy(TOT);
+      std::vector<T> h_dudx(TOT), h_dudy(TOT), h_dvdx(TOT), h_dvdy(TOT);
+      uint64_t brng = 0xB6F100D2026ULL;
+      for (int ib = 0; ib < NBLK; ++ib) {
+        int bx = ib % NBX, by = ib / NBX;
+        for (int j = 0; j < blkmemwidth; ++j) {
+          for (int i = 0; i < blkmemwidth; ++i) {
+            size_t idx = (size_t)ib * blksize + j * blkmemwidth + i;
+            double gx = (bx * blkwidth + i) * 2.0, gy = (by * blkwidth + j) * 2.0;
+            double zb = 0.005 * gx + 0.4 * std::sin(0.02 * gx) * std::cos(0.025 * gy);
+            double front = 1024.0 + 180.0 * std::sin(0.01 * gy);
+            double r = urand(brng, 0.0, 1.0);
+            double h = 0.0;
+            if (gx < front) h = (r < 0.12) ? 0.0 : urand(brng, 0.02, 3.5);
+            else if (gx < front + 240.0) h = (r < 0.45) ? 0.0 : urand(brng, 1e-4, 1.4);
+            else h = (r < 0.65) ? 0.0 : urand(brng, 1e-4, 0.6);
+            double u = 0.0, v = 0.0;
+            if (h > 1e-4) {
+              double c = std::sqrt(9.81 * h);
+              u = urand(brng, -1.8, 2.2) * c;
+              v = urand(brng, -1.5, 1.5) * c;
+            } else { h = 0.0; }
+            h_zb[idx] = (T)zb; h_h[idx] = (T)h; h_zs[idx] = (T)(zb + h);
+            h_u[idx] = (T)u; h_v[idx] = (T)v;
+            h_dhdx[idx] = (T)urand(brng, -0.05, 0.05); h_dhdy[idx] = (T)urand(brng, -0.05, 0.05);
+            h_dzsdx[idx] = (T)urand(brng, -0.05, 0.05); h_dzsdy[idx] = (T)urand(brng, -0.05, 0.05);
+            h_dudx[idx] = (T)urand(brng, -0.1, 0.1); h_dudy[idx] = (T)urand(brng, -0.1, 0.1);
+            h_dvdx[idx] = (T)urand(brng, -0.1, 0.1); h_dvdy[idx] = (T)urand(brng, -0.1, 0.1);
+          }
+        }
+      }
+      auto dcopy = [](const auto &vec) {
+        using E = typename std::decay<decltype(vec)>::type::value_type;
+        E *p = nullptr;
+        HIP_CHECK(hipMalloc(&p, vec.size() * sizeof(E)));
+        HIP_CHECK(hipMemcpy(p, vec.data(), vec.size() * sizeof(E), hipMemcpyHostToDevice));
+        return p;
+      };
+      auto dzero = [&](size_t n) {
+        T *p = nullptr;
+        HIP_CHECK(hipMalloc(&p, n * sizeof(T)));
+        HIP_CHECK(hipMemset(p, 0, n * sizeof(T)));
+        return p;
+      };
+      BGBlockP<T> XBlock{dcopy(h_act), dcopy(h_lev), dcopy(h_LB), dcopy(h_RB), dcopy(h_TL), dcopy(h_BL), dcopy(h_byo)};
+      BGEvolvingP<T> XEv{dcopy(h_zs), dcopy(h_h), dcopy(h_u), dcopy(h_v)};
+      BGGradientsP<T> XGrad{dcopy(h_dhdx), dcopy(h_dhdy), dcopy(h_dzsdx), dcopy(h_dzsdy),
+                            dcopy(h_dudx), dcopy(h_dudy), dcopy(h_dvdx), dcopy(h_dvdy)};
+      BGFluxP<T> XFlux{dzero(TOT), dzero(TOT), dzero(TOT), dzero(TOT),
+                       dzero(TOT), dzero(TOT), dzero(TOT), dzero(TOT)};
+      T *d_dtmax = dzero(TOT), *d_zb = dcopy(h_zb);
+      std::vector<T> init_dt(TOT, (T)1e6);
+      T *d_init_dt = dcopy(init_dt);
+
+      unsigned int bx_dim = is_y ? blkwidth : (blkwidth + 1);
+      unsigned int by_dim = is_y ? (blkwidth + 1) : blkwidth;
+      void *args[] = {&XParam, &XBlock, &XEv, &XGrad, &XFlux, &d_dtmax, &d_zb};
+      T *out_ptrs[5] = {d_dtmax, is_y ? XFlux.Fhv : XFlux.Fhu, is_y ? XFlux.Fquy : XFlux.Fqux,
+                        is_y ? XFlux.Sv : XFlux.Su, is_y ? XFlux.Fqvy : XFlux.Fqvx};
+      std::vector<T> ref(5 * TOT), got(5 * TOT);
+
+      run_timed_loop(
+          [&]() {
+            HIP_CHECK(hipMemcpy(d_dtmax, d_init_dt, TOT * sizeof(T), hipMemcpyDeviceToDevice));
+            for (int k = 1; k < 5; ++k) HIP_CHECK(hipMemset(out_ptrs[k], 0, TOT * sizeof(T)));
+          },
+          [&](Variant &v) {
+            HIP_CHECK(hipModuleLaunchKernel(v.fn, NBLK, 1, 1, bx_dim, by_dim, 1, 0, 0, args, nullptr));
+          },
+          [&](size_t, bool is_ref) -> bool {
+            T *dst = is_ref ? ref.data() : got.data();
+            for (int k = 0; k < 5; ++k)
+              HIP_CHECK(hipMemcpy(dst + k * TOT, out_ptrs[k], TOT * sizeof(T), hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < 5 * TOT; ++i)
+              if (!std::isfinite((double)dst[i])) return false;
+            if (is_ref) return true;
+            for (size_t i = 0; i < 5 * TOT; ++i) {
+              double ae = std::fabs((double)got[i] - (double)ref[i]);
+              double re = ae / std::max(1.0, std::fabs((double)ref[i]));
+              if (re > tol) return false;
+            }
+            return true;
+          },
+          3, rounds);
+
+      HIP_CHECK(hipFree(XBlock.active)); HIP_CHECK(hipFree(XBlock.level));
+      HIP_CHECK(hipFree(XBlock.LeftBot)); HIP_CHECK(hipFree(XBlock.RightBot));
+      HIP_CHECK(hipFree(XBlock.TopLeft)); HIP_CHECK(hipFree(XBlock.BotLeft));
+      HIP_CHECK(hipFree(XBlock.yo));
+      HIP_CHECK(hipFree(XEv.zs)); HIP_CHECK(hipFree(XEv.h)); HIP_CHECK(hipFree(XEv.u)); HIP_CHECK(hipFree(XEv.v));
+      HIP_CHECK(hipFree(XGrad.dhdx)); HIP_CHECK(hipFree(XGrad.dhdy));
+      HIP_CHECK(hipFree(XGrad.dzsdx)); HIP_CHECK(hipFree(XGrad.dzsdy));
+      HIP_CHECK(hipFree(XGrad.dudx)); HIP_CHECK(hipFree(XGrad.dudy));
+      HIP_CHECK(hipFree(XGrad.dvdx)); HIP_CHECK(hipFree(XGrad.dvdy));
+      HIP_CHECK(hipFree(XFlux.Fhu)); HIP_CHECK(hipFree(XFlux.Fqux)); HIP_CHECK(hipFree(XFlux.Su)); HIP_CHECK(hipFree(XFlux.Fqvx));
+      HIP_CHECK(hipFree(XFlux.Fhv)); HIP_CHECK(hipFree(XFlux.Fqvy)); HIP_CHECK(hipFree(XFlux.Sv)); HIP_CHECK(hipFree(XFlux.Fquy));
+      HIP_CHECK(hipFree(d_dtmax)); HIP_CHECK(hipFree(d_zb)); HIP_CHECK(hipFree(d_init_dt));
+    };
+    if (kcase == "BGFlood_ButtingerY") run_bg(float{}, true, 1e-4);
+    else run_bg(double{}, false, 1e-11);
   }
 
   HIP_CHECK(hipEventDestroy(ev_s));

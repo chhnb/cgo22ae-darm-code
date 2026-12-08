@@ -101,11 +101,12 @@ bundle_and_link_hip() {
 # Compile HIP device source to LLVM 12 IR via ROCm 4.2 clang++
 compile_rocm42_ir() {
   local rocm42="$1" gcc14_fix="$2" cu_file="$3" inc_dir="$4" out_ll="$5" log_file="$6"
+  shift 6
   local raw_ll="${out_ll%.ll}.raw.ll"
   "$rocm42/llvm/bin/clang++" -x hip --cuda-device-only --offload-arch=gfx906 \
     --rocm-path="$rocm42" --rocm-device-lib-path="$rocm42/amdgcn/bitcode" \
     -I"$rocm42/hip/include" -I"$rocm42/include" -I"$inc_dir" \
     -D__HIP_PLATFORM_AMD__ -O3 -std=c++17 -include "$gcc14_fix" \
-    -S -emit-llvm "$cu_file" -o "$raw_ll" >"$log_file" 2>&1
+    "$@" -S -emit-llvm "$cu_file" -o "$raw_ll" >"$log_file" 2>&1
   strip_for_llvm12 "$raw_ll" "$out_ll"
 }

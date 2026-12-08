@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified pure-Bash 1-command entrypoint to reproduce Table 1 (26 CGO'22) + Table 2 (10 Native GPU).
+# Unified pure-Bash 1-command entrypoint to reproduce Table 1 (26 CGO'22) + Table 2 (13 Native GPU).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,7 +62,7 @@ fi
 T1_CSV="$OUT_DIR/table1/table1_cgo22.csv"
 T2_CSV="$OUT_DIR/table2/table2_native_gpu.csv"
 if [ -f "$T1_CSV" ] && [ -f "$T2_CSV" ]; then
-  MERGED="$OUT_DIR/all_36_results.csv"
+  MERGED="$OUT_DIR/all_39_results.csv"
   echo "table,benchmark,unit,Base,DARM,Ours,DARM_vs_Base,Ours_vs_Base,Ours_vs_DARM,status" > "$MERGED"
   awk -F, 'NR>1 {printf "Table1_CGO22,%s-bs%s,ms,%s,%s,%s,%s,%s,%s,%s\n", $1,$2,$4,$5,$6,$7,$8,$9,$10}' "$T1_CSV" >> "$MERGED"
   awk -F, 'NR>1 {printf "Table2_NativeGPU,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", $1,$3,$5,$6,$7,$8,$9,$10,$11}' "$T2_CSV" >> "$MERGED"

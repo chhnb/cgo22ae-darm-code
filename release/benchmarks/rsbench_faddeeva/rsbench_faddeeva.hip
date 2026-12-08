@@ -23,7 +23,7 @@ __device__ __forceinline__ RSComplex fast_cexp(RSComplex z) {
   return {t1 * cos(y), t1 * sin(y)};
 }
 
-extern "C" __global__ void rsbench_faddeeva_kernel(const double *__restrict__ inR,
+extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(1, 256))) void rsbench_faddeeva_kernel(const double *__restrict__ inR,
                                                    const double *__restrict__ inI,
                                                    double *__restrict__ outR,
                                                    double *__restrict__ outI,

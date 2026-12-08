@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Table 2: Pure-Bash reproduction of all 10 Native Open-Source GPU Benchmarks (Base vs DARM vs Ours).
+# Table 2: Pure-Bash reproduction of all 13 Source-Built Native Open-Source GPU Benchmarks
+# (Base vs DARM vs Ours, 100% compiled from source in release/benchmarks/).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,7 +33,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-INPUT_DIR="$SCRIPT_DIR/inputs"
 LOCK_FILE="${GPU_LOCK_FILE:-/tmp/darm_gfx906.lock}"
 if [ -z "$DARM_OPT" ]; then
   if [ -x "$REPO_ROOT/build/bin/darm-opt" ]; then
@@ -56,23 +56,22 @@ OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 NATIVE_RUNNER="$OUT_DIR/native_gpu_runner"
 "$ROCM63/bin/hipcc" -O3 -std=c++17 "$SCRIPT_DIR/native_gpu_runner.cpp" -o "$NATIVE_RUNNER"
 
-# 6 IR-based native GPU benchmarks (deterministic seeded in-memory inputs + live Base oracle):
-# NAME|CFG_ID|TIMING_ROUNDS|DARM_NOREP|SOURCE
-FROZEN_CASES=(
-  "TPACF|OOD_TPACF|20|0|HeCBench tpacf-hip"
-  "vLLM_quant|OOD_vLLM|20|1|vllm-project/vllm (KV-Cache FP4 64K)"
-  "cholla_exact|cholla_exact|50|0|cholla-hydro/cholla exact"
-  "rsbench_faddeeva|rsbench_faddeeva|50|0|HeCBench rsbench-hip"
-  "HLLD|OOD_HLLD|20|0|cholla-hydro/cholla hlld_cuda.cu"
-  "CED-NMS|OOD_CED-NMS|50|0|HeCBench ced-hip"
-)
-
-# 4 Source-built benchmarks bundled in release/benchmarks/: NAME|SOURCE
+# All 13 Table 2 benchmarks — 100% Source-Built (Group B) from release/benchmarks/:
+# NAME|RUNNER_KIND|NATIVE_ROUNDS|DARM_NOREP|SOURCE
 SOURCE_CASES=(
-  "TIGRE_Siddon|CERN/TIGRE Siddon_projection.cu"
-  "clink|HeCBench / CGO'24 clink-hip (LSTM)"
-  "XSBench|ANL XSBench / CGO'24"
-  "Quicksort|HeCBench / CGO'24 quicksort-hip"
+  "TPACF|native|20|0|HeCBench tpacf-hip"
+  "vLLM_quant|native|20|1|vllm-project/vllm (KV-Cache FP4 64K)"
+  "cholla_exact|native|50|0|cholla-hydro/cholla exact"
+  "rsbench_faddeeva|native|50|0|HeCBench rsbench-hip"
+  "HLLD|native|20|0|cholla-hydro/cholla hlld_cuda.cu"
+  "CED-NMS|native|50|0|HeCBench ced-hip"
+  "TIGRE_Siddon|tigre|20|0|CERN/TIGRE Siddon_projection.cu"
+  "clink|clink|5|0|HeCBench / CGO'24 clink-hip (LSTM)"
+  "XSBench|xsbench|5|0|ANL XSBench / CGO'24"
+  "Quicksort|quicksort|5|0|HeCBench / CGO'24 quicksort-hip"
+  "HiPIMS_NSWEs2nd|native|20|0|HEMLab/HiPIMS-CUDA NSWEs2nd (GPL-3.0)"
+  "BGFlood_ButtingerY|native|50|0|CyprienBosserelle/BG_Flood FP32 (GPL-3.0)"
+  "BGFlood_ButtingerX_f64|native|50|0|CyprienBosserelle/BG_Flood FP64 (GPL-3.0)"
 )
 
 matches_filter() {
@@ -85,173 +84,180 @@ matches_filter() {
   return 1
 }
 
-# --- Build Group A (6 frozen-IR cases) ---
-build_frozen() {
-  local disp="$1" cfg="$2" darm_norep="$3"
-  local can="$INPUT_DIR/${cfg}.ll"
-  local bdir="$OUT_DIR/build/$disp"
-  mkdir -p "$bdir"
-  local sha
-  sha="$(sha256sum "$can" | awk '{print $1}')"
-  echo "$sha" > "$bdir/input.sha256"
-
-  for role in Base DARM Ours; do
-    local rdir="$bdir/$role"
-    mkdir -p "$rdir"
-    [ -f "$rdir/build.status" ] && continue
-    local aft="$rdir/after.ll"
-    if [ "$role" = "Base" ]; then
-      cp "$can" "$aft"
-    elif [ "$role" = "DARM" ]; then
-      local dflags=(-cfmelder -stats --cf-merging-similarity-threshold=0.2)
-      [ "$darm_norep" = "1" ] && dflags+=(-disable-region-replication)
-      local tlim=900
-      [ "$cfg" = "OOD_CED-NMS" ] && tlim=120
-      if ! timeout "$tlim" "$DARM_OPT" "${dflags[@]}" -verify -S "$can" -o "$aft" >"$rdir/opt.log" 2>&1; then
-        echo "BUILD_FAIL" > "$rdir/build.status"
-        echo "[T2 BUILD] $disp DARM BUILD_FAIL"
-        continue
-      fi
-    else
-      if ! timeout 900 "$OURS_OPT" -cfmelder -darm-pre-canonicalize=false -verify -S "$can" -o "$aft" >"$rdir/opt.log" 2>&1; then
-        echo "BUILD_FAIL" > "$rdir/build.status"
-        echo "[T2 BUILD] $disp Ours BUILD_FAIL"
-        continue
-      fi
-    fi
-    if lower_rocm63_hsaco "$ROCM63" "$aft" "$rdir" "kernel" "-O3" "0"; then
-      echo "PASS" > "$rdir/build.status"
-      echo "[T2 BUILD] $disp $role PASS"
-    else
-      echo "BUILD_FAIL" > "$rdir/build.status"
-      echo "[T2 BUILD] $disp $role BUILD_FAIL (backend)"
-    fi
-  done
+# Compile device LLVM 12 IR for a benchmark from source into $bdir/clean.ll
+compile_source_ir() {
+  local name="$1" bdir="$2"
+  case "$name" in
+    TPACF)
+      compile_rocm42_ir "$ROCM42" "$GCC14_FIX" \
+        "$BENCH_DIR/tpacf/tpacf.hip" "$BENCH_DIR/tpacf" \
+        "$bdir/clean.ll" "$bdir/fe.log" -fno-unroll-loops
+      ;;
+    vLLM_quant)
+      # Compile with minimal AMDGPU device shim + upstream LLVM 12 opt -O3 so
+      # ROCm 4.2 SimplifyCFG does not speculatively if-convert ldexpf diamonds.
+      "$ROCM42/llvm/bin/clang++" -x hip --cuda-device-only --offload-arch=gfx906 \
+        -nogpulib -nogpuinc -D__HIP_SHIM__ -include "$BENCH_DIR/common/hip_dev_shim.h" \
+        -O3 -Xclang -disable-llvm-passes -ffp-contract=off -S -emit-llvm \
+        "$BENCH_DIR/vllm_quant/vllm_quant.hip" -o "$bdir/unopt.raw.ll" >"$bdir/fe.log" 2>&1
+      strip_for_llvm12 "$bdir/unopt.raw.ll" "$bdir/unopt.ll"
+      "$OURS_OPT" -O3 -S "$bdir/unopt.ll" -o "$bdir/clean.ll" >>"$bdir/fe.log" 2>&1
+      ;;
+    cholla_exact)
+      compile_rocm42_ir "$ROCM42" "$GCC14_FIX" \
+        "$BENCH_DIR/cholla_exact/cholla_exact.hip" "$BENCH_DIR/cholla_exact" \
+        "$bdir/clean.ll" "$bdir/fe.log"
+      ;;
+    rsbench_faddeeva)
+      compile_rocm42_ir "$ROCM42" "$GCC14_FIX" \
+        "$BENCH_DIR/rsbench_faddeeva/rsbench_faddeeva.hip" "$BENCH_DIR/rsbench_faddeeva" \
+        "$bdir/clean.ll" "$bdir/fe.log" -fno-unroll-loops
+      ;;
+    HLLD)
+      compile_rocm42_ir "$ROCM42" "$GCC14_FIX" \
+        "$BENCH_DIR/hlld/riemann_solvers/hlld_cuda.cu" "$BENCH_DIR/hlld" \
+        "$bdir/clean.ll" "$bdir/fe.log" -DMHD
+      ;;
+    CED-NMS)
+      compile_rocm42_ir "$ROCM42" "$GCC14_FIX" \
+        "$BENCH_DIR/ced_nms/ced_nms.hip" "$BENCH_DIR/ced_nms" \
+        "$bdir/clean.ll" "$bdir/fe.log"
+      ;;
+    TIGRE_Siddon)
+      compile_rocm42_ir "$ROCM42" "$GCC14_FIX" \
+        "$BENCH_DIR/tigre_siddon/device.hip" "$BENCH_DIR/tigre_siddon" \
+        "$bdir/clean.ll" "$bdir/fe.log"
+      ;;
+    clink)
+      compile_rocm42_ir "$ROCM42" "$GCC14_FIX" \
+        "$BENCH_DIR/clink/main.cu" "$BENCH_DIR/clink" \
+        "$bdir/clean.ll" "$bdir/fe.log"
+      ;;
+    Quicksort)
+      compile_rocm42_ir "$ROCM42" "$GCC14_FIX" \
+        "$BENCH_DIR/quicksort/quicksort.cu" "$BENCH_DIR/quicksort" \
+        "$bdir/clean.ll" "$bdir/fe.log"
+      ;;
+    XSBench)
+      compile_rocm42_ir "$ROCM42" "$GCC14_FIX" \
+        "$BENCH_DIR/xsbench/Simulation.cpp" "$BENCH_DIR/xsbench" \
+        "$bdir/clean.ll" "$bdir/fe.log"
+      ;;
+    HiPIMS_NSWEs2nd)
+      compile_rocm42_ir "$ROCM42" "$GCC14_FIX" \
+        "$BENCH_DIR/hipims_nswes2nd/hipims_nswes2nd.hip" "$BENCH_DIR/hipims_nswes2nd" \
+        "$bdir/clean.ll" "$bdir/fe.log"
+      ;;
+    BGFlood_ButtingerY|BGFlood_ButtingerX_f64)
+      compile_rocm42_ir "$ROCM42" "$GCC14_FIX" \
+        "$BENCH_DIR/bgflood_buttinger/bgflood_buttinger.hip" "$BENCH_DIR/bgflood_buttinger" \
+        "$bdir/clean.ll" "$bdir/fe.log"
+      ;;
+    *)
+      echo "Unknown Table 2 benchmark: $name" >&2
+      exit 2
+      ;;
+  esac
 }
 
-# --- Build Group B (4 bundled source cases) ---
+# Build Base / DARM / Ours from fresh source-compiled LLVM 12 IR
 build_source() {
-  local name="$1"
+  local name="$1" rkind="$2" darm_norep="$3"
   local bdir="$OUT_DIR/src_build/$name"
   mkdir -p "$bdir"
   [ -f "$bdir/build.ok" ] && return 0
 
-  if [ "$name" = "TIGRE_Siddon" ]; then
-    local sdir="$BENCH_DIR/tigre_siddon"
-    strip_for_llvm12 "$sdir/input.ll" "$bdir/clean.ll"
-    sha256sum "$bdir/clean.ll" | awk '{print $1}' > "$bdir/input.sha256"
-    for role in Base DARM Ours; do
-      if [ "$role" = "Base" ]; then
-        cp "$bdir/clean.ll" "$bdir/$role.ll"
-      elif [ "$role" = "DARM" ]; then
-        "$DARM_OPT" -cfmelder -stats --cf-merging-similarity-threshold=0.2 \
-          -verify -S "$bdir/clean.ll" -o "$bdir/$role.ll" >"$bdir/$role.opt.log" 2>&1
-      else
-        "$OURS_OPT" -cfmelder -darm-pre-canonicalize=false \
-          -verify -S "$bdir/clean.ll" -o "$bdir/$role.ll" >"$bdir/$role.opt.log" 2>&1
-      fi
-      lower_rocm63_hsaco "$ROCM63" "$bdir/$role.ll" "$bdir" "$role" "-O3" "1"
-    done
-    "$ROCM63/bin/hipcc" -O3 -I"$sdir" "$sdir/run_tigre_ab.hip" -o "$bdir/run_tigre_ab" >"$bdir/runner.log" 2>&1
+  compile_source_ir "$name" "$bdir"
+  sha256sum "$bdir/clean.ll" | awk '{print $1}' > "$bdir/input.sha256"
 
-  elif [ "$name" = "clink" ] || [ "$name" = "Quicksort" ]; then
-    local sdir main_cu omp_flag
-    if [ "$name" = "clink" ]; then
-      sdir="$BENCH_DIR/clink"; main_cu="$sdir/main.cu"; omp_flag="-fopenmp"
-    else
-      sdir="$BENCH_DIR/quicksort"; main_cu="$sdir/quicksort.cu"; omp_flag=""
-    fi
-    compile_rocm42_ir "$ROCM42" "$GCC14_FIX" "$main_cu" "$sdir" "$bdir/clean.ll" "$bdir/fe.log"
-    sha256sum "$bdir/clean.ll" | awk '{print $1}' > "$bdir/input.sha256"
-    for role in Base DARM Ours; do
-      if [ "$role" = "Base" ]; then
-        cp "$bdir/clean.ll" "$bdir/$role.ll"
-      elif [ "$role" = "DARM" ]; then
-        "$DARM_OPT" -cfmelder -stats --cf-merging-similarity-threshold=0.2 \
-          -verify -S "$bdir/clean.ll" -o "$bdir/$role.ll" >"$bdir/$role.opt.log" 2>&1
-      else
-        "$OURS_OPT" -cfmelder -darm-pre-canonicalize=false \
-          -verify -S "$bdir/clean.ll" -o "$bdir/$role.ll" >"$bdir/$role.opt.log" 2>&1
-      fi
-      lower_rocm63_hsaco "$ROCM63" "$bdir/$role.ll" "$bdir" "$role" "-O3" "1"
-      bundle_and_link_hip "$ROCM63" "$bdir/$role.hsaco" "$main_cu" "$sdir" "$bdir" "$role" "-O3" "$omp_flag" "" ""
-    done
-
-  elif [ "$name" = "XSBench" ]; then
+  local host_objs=""
+  if [ "$rkind" = "xsbench" ]; then
     local sdir="$BENCH_DIR/xsbench"
-    compile_rocm42_ir "$ROCM42" "$GCC14_FIX" "$sdir/Simulation.cpp" "$sdir" "$bdir/clean.ll" "$bdir/fe.log"
-    sha256sum "$bdir/clean.ll" | awk '{print $1}' > "$bdir/input.sha256"
-    local host_objs=""
     for src in Main.cpp io.cpp GridInit.cpp XSutils.cpp Materials.cpp; do
       "$ROCM63/llvm/bin/clang++" -O3 -std=c++17 -I"$ROCM63/include" -I"$sdir" -D__HIP_PLATFORM_AMD__ \
         -c "$sdir/$src" -o "$bdir/host_${src}.o" >"$bdir/host_${src}.log" 2>&1
       host_objs="$host_objs $bdir/host_${src}.o"
     done
-    for role in Base DARM Ours; do
-      if [ "$role" = "Base" ]; then
-        cp "$bdir/clean.ll" "$bdir/$role.ll"
-      elif [ "$role" = "DARM" ]; then
-        "$DARM_OPT" -cfmelder -stats --cf-merging-similarity-threshold=0.2 \
-          -verify -S "$bdir/clean.ll" -o "$bdir/$role.ll" >"$bdir/$role.opt.log" 2>&1
-      else
-        "$OURS_OPT" -cfmelder -darm-pre-canonicalize=false \
-          -verify -S "$bdir/clean.ll" -o "$bdir/$role.ll" >"$bdir/$role.opt.log" 2>&1
-      fi
-      lower_rocm63_hsaco "$ROCM63" "$bdir/$role.ll" "$bdir" "$role" "-O3" "1"
-      bundle_and_link_hip "$ROCM63" "$bdir/$role.hsaco" "$sdir/Simulation.cpp" "$sdir" "$bdir" "$role" "-O3" "" "$host_objs" ""
-    done
   fi
-  touch "$bdir/build.ok"
-  echo "[T2 BUILD] $name Base/DARM/Ours PASS"
-}
 
-# --- Measure Group A (self-contained deterministic seeded runner + live Base oracle) ---
-measure_frozen() {
-  local disp="$1" cfg="$2" n_rounds="$3" darm_norep="$4" src_lbl="$5"
-  local bdir="$OUT_DIR/build/$disp"
-  local gdir="$OUT_DIR/gpu/$disp"
-  mkdir -p "$gdir"
-  local sha
-  sha="$(cat "$bdir/input.sha256")"
+  for role in Base DARM Ours; do
+    if [ "$role" = "Base" ]; then
+      cp "$bdir/clean.ll" "$bdir/$role.ll"
+    elif [ "$role" = "DARM" ]; then
+      local dflags=(-cfmelder -stats --cf-merging-similarity-threshold=0.2)
+      [ "$darm_norep" = "1" ] && dflags+=(-disable-region-replication)
+      local tlim=900
+      [ "$name" = "CED-NMS" ] && tlim=120
+      [ "$name" = "vLLM_quant" ] && tlim=120
+      if ! timeout "$tlim" "$DARM_OPT" "${dflags[@]}" -verify -S "$bdir/clean.ll" -o "$bdir/$role.ll" >"$bdir/$role.opt.log" 2>&1; then
+        echo "BUILD_FAIL" > "$bdir/$role.status"
+        echo "[T2 BUILD] $name DARM BUILD_FAIL"
+        continue
+      fi
+    else
+      if ! timeout 900 "$OURS_OPT" -cfmelder -darm-pre-canonicalize=false -verify -S "$bdir/clean.ll" -o "$bdir/$role.ll" >"$bdir/$role.opt.log" 2>&1; then
+        echo "BUILD_FAIL" > "$bdir/$role.status"
+        echo "[T2 BUILD] $name Ours BUILD_FAIL"
+        continue
+      fi
+    fi
 
-  local roles=()
-  for r in Base DARM Ours; do
-    [ "$(cat "$bdir/$r/build.status")" = "PASS" ] && roles+=("$r")
+    if ! lower_rocm63_hsaco "$ROCM63" "$bdir/$role.ll" "$bdir" "$role" "-O3" "1"; then
+      echo "BUILD_FAIL" > "$bdir/$role.status"
+      echo "[T2 BUILD] $name $role BUILD_FAIL (backend)"
+      continue
+    fi
+
+    if [ "$rkind" = "clink" ]; then
+      bundle_and_link_hip "$ROCM63" "$bdir/$role.hsaco" "$BENCH_DIR/clink/main.cu" "$BENCH_DIR/clink" "$bdir" "$role" "-O3" "-fopenmp" "" ""
+    elif [ "$rkind" = "quicksort" ]; then
+      bundle_and_link_hip "$ROCM63" "$bdir/$role.hsaco" "$BENCH_DIR/quicksort/quicksort.cu" "$BENCH_DIR/quicksort" "$bdir" "$role" "-O3" "" "" ""
+    elif [ "$rkind" = "xsbench" ]; then
+      bundle_and_link_hip "$ROCM63" "$bdir/$role.hsaco" "$BENCH_DIR/xsbench/Simulation.cpp" "$BENCH_DIR/xsbench" "$bdir" "$role" "-O3" "" "$host_objs" ""
+    fi
+
+    echo "PASS" > "$bdir/$role.status"
   done
 
-  local mb="" md="" mo="" status="PASS" note="PASS"
-  [ "$darm_norep" = "1" ] && note="DARM -disable-region-replication"
-  [ "$(cat "$bdir/DARM/build.status")" != "PASS" ] && note="DARM BUILD_FAIL"
-
-  local r_args=("$disp" "$n_rounds")
-  for r in "${roles[@]}"; do r_args+=("${r}:$bdir/$r/kernel.hsaco"); done
-  if ! "$NATIVE_RUNNER" "${r_args[@]}" >"$gdir/runner.log" 2>&1; then
-    status="FAIL"
+  if [ "$rkind" = "tigre" ]; then
+    local sdir="$BENCH_DIR/tigre_siddon"
+    "$ROCM63/bin/hipcc" -O3 -std=c++17 -I"$sdir" "$sdir/run_tigre_ab.hip" -o "$bdir/run_tigre_ab" >"$bdir/runner.log" 2>&1
   fi
-  mb="$(awk '$1=="RESULT" && $2=="Base" && $4==1 {print $3}' "$gdir/runner.log")"
-  md="$(awk '$1=="RESULT" && $2=="DARM" && $4==1 {print $3}' "$gdir/runner.log")"
-  mo="$(awk '$1=="RESULT" && $2=="Ours" && $4==1 {print $3}' "$gdir/runner.log")"
 
-  [ -n "$mb" ] && [ -n "$mo" ] || status="FAIL"
-  local db ob od d_col
-  db="$(ratio_val "$mb" "$md")"
-  ob="$(ratio_val "$mb" "$mo")"
-  od="$(ratio_val "$md" "$mo")"
-  d_col="${md:-BUILD_FAIL}"
-  echo "$disp,$src_lbl,us,$sha,$mb,$d_col,$mo,$db,$ob,$od,$status,$note" >> "$CSV"
-  printf "[T2 GPU] %-16s Base=%10sus DARM=%10s (%sx) Ours=%10sus (%sx Base, %sx DARM) [%s]\n" \
-    "$disp" "$mb" "$d_col" "${db:-N/A}" "$mo" "$ob" "${od:-N/A}" "$note"
+  touch "$bdir/build.ok"
+  echo "[T2 BUILD] $name Base=$(cat "$bdir/Base.status") DARM=$(cat "$bdir/DARM.status") Ours=$(cat "$bdir/Ours.status")"
 }
 
-# --- Measure Group B ---
+# Measure & verify a source-built benchmark
 measure_source() {
-  local name="$1" src_lbl="$2"
+  local name="$1" rkind="$2" n_rounds="$3" darm_norep="$4" src_lbl="$5"
   local bdir="$OUT_DIR/src_build/$name"
   local sha
   sha="$(cat "$bdir/input.sha256")"
   local mb="" md="" mo="" unit="ms" status="PASS" note="PASS" disp="$name"
 
-  if [ "$name" = "TIGRE_Siddon" ]; then
+  if [ "$rkind" = "native" ]; then
+    unit="us"
+    local roles=()
+    for r in Base DARM Ours; do
+      [ "$(cat "$bdir/$r.status")" = "PASS" ] && roles+=("$r")
+    done
+    [ "$darm_norep" = "1" ] && note="DARM -disable-region-replication"
+    [ "$(cat "$bdir/DARM.status")" != "PASS" ] && note="DARM BUILD_FAIL"
+
+    local r_args=("$name" "$n_rounds")
+    for r in "${roles[@]}"; do r_args+=("${r}:$bdir/$r.hsaco"); done
+    if ! "$NATIVE_RUNNER" "${r_args[@]}" >"$bdir/gpu.log" 2>&1; then
+      status="FAIL"
+    fi
+    mb="$(awk '$1=="RESULT" && $2=="Base" && $4==1 {print $3}' "$bdir/gpu.log")"
+    md="$(awk '$1=="RESULT" && $2=="DARM" && $4==1 {print $3}' "$bdir/gpu.log")"
+    mo="$(awk '$1=="RESULT" && $2=="Ours" && $4==1 {print $3}' "$bdir/gpu.log")"
+    if [ -z "$mb" ] || [ -z "$mo" ]; then
+      status="FAIL"; note="RUN_OR_VERIFY_FAIL"
+    fi
+
+  elif [ "$rkind" = "tigre" ]; then
     "$bdir/run_tigre_ab" "$bdir/Base.hsaco" "$bdir/DARM.hsaco" "$bdir/Ours.hsaco" >"$bdir/gpu.log" 2>&1
     if grep -q 'VERIFY DARM.*bit_diffs=0' "$bdir/gpu.log" && grep -q 'VERIFY fix12.*bit_diffs=0' "$bdir/gpu.log"; then
       note="PASS 0 bit diff"
@@ -262,7 +268,7 @@ measure_source() {
     md="$(awk '/^TIMING DARM /{for(i=1;i<=NF;i++) if($i~/^median=/){sub(/^median=/,"",$i); print $i}}' "$bdir/gpu.log")"
     mo="$(awk '/^TIMING fix12/{for(i=1;i<=NF;i++) if($i~/^median=/){sub(/^median=/,"",$i); print $i}}' "$bdir/gpu.log")"
 
-  elif [ "$name" = "clink" ]; then
+  elif [ "$rkind" = "clink" ]; then
     disp="clink (LSTM)"
     local sdir="$BENCH_DIR/clink"
     : > "$bdir/Base.t"; : > "$bdir/DARM.t"; : > "$bdir/Ours.t"
@@ -279,7 +285,7 @@ measure_source() {
     md="$(median_stream < "$bdir/DARM.t")"
     mo="$(median_stream < "$bdir/Ours.t")"
 
-  elif [ "$name" = "XSBench" ]; then
+  elif [ "$rkind" = "xsbench" ]; then
     unit="s"
     : > "$bdir/Base.t"; : > "$bdir/DARM.t"; : > "$bdir/Ours.t"
     for ((rd = 0; rd < ROUNDS; rd++)); do
@@ -293,7 +299,7 @@ measure_source() {
     md="$(median_stream < "$bdir/DARM.t")"
     mo="$(median_stream < "$bdir/Ours.t")"
 
-  elif [ "$name" = "Quicksort" ]; then
+  elif [ "$rkind" = "quicksort" ]; then
     : > "$bdir/Base.t"; : > "$bdir/DARM.t"; : > "$bdir/Ours.t"
     for ((rd = 0; rd < ROUNDS; rd++)); do
       for r in Base DARM Ours; do
@@ -316,30 +322,21 @@ measure_source() {
   ob="$(ratio_val "$mb" "$mo")"
   od="$(ratio_val "$md" "$mo")"
   echo "$disp,$src_lbl,$unit,$sha,$mb,$md,$mo,$db,$ob,$od,$status,$note" >> "$CSV"
-  printf "[T2 GPU] %-16s Base=%9s%s DARM=%9s%s (%sx) Ours=%9s%s (%sx Base, %sx DARM) [%s]\n" \
-    "$disp" "$mb" "$unit" "$md" "$unit" "$db" "$mo" "$unit" "$ob" "$od" "$note"
+  printf "[T2 GPU] %-22s Base=%10s%s DARM=%10s%s (%sx) Ours=%10s%s (%sx Base, %sx DARM) [%s]\n" \
+    "$disp" "$mb" "$unit" "${md:-N/A}" "$unit" "${db:-N/A}" "$mo" "$unit" "${ob:-N/A}" "${od:-N/A}" "$note"
 }
 
-SEL_FROZEN=()
-for entry in "${FROZEN_CASES[@]}"; do
-  IFS='|' read -r disp cfg rkind norep src_lbl <<< "$entry"
-  matches_filter "$disp" && SEL_FROZEN+=("$entry")
-done
 SEL_SOURCE=()
 for entry in "${SOURCE_CASES[@]}"; do
-  IFS='|' read -r name src_lbl <<< "$entry"
+  IFS='|' read -r name rkind n_rounds norep src_lbl <<< "$entry"
   matches_filter "$name" && SEL_SOURCE+=("$entry")
 done
-[ $(( ${#SEL_FROZEN[@]} + ${#SEL_SOURCE[@]} )) -gt 0 ] || { echo "No Table 2 cases matched filter: $FILTER" >&2; exit 1; }
+[ ${#SEL_SOURCE[@]} -gt 0 ] || { echo "No Table 2 cases matched filter: $FILTER" >&2; exit 1; }
 
-echo "=== Table 2: Building ${#SEL_FROZEN[@]} frozen + ${#SEL_SOURCE[@]} source-built native GPU apps ==="
-for entry in "${SEL_FROZEN[@]}"; do
-  IFS='|' read -r disp cfg rkind norep src_lbl <<< "$entry"
-  build_frozen "$disp" "$cfg" "$norep"
-done
+echo "=== Table 2: Building ${#SEL_SOURCE[@]} source-built native GPU benchmarks ==="
 for entry in "${SEL_SOURCE[@]}"; do
-  IFS='|' read -r name src_lbl <<< "$entry"
-  build_source "$name"
+  IFS='|' read -r name rkind n_rounds norep src_lbl <<< "$entry"
+  build_source "$name" "$rkind" "$norep"
 done
 
 [ "$BUILD_ONLY" -eq 1 ] && exit 0
@@ -350,13 +347,9 @@ echo "benchmark,source,unit,shared_ir_sha256,Base,DARM,Ours,DARM_vs_Base,Ours_vs
 echo "=== Table 2: Measuring under $LOCK_FILE ==="
 exec 9>"$LOCK_FILE"
 flock -x 9
-for entry in "${SEL_FROZEN[@]}"; do
-  IFS='|' read -r disp cfg rkind norep src_lbl <<< "$entry"
-  measure_frozen "$disp" "$cfg" "$rkind" "$norep" "$src_lbl"
-done
 for entry in "${SEL_SOURCE[@]}"; do
-  IFS='|' read -r name src_lbl <<< "$entry"
-  measure_source "$name" "$src_lbl"
+  IFS='|' read -r name rkind n_rounds norep src_lbl <<< "$entry"
+  measure_source "$name" "$rkind" "$n_rounds" "$norep" "$src_lbl"
 done
 flock -u 9
 

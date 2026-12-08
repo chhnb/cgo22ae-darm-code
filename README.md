@@ -1,12 +1,18 @@
+# DARM-v1.0 (`CFMelder` Divergence-Aware Control-Flow Merging for AMDGPU)
+
+Self-contained release for our AMDGPU (`gfx906`) divergence-aware control-flow merging compiler pass (`llvm/lib/Transforms/CFMelder/`), microbenchmark calibration suite (`calibration/`), FileCheck regression suite (`test_b2b/`), and pure-Bash reproduction harness (`release/`) covering all **39 GPU benchmarks** (Table 1: 26 CGO'22 configurations + Table 2: 13 source-built open-source GPU applications).
+
+See [`release/README.md`](release/README.md) for full details and [`release/THIRD_PARTY_LICENSES.md`](release/THIRD_PARTY_LICENSES.md) for third-party benchmark licensing.
+
+## Quick Start
+
 ```sh
-cmake -S llvm -B build -DCMAKE_BUILD_TYPE=Release -DLLVM_TARGETS_TO_BUILD='AMDGPU;X86' -DLLVM_INCLUDE_TESTS=ON -DDARM_WITH_HIGHS=ON -DHIGHS_DIR="$HIGHS_DIR"
-cmake --build build --target opt FileCheck DispatchPointTests --parallel
-build/unittests/Transforms/CFMelder/DispatchPointTests
-python3 scripts/v7/verify.py --v7 build/bin/opt --suite filecheck --out "$RESULTS/tests"
-python3 scripts/v7/verify.py --v7 build/bin/opt --inputs "$INPUTS_JSON" --g4 --jobs 8 --out "$RESULTS/gates"
-build/bin/opt -cfmelder -verify -S "$INPUT_LL" -o "$RESULTS/v7.ll"
-scripts/rocm_compile_asm.sh "$RESULTS/v7.ll" "$RESULTS/v7.s" --hsaco-out "$RESULTS/v7.hsaco"
-python3 scripts/v7/benchmark.py build --inputs "$BENCH_INPUTS_JSON" --out "$RESULTS" --eval "$BENCH_SOURCES" --common-opt build/bin/opt --v7 build/bin/opt --darm "$DARM_OPT"
-python3 scripts/v7/benchmark.py gpu --inputs "$BENCH_INPUTS_JSON" --out "$RESULTS" --eval "$BENCH_SOURCES" --runners "$BENCH_RUNNERS" --fixtures "$BENCH_FIXTURES_JSON" --gpu-lock "$GPU_LOCK"
-python3 scripts/v7/benchmark.py summarize --inputs "$BENCH_INPUTS_JSON" --out "$RESULTS" --eval "$BENCH_SOURCES"
+# 1. Build opt (auto-fetches and statically links HiGHS 1.10.0) and run FileCheck tests
+bash release/build_opt.sh
+
+# 2. (Optional) Build original CGO'22 DARM baseline opt from git history
+bash release/build_darm_baseline.sh
+
+# 3. Reproduce all 39 GPU benchmarks (Table 1 + Table 2) on gfx906
+bash release/run_all.sh --suite all --out-dir release_out
 ```
