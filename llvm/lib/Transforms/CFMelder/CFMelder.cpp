@@ -169,10 +169,14 @@ class GreedyPairCache {
 
 public:
   using Key = std::tuple<bool, uint64_t, uint64_t, uint64_t, uint64_t>;
-  using Snapshot = DenseMap<uint64_t, size_t>;
+  struct Snapshot {
+    DenseMap<uint64_t, size_t> Blocks;
+    DenseMap<uint64_t, size_t> JoinPhis;
+  };
   struct Entry {
     PairEvaluation Evaluation;
     SmallVector<uint64_t, 16> RegionIDs;
+    uint64_t JoinID = 0;
   };
   std::map<Key, Entry> Entries;
 
@@ -189,6 +193,19 @@ public:
             idFor(DP.Arms[C.Right].Entry), Join};
   }
 
+  // Interior blocks strictly governed by [Root, Join) (excluding Join and
+  // external ancestor definitions) for marking the committed region touched.
+  SmallVector<uint64_t, 16> interiorIDs(Function &F, BasicBlock *Root,
+                                        BasicBlock *Join, DominatorTree &DT,
+                                        PostDominatorTree &PDT) {
+    SmallVector<uint64_t, 16> Out;
+    for (BasicBlock &B : F)
+      if (&B != Join && DT.dominates(Root, &B) &&
+          (&B == Root || (Join && PDT.dominates(Join, &B))))
+        Out.push_back(idFor(&B));
+    return Out;
+  }
+
   SmallVector<uint64_t, 16> regionIDs(Function &F, BasicBlock *Root,
                                       BasicBlock *Join, DominatorTree &DT,
                                       PostDominatorTree &PDT) {
@@ -199,12 +216,13 @@ public:
         Blocks.push_back(BB);
     };
     for (BasicBlock &B : F)
-      if (&B == Join ||
-          (DT.dominates(Root, &B) &&
-           (&B == Root || (Join && PDT.dominates(Join, &B)))))
+      if (&B != Join && DT.dominates(Root, &B) &&
+          (&B == Root || (Join && PDT.dominates(Join, &B))))
         add(&B);
 
     // External definitions can change aliasing or operand costs in a region.
+    // Join's PHINodes are tracked separately via JoinPhis so unrelated
+    // predecessor changes on a shared exit/join block do not wipe the cache.
     SmallVector<uint64_t, 16> Out;
     for (size_t Index = 0; Index < Blocks.size(); ++Index) {
       const BasicBlock *BB = Blocks[Index];
@@ -212,10 +230,13 @@ public:
       for (const Instruction &I : *BB)
         for (const Value *V : I.operands())
           if (auto *Def = dyn_cast<Instruction>(V))
-            add(Def->getParent());
+            if (Def->getParent() != Join)
+              add(Def->getParent());
     }
     return Out;
   }
+
+  uint64_t joinID(BasicBlock *Join) { return Join ? idFor(Join) : 0; }
 
   Snapshot capture(Function &F, const GPUDivergenceAnalysis *DA) {
     DenseMap<const Instruction *, unsigned> Positions;
@@ -253,51 +274,70 @@ public:
       }
       return hash_combine(H, V);
     };
-    DenseMap<uint64_t, size_t> Snaps;
+    Snapshot Snaps;
     for (BasicBlock &BB : F) {
       hash_code H = hash_combine(BB.size(), pred_size(&BB));
+      hash_code PhiH = hash_combine(0u);
+      unsigned NumPhis = 0;
       for (Instruction &I : BB) {
-        H = hash_combine(H, I.getOpcode(), I.getType(), I.getNumOperands(),
-                         I.getRawSubclassOptionalData(),
-                         DA && DA->isDivergent(I));
+        hash_code IH = hash_combine(I.getOpcode(), I.getType(),
+                                    I.getNumOperands(),
+                                    I.getRawSubclassOptionalData(),
+                                    DA && DA->isDivergent(I));
         for (Value *V : I.operands())
-          H = hash_combine(H, operandHash(operandHash, V));
+          IH = hash_combine(IH, operandHash(operandHash, V));
         SmallVector<std::pair<unsigned, MDNode *>, 4> Metadata;
         I.getAllMetadataOtherThanDebugLoc(Metadata);
         for (const auto &Entry : Metadata)
-          H = hash_combine(H, Entry.first, Entry.second);
-        if (auto *PN = dyn_cast<PHINode>(&I))
+          IH = hash_combine(IH, Entry.first, Entry.second);
+        if (auto *PN = dyn_cast<PHINode>(&I)) {
           for (BasicBlock *Pred : PN->blocks())
-            H = hash_combine(H, idFor(Pred));
+            IH = hash_combine(IH, idFor(Pred));
+          PhiH = hash_combine(PhiH, IH);
+          ++NumPhis;
+        }
         if (auto *Cmp = dyn_cast<CmpInst>(&I))
-          H = hash_combine(H, Cmp->getPredicate());
+          IH = hash_combine(IH, Cmp->getPredicate());
         if (auto *Load = dyn_cast<LoadInst>(&I))
-          H = hash_combine(H, Load->isVolatile(), Load->getOrdering(),
-                           Load->getAlign().value());
+          IH = hash_combine(IH, Load->isVolatile(), Load->getOrdering(),
+                            Load->getAlign().value());
         if (auto *Store = dyn_cast<StoreInst>(&I))
-          H = hash_combine(H, Store->isVolatile(), Store->getOrdering(),
-                           Store->getAlign().value());
+          IH = hash_combine(IH, Store->isVolatile(), Store->getOrdering(),
+                            Store->getAlign().value());
+        H = hash_combine(H, IH);
       }
       for (BasicBlock *Succ : successors(&BB))
         H = hash_combine(H, idFor(Succ));
-      Snaps[idFor(&BB)] = H;
+      uint64_t ID = idFor(&BB);
+      Snaps.Blocks[ID] = H;
+      Snaps.JoinPhis[ID] = hash_combine(NumPhis, PhiH);
     }
     return Snaps;
   }
 
   void invalidate(Function &F, const GPUDivergenceAnalysis *DA,
-                  const Snapshot &Before, ArrayRef<uint64_t> Region) {
+                  const Snapshot &Before, ArrayRef<uint64_t> TouchedInterior) {
     rebuildIDs();
     auto After = capture(F, DA);
-    DenseSet<uint64_t> Affected(Region.begin(), Region.end());
-    for (const auto &KV : Before) {
-      auto It = After.find(KV.first);
-      if (It == After.end() || It->second != KV.second)
+    DenseSet<uint64_t> Affected(TouchedInterior.begin(), TouchedInterior.end());
+    for (const auto &KV : Before.Blocks) {
+      auto It = After.Blocks.find(KV.first);
+      if (It == After.Blocks.end() || It->second != KV.second)
         Affected.insert(KV.first);
     }
+    DenseSet<uint64_t> AffectedJoins;
+    for (const auto &KV : Before.JoinPhis) {
+      auto It = After.JoinPhis.find(KV.first);
+      if (It == After.JoinPhis.end() || It->second != KV.second)
+        AffectedJoins.insert(KV.first);
+    }
     for (auto It = Entries.begin(); It != Entries.end();) {
-      if (llvm::any_of(It->second.RegionIDs, [&](uint64_t ID) {
-            return Affected.count(ID) || !After.count(ID);
+      bool StaleJoin = It->second.JoinID != 0 &&
+                       (AffectedJoins.count(It->second.JoinID) ||
+                        !After.JoinPhis.count(It->second.JoinID));
+      if (StaleJoin ||
+          llvm::any_of(It->second.RegionIDs, [&](uint64_t ID) {
+            return Affected.count(ID) || !After.Blocks.count(ID);
           }))
         It = Entries.erase(It);
       else
@@ -473,7 +513,9 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
           if (!GreedyNoCache) {
             auto Scope = candidateRegion(DP, C, PDT);
             auto Region = Cache.regionIDs(F, Scope.first, Scope.second, DT, PDT);
-            E = &Cache.Entries.emplace(K, GreedyPairCache::Entry{Local, Region})
+            uint64_t JID = Cache.joinID(Scope.second);
+            E = &Cache.Entries
+                     .emplace(K, GreedyPairCache::Entry{Local, Region, JID})
                      .first->second.Evaluation;
           }
         } else {
@@ -484,7 +526,8 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
             PairEvaluation Check;
             Check.Feasible = evaluate(DP, C, CheckState, Check);
             if (Check.Feasible != E->Feasible ||
-                (Check.Feasible && Check.Gain != E->Gain))
+                (Check.Feasible && (Check.Gain != E->Gain ||
+                                    Check.RegionMatchIdx != E->RegionMatchIdx)))
               report_fatal_error("CFMelder v7 cache gain mismatch on '" +
                                  F.getName() + "'");
           }
@@ -595,7 +638,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     SmallVector<uint64_t, 16> Touched;
     if (!GreedyNoCache) {
       auto Scope = candidateRegion(DP, Best->Candidate, PDT);
-      Touched = Cache.regionIDs(F, Scope.first, Scope.second, DT, PDT);
+      Touched = Cache.interiorIDs(F, Scope.first, Scope.second, DT, PDT);
     }
     StaticCost BeforeCost;
     if (AuditGain)

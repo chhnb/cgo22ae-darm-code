@@ -36,6 +36,11 @@ AlignedSeq<Value *> RegionMelder::getAlignmentOfBlocks(BasicBlock *LeftBb,
         if (St.StepKind == B2BStep::MERGE && St.SwapRightOperands)
           SwapRightOperandsMap[St.LeftI] = true;
       }
+    } else if (Seg.IsHeavySpecGuard) {
+      for (Instruction *U : Seg.BranchLeftInsts)
+        GuardedUnmatchedInsts.insert(U);
+      for (Instruction *V : Seg.BranchRightInsts)
+        GuardedUnmatchedInsts.insert(V);
     }
   }
   return Melder.toAlignedSeq(Plan);
@@ -159,7 +164,8 @@ void RegionMelder::cloneInstructions() {
                "Cloned left BB not found for right value!");
         if (requireUnpredication(
                 cast<BasicBlock>(ClonedRightParentIt->second))) {
-          if (DDGHelper.shouldSpeculateUnmatched(LeftI)) {
+          if (!GuardedUnmatchedInsts.count(LeftI) &&
+              DDGHelper.shouldSpeculateUnmatched(LeftI)) {
             DDGB2BMelder::sanitizeSpeculatedInst(NewI);
           } else {
             updateSplitRangeMap(true, NewI);
@@ -169,7 +175,8 @@ void RegionMelder::cloneInstructions() {
           // Guard any unsafe-to-speculate op (side effects, trapping div/rem,
           // loads, convergent calls) on a path reachable by ExpandedBlock
           // threads, and sanitize safe pure ops without forcing extra splits.
-          if (DDGB2BMelder::isSafeToSpeculateUnconditionally(LeftI))
+          if (!GuardedUnmatchedInsts.count(LeftI) &&
+              DDGB2BMelder::isSafeToSpeculateUnconditionally(LeftI))
             DDGB2BMelder::sanitizeSpeculatedInst(NewI);
           else
             updateSplitRangeMap(true, NewI);
@@ -193,14 +200,16 @@ void RegionMelder::cloneInstructions() {
                "Cloned left BB not found for right value!");
         if (requireUnpredication(
                 cast<BasicBlock>(ClonedLeftParentIt->second))) {
-          if (DDGHelper.shouldSpeculateUnmatched(RightI)) {
+          if (!GuardedUnmatchedInsts.count(RightI) &&
+              DDGHelper.shouldSpeculateUnmatched(RightI)) {
             DDGB2BMelder::sanitizeSpeculatedInst(NewI);
           } else {
             updateSplitRangeMap(false, NewI);
           }
         } else if (ActiveReplicatedOrigBBs.count(RightI->getParent()) &&
                    !PredicatedRMWInsts.count(RightI)) {
-          if (DDGB2BMelder::isSafeToSpeculateUnconditionally(RightI))
+          if (!GuardedUnmatchedInsts.count(RightI) &&
+              DDGB2BMelder::isSafeToSpeculateUnconditionally(RightI))
             DDGB2BMelder::sanitizeSpeculatedInst(NewI);
           else
             updateSplitRangeMap(false, NewI);
@@ -1219,6 +1228,7 @@ bool RegionMelder::merge(unsigned Index) {
   FlippedLeftBranches.clear();
   ActiveReplicatedOrigBBs.clear();
   PredicatedRMWInsts.clear();
+  GuardedUnmatchedInsts.clear();
   EntryBlockL = EntryBlockR = nullptr;
   ExitBlockL = ExitBlockR = nullptr;
   CurrMapping.clear();

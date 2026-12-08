@@ -81,6 +81,7 @@ struct B2BStep {
 /// Coalesced emission segment for 3-state IR CodeGen.
 struct B2BSegment {
   bool IsBranch = false;
+  bool IsHeavySpecGuard = false;
   // Used when !IsBranch (MERGE, SPECULATE_L, SPECULATE_R)
   SmallVector<B2BStep, 16> SharedSteps;
   // Used when IsBranch: emitted as a single 2-way if-then-else or 1-way if

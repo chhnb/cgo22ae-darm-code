@@ -604,35 +604,6 @@ bool DDGB2BMelder::canSafelySpeculate(const Instruction *I) const {
   default:
     break;
   }
-  // Never speculate expensive GPU transcendental / SFU / FP64 math intrinsics
-  // (e.g., sqrt, pow, exp, log, sin, cos, amdgcn.rcp/rsq/frexp/ldexp), which
-  // belong to multi-instruction math expansions that should remain EXEC-guarded
-  // when unmatched.
-  if (const auto *II = dyn_cast<IntrinsicInst>(I)) {
-    switch (II->getIntrinsicID()) {
-    case Intrinsic::sqrt:
-    case Intrinsic::pow:
-    case Intrinsic::powi:
-    case Intrinsic::exp:
-    case Intrinsic::exp2:
-    case Intrinsic::log:
-    case Intrinsic::log2:
-    case Intrinsic::log10:
-    case Intrinsic::sin:
-    case Intrinsic::cos:
-      return false;
-    default:
-      if (const Function *Callee = II->getCalledFunction()) {
-        StringRef Name = Callee->getName();
-        if (Name.startswith("llvm.amdgcn.rcp.") ||
-            Name.startswith("llvm.amdgcn.rsq.") ||
-            Name.startswith("llvm.amdgcn.ldexp.") ||
-            Name.startswith("llvm.amdgcn.frexp."))
-          return false;
-      }
-      break;
-    }
-  }
   return true;
 }
 
@@ -2290,6 +2261,164 @@ evaluateSegmentsCost(const B2BStageContext &Ctx,
   return Cost;
 }
 
+// Promote heavy single-sided unmatched pure instruction clusters inside SHARED
+// segments into guarded BRANCH segments so coherent wavefronts can skip them
+// via s_cbranch_execz instead of unconditionally executing hundreds of wasted
+// instructions (e.g. inlined FP64 pow/transcendental or polynomial chains).
+// Preserves all DDG dependencies within each SHARED segment by assigning each
+// unmatched pure instruction to the latest slot before its first dependent
+// MERGE in that segment.
+static void guardHeavySpeculatedClusters(const B2BStageContext &Ctx,
+                                         SmallVectorImpl<B2BSegment> &Segs) {
+  auto isHeavyCluster = [&](ArrayRef<Instruction *> Insts) -> bool {
+    if (Insts.empty())
+      return false;
+    unsigned Score = 0;
+    double Weight = 0.0;
+    for (Instruction *I : Insts) {
+      Score += Ctx.CM.guardInstructionScore(*I);
+      Weight += Ctx.Melder.getInstructionBenefit(I);
+    }
+    if (Score < DARMCostModel::GuardSkipThreshold)
+      return false;
+    double Br1Cost = Ctx.CM.guardSegmentCost(Score, /*TwoWay=*/false);
+    // Keep small/medium unmatched ALU speculative; guard only when the cluster
+    // payload clearly outweighs a 1-way EXECZ guard (4x margin).
+    return Weight >= 4.0 * Br1Cost;
+  };
+
+  SmallVector<B2BSegment, 8> Out;
+  Out.reserve(Segs.size() + 2);
+
+  auto appendBranchSeg = [&](SmallVectorImpl<Instruction *> &LInsts,
+                             SmallVectorImpl<Instruction *> &RInsts,
+                             bool FromHeavyGuard) {
+    if (LInsts.empty() && RInsts.empty())
+      return;
+    if (!Out.empty() && Out.back().IsBranch) {
+      Out.back().BranchLeftInsts.append(LInsts.begin(), LInsts.end());
+      Out.back().BranchRightInsts.append(RInsts.begin(), RInsts.end());
+      Out.back().IsHeavySpecGuard |= FromHeavyGuard;
+    } else {
+      B2BSegment BrSeg;
+      BrSeg.IsBranch = true;
+      BrSeg.IsHeavySpecGuard = FromHeavyGuard;
+      BrSeg.BranchLeftInsts.assign(LInsts.begin(), LInsts.end());
+      BrSeg.BranchRightInsts.assign(RInsts.begin(), RInsts.end());
+      Out.push_back(std::move(BrSeg));
+    }
+  };
+
+  for (auto &Seg : Segs) {
+    if (Seg.IsBranch) {
+      appendBranchSeg(Seg.BranchLeftInsts, Seg.BranchRightInsts,
+                      Seg.IsHeavySpecGuard);
+      continue;
+    }
+
+    const auto &Steps = Seg.SharedSteps;
+    const unsigned M = Steps.size();
+    SmallVector<unsigned, 16> MergeIndices;
+    for (unsigned I = 0; I < M; ++I)
+      if (Steps[I].StepKind == B2BStep::MERGE)
+        MergeIndices.push_back(I);
+    const unsigned K = MergeIndices.size();
+
+    // Compute Latest[step] in [0..K] for each SPECULATE_L and SPECULATE_R step
+    // via a reverse topological pass over Steps (which already respects DDGL
+    // and DDGR).
+    DenseMap<const Instruction *, unsigned> LatestL, LatestR;
+    SmallVector<unsigned, 32> StepSlot(M, K);
+    unsigned CurMergeRank = K;
+    for (int I = static_cast<int>(M) - 1; I >= 0; --I) {
+      const B2BStep &St = Steps[I];
+      if (St.StepKind == B2BStep::MERGE) {
+        --CurMergeRank;
+        LatestL[St.LeftI] = CurMergeRank;
+        LatestR[St.RightI] = CurMergeRank;
+        StepSlot[I] = CurMergeRank;
+      } else if (St.StepKind == B2BStep::SPECULATE_L) {
+        unsigned LIdx = Ctx.DDGL.InstToIdx.lookup(St.LeftI);
+        unsigned Slot = K;
+        for (unsigned Succ : Ctx.DDGL.Succs[LIdx]) {
+          auto It = LatestL.find(Ctx.DDGL.Insts[Succ]);
+          if (It != LatestL.end())
+            Slot = std::min(Slot, It->second);
+        }
+        LatestL[St.LeftI] = Slot;
+        StepSlot[I] = Slot;
+      } else if (St.StepKind == B2BStep::SPECULATE_R) {
+        unsigned RIdx = Ctx.DDGR.InstToIdx.lookup(St.RightI);
+        unsigned Slot = K;
+        for (unsigned Succ : Ctx.DDGR.Succs[RIdx]) {
+          auto It = LatestR.find(Ctx.DDGR.Insts[Succ]);
+          if (It != LatestR.end())
+            Slot = std::min(Slot, It->second);
+        }
+        LatestR[St.RightI] = Slot;
+        StepSlot[I] = Slot;
+      }
+    }
+
+    SmallVector<SmallVector<Instruction *, 8>, 8> ClusterL(K + 1);
+    SmallVector<SmallVector<Instruction *, 8>, 8> ClusterR(K + 1);
+    for (unsigned I = 0; I < M; ++I) {
+      if (Steps[I].StepKind == B2BStep::SPECULATE_L)
+        ClusterL[StepSlot[I]].push_back(Steps[I].LeftI);
+      else if (Steps[I].StepKind == B2BStep::SPECULATE_R)
+        ClusterR[StepSlot[I]].push_back(Steps[I].RightI);
+    }
+
+    SmallVector<bool, 8> HeavyL(K + 1, false), HeavyR(K + 1, false);
+    bool SegHasHeavy = false;
+    for (unsigned S = 0; S <= K; ++S) {
+      HeavyL[S] = isHeavyCluster(ClusterL[S]);
+      HeavyR[S] = isHeavyCluster(ClusterR[S]);
+      SegHasHeavy |= (HeavyL[S] || HeavyR[S]);
+    }
+
+    if (!SegHasHeavy) {
+      Out.push_back(std::move(Seg));
+      continue;
+    }
+
+    B2BSegment CurShared;
+    CurShared.IsBranch = false;
+    auto flushShared = [&]() {
+      if (!CurShared.SharedSteps.empty()) {
+        Out.push_back(std::move(CurShared));
+        CurShared = B2BSegment();
+        CurShared.IsBranch = false;
+      }
+    };
+
+    for (unsigned S = 0; S <= K; ++S) {
+      if (!HeavyL[S]) {
+        for (Instruction *U : ClusterL[S])
+          CurShared.SharedSteps.push_back(
+              {B2BStep::SPECULATE_L, U, nullptr, false});
+      }
+      if (!HeavyR[S]) {
+        for (Instruction *V : ClusterR[S])
+          CurShared.SharedSteps.push_back(
+              {B2BStep::SPECULATE_R, nullptr, V, false});
+      }
+      if (HeavyL[S] || HeavyR[S]) {
+        flushShared();
+        SmallVector<Instruction *, 8> Empty;
+        appendBranchSeg(HeavyL[S] ? ClusterL[S] : Empty,
+                        HeavyR[S] ? ClusterR[S] : Empty,
+                        /*FromHeavyGuard=*/true);
+      }
+      if (S < K)
+        CurShared.SharedSteps.push_back(Steps[MergeIndices[S]]);
+    }
+    flushShared();
+  }
+
+  Segs = std::move(Out);
+}
+
 static B2BPlan buildStage2Plan(const B2BStageContext &Ctx,
                                const B2BPlan &PlanTemplate,
                                const darm_qap::Stage1MatchResult &Stage1M,
@@ -2308,7 +2437,9 @@ static B2BPlan buildStage2Plan(const B2BStageContext &Ctx,
         coalesceBranchSegments(Ctx, Plan.Segments, OrigSegments);
   }
 
+  guardHeavySpeculatedClusters(Ctx, Plan.Segments);
   if (TriedBranchCoalescing) {
+    guardHeavySpeculatedClusters(Ctx, OrigSegments);
     B2BCostBreakdown OrigCost = evaluateSegmentsCost(Ctx, OrigSegments);
     B2BCostBreakdown CoalCost = evaluateSegmentsCost(Ctx, Plan.Segments);
     unsigned OrigSplits = OrigCost.NumBranch1Way + OrigCost.NumBranch2Way;

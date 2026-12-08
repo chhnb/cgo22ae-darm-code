@@ -33,6 +33,7 @@ private:
   DenseSet<BasicBlock *> FlippedLeftBranches;
   SmallPtrSet<BasicBlock *, 16> ActiveReplicatedOrigBBs;
   SmallPtrSet<const Instruction *, 32> PredicatedRMWInsts;
+  SmallPtrSet<const Instruction *, 32> GuardedUnmatchedInsts;
 
   // entry and exits of currently merging regions
   // if single BB, exit is null
