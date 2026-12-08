@@ -125,6 +125,7 @@ struct PairEvaluation {
   bool Feasible = false;
   double Gain = 0.0;
   double OuterCredit = 0.0;
+  unsigned RegionMatchIdx = 0;
   TemporaryDispatchPair::Cost Cost;
 };
 
@@ -404,6 +405,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     }
     bool Feasible = false;
     double MeldGain = 0.0, OuterCredit = 0.0;
+    unsigned BestMatchIdx = 0;
     {
       RegionAnalyzer RA(Gate, DT, PDT);
       RA.computeRegionMatch();
@@ -411,11 +413,23 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
         RegionMelder RM(RA, GPUDA.get(), AA, &LI, &State);
         if (Prepared.getGate())
           RM.setAllowNegativeGain(true);
-        Feasible = RM.evaluateMergeGain(0, MeldGain, &OuterCredit);
+        unsigned NumMatches = RA.regionMatchSize();
+        for (unsigned Idx = 0; Idx < NumMatches; ++Idx) {
+          double CandGain = 0.0, CandOuter = 0.0;
+          if (!RM.evaluateMergeGain(Idx, CandGain, &CandOuter))
+            continue;
+          if (!Feasible || CandGain > MeldGain + 1e-9) {
+            Feasible = true;
+            MeldGain = CandGain;
+            OuterCredit = CandOuter;
+            BestMatchIdx = Idx;
+          }
+        }
       }
     }
     if (Feasible) {
       OutGain = MeldGain;
+      Out.RegionMatchIdx = BestMatchIdx;
       if (Prepared.getGate()) {
         auto Cost = Prepared.getCost(F.getParent()->getDataLayout());
         Out.OuterCredit = OuterCredit;
@@ -534,7 +548,8 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
           RM.setAllowNegativeGain(true);
         if (AuditGain) {
           double MeldGain = 0.0, OuterCredit = 0.0;
-          if (!RM.evaluateMergeGain(0, MeldGain, &OuterCredit))
+          if (!RM.evaluateMergeGain(Expected.RegionMatchIdx, MeldGain,
+                                    &OuterCredit))
             report_fatal_error("CFMelder v7 selected pair lost feasibility");
           double RecomputedGain = MeldGain;
           if (Prepared.getGate()) {
@@ -546,7 +561,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
           if (std::abs(RecomputedGain - Expected.Gain) > 1e-9)
             report_fatal_error("CFMelder v7 evaluated and committed gains differ");
         }
-        Applied = RM.merge(0);
+        Applied = RM.merge(Expected.RegionMatchIdx);
       }
     }
     if (!Applied) {

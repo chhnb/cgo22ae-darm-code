@@ -604,6 +604,35 @@ bool DDGB2BMelder::canSafelySpeculate(const Instruction *I) const {
   default:
     break;
   }
+  // Never speculate expensive GPU transcendental / SFU / FP64 math intrinsics
+  // (e.g., sqrt, pow, exp, log, sin, cos, amdgcn.rcp/rsq/frexp/ldexp), which
+  // belong to multi-instruction math expansions that should remain EXEC-guarded
+  // when unmatched.
+  if (const auto *II = dyn_cast<IntrinsicInst>(I)) {
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::sqrt:
+    case Intrinsic::pow:
+    case Intrinsic::powi:
+    case Intrinsic::exp:
+    case Intrinsic::exp2:
+    case Intrinsic::log:
+    case Intrinsic::log2:
+    case Intrinsic::log10:
+    case Intrinsic::sin:
+    case Intrinsic::cos:
+      return false;
+    default:
+      if (const Function *Callee = II->getCalledFunction()) {
+        StringRef Name = Callee->getName();
+        if (Name.startswith("llvm.amdgcn.rcp.") ||
+            Name.startswith("llvm.amdgcn.rsq.") ||
+            Name.startswith("llvm.amdgcn.ldexp.") ||
+            Name.startswith("llvm.amdgcn.frexp."))
+          return false;
+      }
+      break;
+    }
+  }
   return true;
 }
 
