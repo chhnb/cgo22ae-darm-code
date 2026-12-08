@@ -33,7 +33,6 @@ while [ $# -gt 0 ]; do
 done
 
 AB_RERUN="$RESULTS_ROOT/2026-12-06-v702-ab-rerun"
-RELEASE_DIR="$RESULTS_ROOT/2026-12-05-release"
 BASELINE="$RESULTS_ROOT/2026-12-06-darm-artifact-baseline"
 LEGACY="$RESULTS_ROOT/2026-12-06-nqu-rocm42"
 ROCM42="$LEGACY/toolchain/opt/rocm-4.2.0"
@@ -42,19 +41,23 @@ LOCK_FILE="$RESULTS_ROOT/gfx906.lock"
 
 export HIP_VISIBLE_DEVICES=0
 export ROCR_VISIBLE_DEVICES=0
-export LD_LIBRARY_PATH="$LEGACY/toolchain/lib/x86_64-linux-gnu:$BASELINE/provenance:$RELEASE_DIR:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$LEGACY/toolchain/lib/x86_64-linux-gnu:$BASELINE/provenance:${LD_LIBRARY_PATH:-}"
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
-# 6 Frozen-IR / fixture benchmarks: NAME|CFG_ID|RUNNER|DARM_NOREP|SOURCE
+NATIVE_RUNNER="$OUT_DIR/native_gpu_runner"
+"$ROCM63/bin/hipcc" -O3 -std=c++17 "$SCRIPT_DIR/native_gpu_runner.cpp" -o "$NATIVE_RUNNER"
+
+# 6 IR-based native GPU benchmarks (deterministic seeded in-memory inputs + live Base oracle):
+# NAME|CFG_ID|TIMING_ROUNDS|DARM_NOREP|SOURCE
 FROZEN_CASES=(
-  "TPACF|OOD_TPACF|tpacf|0|HeCBench tpacf-hip"
-  "vLLM_quant|OOD_vLLM|replay|1|vllm-project/vllm (KV-Cache FP4 64K)"
-  "cholla_exact|cholla_exact|oss|0|cholla-hydro/cholla exact"
-  "rsbench_faddeeva|rsbench_faddeeva|oss|0|HeCBench rsbench-hip"
-  "HLLD|OOD_HLLD|replay|0|cholla-hydro/cholla hlld_cuda.cu"
-  "CED-NMS|OOD_CED-NMS|replay|0|HeCBench ced-hip"
+  "TPACF|OOD_TPACF|20|0|HeCBench tpacf-hip"
+  "vLLM_quant|OOD_vLLM|20|1|vllm-project/vllm (KV-Cache FP4 64K)"
+  "cholla_exact|cholla_exact|50|0|cholla-hydro/cholla exact"
+  "rsbench_faddeeva|rsbench_faddeeva|50|0|HeCBench rsbench-hip"
+  "HLLD|OOD_HLLD|20|0|cholla-hydro/cholla hlld_cuda.cu"
+  "CED-NMS|OOD_CED-NMS|50|0|HeCBench ced-hip"
 )
 
 # 4 Source-built benchmarks bundled in release/benchmarks/: NAME|SOURCE
@@ -195,9 +198,9 @@ build_source() {
   echo "[T2 BUILD] $name Base/DARM/Ours PASS"
 }
 
-# --- Measure Group A ---
+# --- Measure Group A (self-contained deterministic seeded runner + live Base oracle) ---
 measure_frozen() {
-  local disp="$1" cfg="$2" rkind="$3" darm_norep="$4" src_lbl="$5"
+  local disp="$1" cfg="$2" n_rounds="$3" darm_norep="$4" src_lbl="$5"
   local bdir="$OUT_DIR/build/$disp"
   local gdir="$OUT_DIR/gpu/$disp"
   mkdir -p "$gdir"
@@ -213,50 +216,14 @@ measure_frozen() {
   [ "$darm_norep" = "1" ] && note="DARM -disable-region-replication"
   [ "$(cat "$bdir/DARM/build.status")" != "PASS" ] && note="DARM BUILD_FAIL"
 
-  if [ "$rkind" = "tpacf" ]; then
-    local manifest="$gdir/variants.txt"
-    : > "$manifest"
-    for r in "${roles[@]}"; do
-      echo "$r $bdir/$r/kernel.hsaco" >> "$manifest"
-    done
-    local sub="$gdir/ACFKernel"
-    rm -rf "$sub"
-    "$RELEASE_DIR/frozen-runners/tpacf" --kernel "$manifest" \
-      --input "$RELEASE_DIR/frozen-fixtures/ACFKernel" --mode benchmark \
-      --warmup 2 --repeat 50 --output "$sub" >"$gdir/tpacf.log" 2>&1
-    mb="$(awk -F, '$2=="Base" && $3==0 && $6==1 {print $4}' "$sub/samples.csv" | median_stream)"
-    md="$(awk -F, '$2=="DARM" && $3==0 && $6==1 {print $4}' "$sub/samples.csv" | median_stream)"
-    mo="$(awk -F, '$2=="Ours" && $3==0 && $6==1 {print $4}' "$sub/samples.csv" | median_stream)"
-
-  elif [ "$rkind" = "replay" ]; then
-    local fixture="$RELEASE_DIR/frozen-fixtures/$cfg/input.txt"
-    local n_iter=2
-    [ "$cfg" = "OOD_CED-NMS" ] && n_iter=5
-    for r in "${roles[@]}"; do : > "$gdir/$r.us"; done
-    local nr="${#roles[@]}"
-    for ((it = 0; it < n_iter; it++)); do
-      for ((k = 0; k < nr; k++)); do
-        local r="${roles[$(( (it + k) % nr ))]}"
-        local sub="$gdir/${it}_${r}"
-        rm -rf "$sub"
-        "$RELEASE_DIR/frozen-runners/replay" --kernel "$bdir/$r/kernel.hsaco" \
-          --input "$fixture" --mode benchmark --warmup 1 --repeat 10 \
-          --output "$sub" >"$sub.log" 2>&1
-        awk -F, 'NR>1 && $2==0 && $5==1 {print $3}' "$sub/samples.csv" >> "$gdir/$r.us"
-      done
-    done
-    [ -s "$gdir/Base.us" ] && mb="$(median_stream < "$gdir/Base.us")"
-    [ -s "$gdir/DARM.us" ] && md="$(median_stream < "$gdir/DARM.us")"
-    [ -s "$gdir/Ours.us" ] && mo="$(median_stream < "$gdir/Ours.us")"
-
-  elif [ "$rkind" = "oss" ]; then
-    local args_oss=("$cfg" 65536 1 50)
-    for r in "${roles[@]}"; do args_oss+=("${r}:$bdir/$r/kernel.hsaco"); done
-    "$RELEASE_DIR/oss-runner" "${args_oss[@]}" >"$gdir/oss.log" 2>&1
-    mb="$(awk '$1=="RELEASE_SAMPLE" && $2=="Base" && ($4+0)<=1e-5 {printf "%.6f\n", $3*1000.0}' "$gdir/oss.log" | median_stream)"
-    md="$(awk '$1=="RELEASE_SAMPLE" && $2=="DARM" && ($4+0)<=1e-5 {printf "%.6f\n", $3*1000.0}' "$gdir/oss.log" | median_stream)"
-    mo="$(awk '$1=="RELEASE_SAMPLE" && $2=="Ours" && ($4+0)<=1e-5 {printf "%.6f\n", $3*1000.0}' "$gdir/oss.log" | median_stream)"
+  local r_args=("$disp" "$n_rounds")
+  for r in "${roles[@]}"; do r_args+=("${r}:$bdir/$r/kernel.hsaco"); done
+  if ! "$NATIVE_RUNNER" "${r_args[@]}" >"$gdir/runner.log" 2>&1; then
+    status="FAIL"
   fi
+  mb="$(awk '$1=="RESULT" && $2=="Base" && $4==1 {print $3}' "$gdir/runner.log")"
+  md="$(awk '$1=="RESULT" && $2=="DARM" && $4==1 {print $3}' "$gdir/runner.log")"
+  mo="$(awk '$1=="RESULT" && $2=="Ours" && $4==1 {print $3}' "$gdir/runner.log")"
 
   [ -n "$mb" ] && [ -n "$mo" ] || status="FAIL"
   local db ob od d_col
