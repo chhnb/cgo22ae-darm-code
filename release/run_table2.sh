@@ -10,9 +10,9 @@ GCC14_FIX="$SCRIPT_DIR/gcc14_fix.h"
 source "$SCRIPT_DIR/lib_common.sh"
 
 OURS_OPT="$REPO_ROOT/build/bin/opt"
-RESULTS_ROOT="/home/chh/v7-results"
-ROCM63="/opt/rocm-6.3.4"
-DARM_OPT=""
+ROCM63="${ROCM63:-/opt/rocm-6.3.4}"
+ROCM42="${ROCM42:-/home/chh/darm-toolchains/rocm-4.2.0}"
+DARM_OPT="${DARM_OPT:-}"
 OUT_DIR="$REPO_ROOT/release_out/table2"
 ROUNDS=5
 FILTER=""
@@ -20,28 +20,35 @@ BUILD_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --ours-opt)     OURS_OPT="$2"; shift 2 ;;
-    --darm-opt)     DARM_OPT="$2"; shift 2 ;;
-    --results-root) RESULTS_ROOT="$2"; shift 2 ;;
-    --rocm63)       ROCM63="$2"; shift 2 ;;
-    --out-dir)      OUT_DIR="$2"; shift 2 ;;
-    --rounds)       ROUNDS="$2"; shift 2 ;;
-    --filter)       FILTER="$2"; shift 2 ;;
-    --build-only)   BUILD_ONLY=1; shift ;;
+    --ours-opt)   OURS_OPT="$2"; shift 2 ;;
+    --darm-opt)   DARM_OPT="$2"; shift 2 ;;
+    --rocm63)     ROCM63="$2"; shift 2 ;;
+    --rocm42)     ROCM42="$2"; shift 2 ;;
+    --out-dir)    OUT_DIR="$2"; shift 2 ;;
+    --rounds)     ROUNDS="$2"; shift 2 ;;
+    --filter)     FILTER="$2"; shift 2 ;;
+    --build-only) BUILD_ONLY=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
-AB_RERUN="$RESULTS_ROOT/2026-12-06-v702-ab-rerun"
-BASELINE="$RESULTS_ROOT/2026-12-06-darm-artifact-baseline"
-LEGACY="$RESULTS_ROOT/2026-12-06-nqu-rocm42"
-ROCM42="$LEGACY/toolchain/opt/rocm-4.2.0"
-LOCK_FILE="$RESULTS_ROOT/gfx906.lock"
-[ -n "$DARM_OPT" ] || DARM_OPT="$BASELINE/provenance/darm-opt"
+INPUT_DIR="$SCRIPT_DIR/inputs"
+LOCK_FILE="${GPU_LOCK_FILE:-/tmp/darm_gfx906.lock}"
+if [ -z "$DARM_OPT" ]; then
+  if [ -x "$REPO_ROOT/build/bin/darm-opt" ]; then
+    DARM_OPT="$REPO_ROOT/build/bin/darm-opt"
+  else
+    DARM_OPT="/home/chh/darm-toolchains/darm-opt"
+  fi
+fi
 
 export HIP_VISIBLE_DEVICES=0
 export ROCR_VISIBLE_DEVICES=0
-export LD_LIBRARY_PATH="$LEGACY/toolchain/lib/x86_64-linux-gnu:$BASELINE/provenance:${LD_LIBRARY_PATH:-}"
+COMPAT_LIBS=""
+for d in "$(dirname "$ROCM42")/lib/x86_64-linux-gnu" "/home/chh/darm-toolchains/lib/x86_64-linux-gnu" "/home/chh/darm-toolchains/highs-1.10.0/usr/lib/x86_64-linux-gnu"; do
+  [ -d "$d" ] && COMPAT_LIBS="${COMPAT_LIBS:+$COMPAT_LIBS:}$d"
+done
+export LD_LIBRARY_PATH="${COMPAT_LIBS:+$COMPAT_LIBS:}${LD_LIBRARY_PATH:-}"
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
@@ -81,7 +88,7 @@ matches_filter() {
 # --- Build Group A (6 frozen-IR cases) ---
 build_frozen() {
   local disp="$1" cfg="$2" darm_norep="$3"
-  local can="$AB_RERUN/build/$cfg/cfmelder-input.ll"
+  local can="$INPUT_DIR/${cfg}.ll"
   local bdir="$OUT_DIR/build/$disp"
   mkdir -p "$bdir"
   local sha

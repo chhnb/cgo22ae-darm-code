@@ -8,9 +8,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib_common.sh"
 
 OURS_OPT="$REPO_ROOT/build/bin/opt"
-RESULTS_ROOT="/home/chh/v7-results"
-ROCM63="/opt/rocm-6.3.4"
-DARM_OPT=""
+ROCM63="${ROCM63:-/opt/rocm-6.3.4}"
+ROCM42="${ROCM42:-/home/chh/darm-toolchains/rocm-4.2.0}"
+DARM_OPT="${DARM_OPT:-}"
 OUT_DIR="$REPO_ROOT/release_out/table1"
 ROUNDS=5
 FILTER=""
@@ -18,29 +18,37 @@ BUILD_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --ours-opt)     OURS_OPT="$2"; shift 2 ;;
-    --darm-opt)     DARM_OPT="$2"; shift 2 ;;
-    --results-root) RESULTS_ROOT="$2"; shift 2 ;;
-    --rocm63)       ROCM63="$2"; shift 2 ;;
-    --out-dir)      OUT_DIR="$2"; shift 2 ;;
-    --rounds)       ROUNDS="$2"; shift 2 ;;
-    --filter)       FILTER="$2"; shift 2 ;;
-    --build-only)   BUILD_ONLY=1; shift ;;
+    --ours-opt)   OURS_OPT="$2"; shift 2 ;;
+    --darm-opt)   DARM_OPT="$2"; shift 2 ;;
+    --rocm63)     ROCM63="$2"; shift 2 ;;
+    --rocm42)     ROCM42="$2"; shift 2 ;;
+    --out-dir)    OUT_DIR="$2"; shift 2 ;;
+    --rounds)     ROUNDS="$2"; shift 2 ;;
+    --filter)     FILTER="$2"; shift 2 ;;
+    --build-only) BUILD_ONLY=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
-AB_RERUN="$RESULTS_ROOT/2026-12-06-v702-ab-rerun"
-BASELINE="$RESULTS_ROOT/2026-12-06-darm-artifact-baseline"
-LEGACY="$RESULTS_ROOT/2026-12-06-nqu-rocm42"
-ROCM42_BIN="$LEGACY/toolchain/opt/rocm-4.2.0/llvm/bin"
-BENCH_REPO="$AB_RERUN/published/cgo22ae-darm-benchmarks"
-LOCK_FILE="$RESULTS_ROOT/gfx906.lock"
-[ -n "$DARM_OPT" ] || DARM_OPT="$BASELINE/provenance/darm-opt"
+INPUT_DIR="$SCRIPT_DIR/inputs"
+BENCH_REPO="$SCRIPT_DIR/benchmarks/cgo22"
+ROCM42_BIN="$ROCM42/llvm/bin"
+LOCK_FILE="${GPU_LOCK_FILE:-/tmp/darm_gfx906.lock}"
+if [ -z "$DARM_OPT" ]; then
+  if [ -x "$REPO_ROOT/build/bin/darm-opt" ]; then
+    DARM_OPT="$REPO_ROOT/build/bin/darm-opt"
+  else
+    DARM_OPT="/home/chh/darm-toolchains/darm-opt"
+  fi
+fi
 
 export HIP_VISIBLE_DEVICES=0
 export ROCR_VISIBLE_DEVICES=0
-export LD_LIBRARY_PATH="$LEGACY/toolchain/lib/x86_64-linux-gnu:$BASELINE/provenance:${LD_LIBRARY_PATH:-}"
+COMPAT_LIBS=""
+for d in "$(dirname "$ROCM42")/lib/x86_64-linux-gnu" "/home/chh/darm-toolchains/lib/x86_64-linux-gnu" "/home/chh/darm-toolchains/highs-1.10.0/usr/lib/x86_64-linux-gnu"; do
+  [ -d "$d" ] && COMPAT_LIBS="${COMPAT_LIBS:+$COMPAT_LIBS:}$d"
+done
+export LD_LIBRARY_PATH="${COMPAT_LIBS:+$COMPAT_LIBS:}${LD_LIBRARY_PATH:-}"
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
@@ -101,7 +109,7 @@ source_dir_for() {
 build_case_role() {
   local name="$1" bs="$2" src="$3" lvl="$4" xhost="$5" xlibs="$6" role="$7"
   local cfg="${name,,}_bs${bs}"
-  local canonical="$AB_RERUN/build/$cfg/cfmelder-input.ll"
+  local canonical="$INPUT_DIR/${cfg}.ll"
   local sdir
   sdir="$(source_dir_for "$name")"
   local tdir="$OUT_DIR/${name}-bs${bs}/$role"

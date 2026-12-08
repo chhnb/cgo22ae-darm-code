@@ -5,16 +5,109 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build}"
-HIGHS_DIR="${HIGHS_DIR:-/home/chh/v7-results/highs-1.10.0/cmake}"
-PROVENANCE_LIB="${PROVENANCE_LIB:-/home/chh/v7-results/2026-12-06-darm-artifact-baseline/provenance}"
+HIGHS_VERSION="${HIGHS_VERSION:-1.10.0}"
+HIGHS_URL="${HIGHS_URL:-https://github.com/ERGO-Code/HiGHS/archive/refs/tags/v${HIGHS_VERSION}.tar.gz}"
+HIGHS_TARBALL="${HIGHS_TARBALL:-}"
+HIGHS_DIR="${HIGHS_DIR:-}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}"
-CC_BIN="${CC_BIN:-$(command -v amdclang || command -v clang)}"
-CXX_BIN="${CXX_BIN:-$(command -v amdclang++ || command -v clang++)}"
+CC_BIN="${CC_BIN:-$(command -v amdclang || command -v clang || command -v gcc)}"
+CXX_BIN="${CXX_BIN:-$(command -v amdclang++ || command -v clang++ || command -v g++)}"
 
 if command -v ninja >/dev/null 2>&1; then
   GEN="Ninja"
 else
   GEN="Unix Makefiles"
+fi
+
+mkdir -p "$BUILD_DIR"
+BUILD_DIR="$(cd "$BUILD_DIR" && pwd)"
+
+download_file() {
+  local url="$1" dst="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --connect-timeout 10 --max-time 120 "$url" -o "$dst"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --tries=2 --timeout=10 -O "$dst" "$url"
+  else
+    local tmp_cm="$BUILD_DIR/third_party/dl.cmake"
+    cat > "$tmp_cm" <<EOF
+file(DOWNLOAD "$url" "$dst" STATUS st TIMEOUT 180)
+list(GET st 0 rc)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "Download failed: \${st}")
+endif()
+EOF
+    cmake -P "$tmp_cm"
+    rm -f "$tmp_cm"
+  fi
+}
+
+find_highs_cmake_dir() {
+  local prefix="$1"
+  for d in "$prefix/lib/cmake/highs" "$prefix/lib64/cmake/highs" "$prefix/cmake"; do
+    if [ -f "$d/highs-config.cmake" ] || [ -f "$d/HIGHSConfig.cmake" ]; then
+      echo "$d"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Resolve HiGHS 1.10.0:
+# 1. Explicit HIGHS_DIR (if provided)
+# 2. Already-built static HiGHS in $BUILD_DIR/third_party/highs-install
+# 3. Build static HiGHS v1.10.0 from HIGHS_TARBALL or auto-downloaded official GitHub release
+HIGHS_PREFIX="$BUILD_DIR/third_party/highs-install"
+if [ -z "$HIGHS_DIR" ]; then
+  if found="$(find_highs_cmake_dir "$HIGHS_PREFIX")"; then
+    HIGHS_DIR="$found"
+  else
+    mkdir -p "$BUILD_DIR/third_party"
+    tb="$HIGHS_TARBALL"
+    if [ -z "$tb" ] && [ -f "/home/chh/darm-toolchains/highs-v${HIGHS_VERSION}.tar.gz" ]; then
+      tb="/home/chh/darm-toolchains/highs-v${HIGHS_VERSION}.tar.gz"
+    fi
+    if [ -z "$tb" ] || [ ! -f "$tb" ]; then
+      tb="$BUILD_DIR/third_party/highs-v${HIGHS_VERSION}.tar.gz"
+      if [ ! -s "$tb" ]; then
+        echo "=== Downloading HiGHS v${HIGHS_VERSION} from $HIGHS_URL ==="
+        if ! download_file "$HIGHS_URL" "$tb"; then
+          rm -f "$tb"
+          if [ -d "/home/chh/darm-toolchains/highs-${HIGHS_VERSION}/cmake" ]; then
+            echo "  Download unavailable; falling back to local /home/chh/darm-toolchains/highs-${HIGHS_VERSION}/cmake"
+            HIGHS_DIR="/home/chh/darm-toolchains/highs-${HIGHS_VERSION}/cmake"
+          else
+            echo "ERROR: Failed to download HiGHS v${HIGHS_VERSION}. Set HIGHS_TARBALL=<path> or HIGHS_DIR=<cmake_dir>." >&2
+            exit 1
+          fi
+        fi
+      fi
+    fi
+
+    if [ -z "$HIGHS_DIR" ]; then
+      echo "=== Building static HiGHS v${HIGHS_VERSION} in $BUILD_DIR/third_party/highs-build ==="
+      rm -rf "$BUILD_DIR/third_party/highs-src" "$BUILD_DIR/third_party/highs-build"
+      mkdir -p "$BUILD_DIR/third_party/highs-src"
+      tar -xzf "$tb" -C "$BUILD_DIR/third_party/highs-src" --strip-components=1
+      cmake -G "$GEN" \
+        -S "$BUILD_DIR/third_party/highs-src" \
+        -B "$BUILD_DIR/third_party/highs-build" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER="$CC_BIN" \
+        -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+        -DCMAKE_INSTALL_PREFIX="$HIGHS_PREFIX" \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBUILD_TESTING=OFF \
+        -DFORTRAN=OFF \
+        -DCSHARP=OFF \
+        -DPYTHON_BUILD_SETUP=OFF \
+        -DZLIB=OFF
+      cmake --build "$BUILD_DIR/third_party/highs-build" -j "$JOBS" --target highs
+      cmake --install "$BUILD_DIR/third_party/highs-build"
+      HIGHS_DIR="$(find_highs_cmake_dir "$HIGHS_PREFIX")"
+    fi
+  fi
 fi
 
 echo "=== Configuring LLVM opt + FileCheck (DARM_WITH_HIGHS=ON) ==="
@@ -25,7 +118,6 @@ echo "  HIGHS_DIR : $HIGHS_DIR"
 echo "  CC / CXX  : $CC_BIN / $CXX_BIN"
 echo "  JOBS      : $JOBS"
 
-mkdir -p "$BUILD_DIR"
 cmake -G "$GEN" -S "$REPO_ROOT/llvm" -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER="$CC_BIN" \
@@ -33,13 +125,16 @@ cmake -G "$GEN" -S "$REPO_ROOT/llvm" -B "$BUILD_DIR" \
   -DCMAKE_CXX_FLAGS="-include cstdint" \
   -DLLVM_TARGETS_TO_BUILD="AMDGPU;X86" \
   -DDARM_WITH_HIGHS=ON \
-  -DHIGHS_DIR="$HIGHS_DIR"
+  -DHIGHS_DIR="$HIGHS_DIR" \
+  -Dhighs_DIR="$HIGHS_DIR"
 
 echo "=== Building opt and FileCheck ==="
 cmake --build "$BUILD_DIR" -j "$JOBS" --target opt FileCheck
 
 echo "=== Running CFMelder FileCheck regression tests ==="
-export LD_LIBRARY_PATH="$PROVENANCE_LIB:${LD_LIBRARY_PATH:-}"
+if [ -d "/home/chh/darm-toolchains/highs-${HIGHS_VERSION}/usr/lib/x86_64-linux-gnu" ]; then
+  export LD_LIBRARY_PATH="/home/chh/darm-toolchains/highs-${HIGHS_VERSION}/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+fi
 OPT_BIN="$BUILD_DIR/bin/opt"
 FC_BIN="$BUILD_DIR/bin/FileCheck"
 
