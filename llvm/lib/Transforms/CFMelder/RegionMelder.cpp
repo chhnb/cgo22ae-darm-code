@@ -804,6 +804,66 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
     return AllowNegativeGain || CM.isProfitableGain(OutGain);
   }
 
+  BasicBlock *DivBB = MA.getDivergentBlock();
+  const DominatorTree *DT = MA.getDT();
+  // Estimate unify.phi / moved.phi cost materialized by mergeOutsideDefsAtEntry()
+  // when either entry is nested strictly below DivBB (matches AUDIT_GAIN staticCost).
+  auto estimateUnifyPhiCost =
+      [&](BasicBlock *EntryL, BasicBlock *EntryR,
+          const SmallPtrSetImpl<BasicBlock *> &LBlocks,
+          const SmallPtrSetImpl<BasicBlock *> &RBlocks) -> double {
+    if (!EntryL || !EntryR || EntryL == EntryR)
+      return 0.0;
+    SmallVector<BasicBlock *, 4> LPreds, RPreds;
+    for (BasicBlock *P : predecessors(EntryL))
+      if (!LBlocks.count(P))
+        LPreds.push_back(P);
+    for (BasicBlock *P : predecessors(EntryR))
+      if (!RBlocks.count(P))
+        RPreds.push_back(P);
+    unsigned TotalPreds = LPreds.size() + RPreds.size();
+    if (TotalPreds <= 1 ||
+        (LPreds.size() == 1 && LPreds[0] == DivBB && RPreds.size() == 1 &&
+         RPreds[0] == DivBB))
+      return 0.0;
+
+    double Cost = 0.0;
+    for (const PHINode &PN : EntryL->phis())
+      Cost += RPreds.size() *
+              CM.getSelectCost(UndefValue::get(PN.getType()), &PN, DL);
+    for (const PHINode &PN : EntryR->phis())
+      Cost += LPreds.size() *
+              CM.getSelectCost(UndefValue::get(PN.getType()), &PN, DL);
+
+    SmallPtrSet<const Instruction *, 32> SeenDefs;
+    auto scanBlocks = [&](const SmallPtrSetImpl<BasicBlock *> &Blocks,
+                          BasicBlock *OtherEntry) {
+      for (BasicBlock *BB : Blocks) {
+        for (const Instruction &I : *BB) {
+          for (const Value *Op : I.operands()) {
+            const auto *Def = dyn_cast<Instruction>(Op);
+            if (!Def || Def->getType()->isVoidTy())
+              continue;
+            BasicBlock *DefBB = const_cast<BasicBlock *>(Def->getParent());
+            if (DefBB == DivBB || LBlocks.count(DefBB) ||
+                RBlocks.count(DefBB))
+              continue;
+            if (!DT->dominates(DivBB, DefBB) ||
+                DT->dominates(DefBB, OtherEntry))
+              continue;
+            if (SeenDefs.insert(Def).second)
+              Cost += (TotalPreds - 1) *
+                      CM.getSelectCost(UndefValue::get(Def->getType()), Def,
+                                       DL);
+          }
+        }
+      }
+    };
+    scanBlocks(LBlocks, EntryR);
+    scanBlocks(RBlocks, EntryL);
+    return Cost;
+  };
+
   // 2) Region-to-Region (R2R) with exact flip-orientation enumeration & unified
   //    DARMCostModel::evaluate() priced by per-pair dynamic wavefront counts
   if (!MA.requireRegionReplication() && ExitBlocks.first && ExitBlocks.second) {
@@ -837,6 +897,14 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
          ExitBlocks.second->getTerminator()->getNumSuccessors() > 1 ||
          ExitBlocks.first->getUniqueSuccessor() !=
              ExitBlocks.second->getUniqueSuccessor());
+
+    SmallPtrSet<BasicBlock *, 32> LRegBlocks, RRegBlocks;
+    for (const auto &KV : (*IsoList)[0].Mapping) {
+      LRegBlocks.insert(KV.first);
+      RRegBlocks.insert(KV.second);
+    }
+    double UnifyPhiCost = estimateUnifyPhiCost(
+        EntryBlocks.first, EntryBlocks.second, LRegBlocks, RRegBlocks);
 
     int BestIsoIdx = -1;
     double BestGain = -1e30;
@@ -888,7 +956,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
             CM.guardInstructionScore(*ExitBlocks.second->getTerminator());
         ExitGuardCost = OuterNBr * CM.guardSegmentCost(Score, /*TwoWay=*/true);
       }
-      double RunningUB = OuterCredit - ExitGuardCost;
+      double RunningUB = OuterCredit - ExitGuardCost - UnifyPhiCost;
 
       for (const auto &KV : SortedIsoPairs) {
         BasicBlock *BL = KV.first;
@@ -994,6 +1062,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       if (PrunedMidIso)
         continue;
       R2RTerms.GuardSegmentCost += ExitGuardCost;
+      R2RTerms.SelectCost += UnifyPhiCost;
 
       double Gain = CM.evaluate(R2RTerms);
       if (TotalMerged > 0 &&
@@ -1089,11 +1158,19 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       bool NeedsRep = !MA.getPDT()->dominates(Cand, OtherPathEntry);
       double RepSelectCost = 0.0;
       double RepGuardCost = 0.0;
+      double B2RUnifyPhiCost = 0.0;
       if (NeedsRep) {
         Region *RToRep = getRegionToReplicate(Cand, OtherPathEntry);
         if (!isSafeToReplicateRegion(RToRep, ExpandedBlock, LI)) {
           continue;
         }
+        SmallPtrSet<BasicBlock *, 4> ExpSet;
+        ExpSet.insert(ExpandedBlock);
+        SmallPtrSet<BasicBlock *, 32> RepSet(RToRep->block_begin(),
+                                             RToRep->block_end());
+        B2RUnifyPhiCost = estimateUnifyPhiCost(
+            ExpandedBlock, RToRep->getEntry(), ExpSet, RepSet);
+        RepSelectCost += B2RUnifyPhiCost;
         // Every conditional branch in RToRep gets a replicated `br i1 true`
         // merged via `select i1` in setOperends, not only ActiveBlocks.
         for (BasicBlock *BB : RToRep->blocks()) {
@@ -1105,9 +1182,36 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         auto ActiveBlocks =
             RegionReplicator::computeExpandedReachableBlocks(RToRep, Cand);
         for (BasicBlock *BB : ActiveBlocks) {
-          unsigned GuardScore = 0;
-          unsigned PendingScore = 0;
-          bool HasGuard = false;
+          unsigned InstOrd = 0;
+          DenseMap<const Instruction *, unsigned> OrdMap;
+          for (Instruction &I : *BB)
+            OrdMap[&I] = InstOrd++;
+          bool InRun = false;
+          unsigned RunScore = 0;
+          unsigned RunEndOrd = 0;
+          SmallVector<Instruction *, 8> RunDefs;
+          // Match RegionMelder::updateSplitRangeMap(): each contiguous run of
+          // guarded instructions emits its own 1-way predication.split guard
+          // and predication.tail PHIs for values live past the run.
+          auto flushRun = [&]() {
+            if (!InRun)
+              return;
+            RepGuardCost += CM.guardSegmentCost(RunScore, /*TwoWay=*/false);
+            for (Instruction *Def : RunDefs) {
+              for (const User *U : Def->users()) {
+                const auto *UI = dyn_cast<Instruction>(U);
+                if (!UI || UI->getParent() != BB ||
+                    OrdMap.lookup(UI) > RunEndOrd) {
+                  RepSelectCost += CM.getSelectCost(
+                      UndefValue::get(Def->getType()), Def, DL);
+                  break;
+                }
+              }
+            }
+            InRun = false;
+            RunScore = 0;
+            RunDefs.clear();
+          };
           for (Instruction &I : *BB) {
             if (I.isTerminator() || isa<PHINode>(&I))
               continue;
@@ -1126,19 +1230,23 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
             } else if (!DDGB2BMelder::isSafeToSpeculateUnconditionally(&I)) {
               NeedsGuard = true;
             }
-            unsigned Score = CM.guardInstructionScore(I);
             if (NeedsGuard) {
-              GuardScore += PendingScore + Score;
-              PendingScore = 0;
-              HasGuard = true;
-            } else if (HasGuard) {
-              // The emitter absorbs intervening operations on the same side.
-              PendingScore += Score;
+              InRun = true;
+              RunScore += CM.guardInstructionScore(I);
+              RunEndOrd = OrdMap[&I];
+              if (!I.getType()->isVoidTy())
+                RunDefs.push_back(&I);
+            } else {
+              flushRun();
             }
           }
-          if (HasGuard)
-            RepGuardCost += CM.guardSegmentCost(GuardScore, /*TwoWay=*/false);
+          flushRun();
         }
+      } else {
+        SmallPtrSet<BasicBlock *, 4> LSet, RSet;
+        LSet.insert(Left);
+        RSet.insert(Right);
+        B2RUnifyPhiCost = estimateUnifyPhiCost(Left, Right, LSet, RSet);
       }
 
       BasicBlock *CandMergeBB = nullptr;
@@ -1150,7 +1258,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
           Left, Right, CandIsCanon, CandMergeBB, CandOuterCredit);
       double UB = PairUB +
                   (NeedsRep ? (OuterCredit - RepSelectCost - RepGuardCost)
-                            : 0.0);
+                            : -B2RUnifyPhiCost);
       bool PruneByThresh =
           !AllowNegativeGain &&
           ((CM.MinNetGainThreshold > 0.0)
@@ -1175,6 +1283,8 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
         B2RTerms.SelectCost += RepSelectCost;
         B2RTerms.GuardSegmentCost += RepGuardCost;
         UsedOuterCredit += OuterCredit;
+      } else {
+        B2RTerms.SelectCost += B2RUnifyPhiCost;
       }
       double Gain = CM.evaluate(B2RTerms);
       unsigned TotalSplits = Plan.Cost.NumBranch1Way + Plan.Cost.NumBranch2Way;
@@ -1835,16 +1945,19 @@ void RegionMelder::mergeOutsideDefsAtEntry() {
     if (MA.getDT()->dominates(MA.getDivergentBlock(), &BB) &&
         &BB != UnifyingBB && !MA.getDT()->dominates(UnifyingBB, &BB)) {
       for (auto &Def : make_range(BB.begin(), BB.end())) {
-        SmallVector<Instruction *, 32> BrokenUsers;
-        for (auto &Use : make_range(Def.use_begin(), Def.use_end())) {
-          Instruction *User = dyn_cast<Instruction>(Use.getUser());
-          if (User && !MA.getDT()->dominates(&Def, Use) &&
-              MA.getDT()->dominates(UnifyingBB, User->getParent())) {
-            BrokenUsers.push_back(User);
-          }
+        SmallVector<Use *, 32> BrokenUses;
+        for (Use &U : make_range(Def.use_begin(), Def.use_end())) {
+          Instruction *User = dyn_cast<Instruction>(U.getUser());
+          if (!User || MA.getDT()->dominates(&Def, U))
+            continue;
+          BasicBlock *UseBB = User->getParent();
+          if (auto *PN = dyn_cast<PHINode>(User))
+            UseBB = PN->getIncomingBlock(U);
+          if (MA.getDT()->dominates(UnifyingBB, UseBB))
+            BrokenUses.push_back(&U);
         }
         PHINode *NewUnifyingPHI = nullptr;
-        for (Instruction *BrokenUser : BrokenUsers) {
+        for (Use *BrokenUse : BrokenUses) {
           if (!NewUnifyingPHI) {
             NewUnifyingPHI = PHINode::Create(Def.getType(), 0, "unify.phi",
                                               &*UnifyingBB->begin());
@@ -1859,7 +1972,7 @@ void RegionMelder::mergeOutsideDefsAtEntry() {
             addPreds(LeftEntryPreds);
             addPreds(RightEntryPreds);
           }
-          BrokenUser->replaceUsesOfWith(&Def, NewUnifyingPHI);
+          BrokenUse->set(NewUnifyingPHI);
         }
       }
     }

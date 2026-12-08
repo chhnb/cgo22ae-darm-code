@@ -1162,7 +1162,7 @@ static void solveB2BStage1Matching(
           PassState ? PassState->FnILPLpItersUsed : LocalFallbackUsed;
       const int64_t FnCap = ILPFnMaxLpIters.getValue();
       if (FnCap > 0 && FnUsed >= FnCap) {
-        Res.Valid = false;
+        Res = LagSolver.solve(S1Inst, CompatPairCount, ICfg);
         Res.Certified = false;
         Res.FallbackLag = true;
         Res.Status = "FallbackLag(fn_budget)";
@@ -1183,9 +1183,9 @@ static void solveB2BStage1Matching(
           if (Res.FallbackLag)
             Res.Status = "FallbackLag(fn_budget)";
         }
-        if (PassState)
-          PassState->ILPCache.emplace(CacheKey, Res);
       }
+      if (PassState)
+        PassState->ILPCache.emplace(CacheKey, Res);
     }
 
     if (!SilentDryRun && Res.LimitHit == "time_limit") {
