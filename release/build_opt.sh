@@ -44,13 +44,40 @@ EOF
 
 find_highs_cmake_dir() {
   local prefix="$1"
-  for d in "$prefix/lib/cmake/highs" "$prefix/lib64/cmake/highs" "$prefix/cmake"; do
-    if [ -f "$d/highs-config.cmake" ] || [ -f "$d/HIGHSConfig.cmake" ]; then
-      echo "$d"
-      return 0
+  if [ -f "$prefix/cmake/HIGHSConfig.cmake" ]; then
+    echo "$prefix/cmake"
+    return 0
+  fi
+  if [ -f "$prefix/lib/libhighs.a" ] || [ -f "$prefix/lib64/libhighs.a" ]; then
+    write_static_highs_config "$prefix" "$HIGHS_VERSION"
+    echo "$prefix/cmake"
+    return 0
+  fi
+  return 1
+}
+
+write_static_highs_config() {
+  local prefix="$1" ver="$2"
+  local lib_file=""
+  for cand in "$prefix/lib/libhighs.a" "$prefix/lib64/libhighs.a"; do
+    if [ -f "$cand" ]; then
+      lib_file="$cand"
+      break
     fi
   done
-  return 1
+  [ -n "$lib_file" ] || { echo "ERROR: libhighs.a not found under $prefix" >&2; return 1; }
+  mkdir -p "$prefix/cmake"
+  cat > "$prefix/cmake/HIGHSConfig.cmake" <<EOF
+set(HIGHS_VERSION "${ver}")
+find_package(Threads REQUIRED)
+if(NOT TARGET highs::highs)
+  add_library(highs::highs STATIC IMPORTED)
+  set_target_properties(highs::highs PROPERTIES
+    IMPORTED_LOCATION "${lib_file}"
+    INTERFACE_INCLUDE_DIRECTORIES "${prefix}/include/highs;${prefix}/include"
+    INTERFACE_LINK_LIBRARIES "Threads::Threads")
+endif()
+EOF
 }
 
 # Resolve HiGHS 1.10.0:
@@ -103,9 +130,10 @@ if [ -z "$HIGHS_DIR" ]; then
         -DCSHARP=OFF \
         -DPYTHON_BUILD_SETUP=OFF \
         -DZLIB=OFF
-      cmake --build "$BUILD_DIR/third_party/highs-build" -j "$JOBS" --target highs
+      cmake --build "$BUILD_DIR/third_party/highs-build" -j "$JOBS"
       cmake --install "$BUILD_DIR/third_party/highs-build"
-      HIGHS_DIR="$(find_highs_cmake_dir "$HIGHS_PREFIX")"
+      write_static_highs_config "$HIGHS_PREFIX" "$HIGHS_VERSION"
+      HIGHS_DIR="$HIGHS_PREFIX/cmake"
     fi
   fi
 fi

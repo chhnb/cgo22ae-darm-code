@@ -6,6 +6,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Analysis/DominanceFrontier.h"
 #include "llvm/Analysis/RegionInfo.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Function.h"
 
@@ -132,7 +133,7 @@ struct RegionMeldingProfitabilityModel : public ScoringFunction<Region*> {
 class RegionAnalyzer {
 private:
   BasicBlock *DivergentBB;
-  Value *DivergentCondition;
+  WeakTrackingVH DivergentCondition;
   DominatorTree &DT;
   std::shared_ptr<RegionInfo> RI;
   PostDominatorTree &PDT;
@@ -209,7 +210,9 @@ public:
 
   // infomation about divergent region
   // Function *getFunction() const { return TopBb->getParent(); }
-  Value *getDivergentCondition() const {return DivergentCondition;}
+  Value *getDivergentCondition() const {
+    return static_cast<Value *>(DivergentCondition);
+  }
   BasicBlock *getDivergentBlock() const { return DivergentBB; }
   Function* getParentFunction() const {return getDivergentBlock()->getParent();}
   
