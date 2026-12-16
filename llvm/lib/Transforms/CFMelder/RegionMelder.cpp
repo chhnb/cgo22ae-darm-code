@@ -1221,9 +1221,13 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
                                                            DivTerm)) {
                 RepSelectCost +=
                     CM.getSafeRMWSelectCost(SI->getValueOperand(), DL);
-                RepGuardCost +=
-                    CM.getSafeRMWLoadCost(
-                                 SI->getValueOperand()->getType(), DL);
+                if (!RegionReplicator::findLiveValueForPredicatedRMW(
+                        SI, MA.getDT(), DivTerm)) {
+                  RepGuardCost +=
+                      CM.getSafeRMWLoadCost(
+                                   SI->getValueOperand()->getType(), DL,
+                                   SI->getPointerAddressSpace());
+                }
               } else {
                 NeedsGuard = true;
               }

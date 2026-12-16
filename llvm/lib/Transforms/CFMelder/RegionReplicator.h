@@ -44,6 +44,9 @@ public:
   static bool isSafeForPredicatedRMW(const StoreInst *SI,
                                      const DominatorTree *DT,
                                      const Instruction *CtxI = nullptr);
+  static Value *findLiveValueForPredicatedRMW(const StoreInst *SI,
+                                              const DominatorTree *DT,
+                                              const Instruction *CtxI = nullptr);
 
   /// Compute the subset of blocks in RToReplicate (excluding MatchedBlock)
   /// that ExpandedBlock threads can actually traverse (ancestors U descendants

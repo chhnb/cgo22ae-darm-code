@@ -225,7 +225,7 @@ struct DARMCostModel {
   }
 
   /// Scratch-load cost for B2R predicated RMW (`rr.redun.load`).
-  double getSafeRMWLoadCost(Type *ValTy, const DataLayout &DL) const;
+  double getSafeRMWLoadCost(Type *ValTy, const DataLayout &DL, unsigned AS = 5) const;
 
   /// Select cost for B2R predicated RMW (`rr.store.sel`).
   double getSafeRMWSelectCost(const Value *NewVal, const DataLayout &DL) const;

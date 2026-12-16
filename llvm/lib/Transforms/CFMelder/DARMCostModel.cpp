@@ -390,8 +390,18 @@ double DARMCostModel::getSelectCost(const Value *A, const Value *B,
 }
 
 double DARMCostModel::getSafeRMWLoadCost(Type *ValTy,
-                                         const DataLayout &DL) const {
+                                         const DataLayout &DL,
+                                         unsigned AS) const {
   int Slots = std::max(1, getTypeVGPRSlots(ValTy, DL));
+  if (AS == 3) {
+    if (Mode == DARMCostMode::Cycles) {
+      double Lds32 = (Profile == TargetProfile::GFX1100)
+                         ? interpOcc(ActiveOccupancy, kLoadLDS32Cycles_1100)
+                         : interpOcc(ActiveOccupancy, kLoadLDS32Cycles);
+      return Lds32 * static_cast<double>(Slots);
+    }
+    return static_cast<double>(Slots);
+  }
   return SafeRMWLoadPer32bWord * static_cast<double>(Slots);
 }
 
