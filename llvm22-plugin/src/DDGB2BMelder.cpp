@@ -478,8 +478,8 @@ void DDGB2BMelder::sanitizeSpeculatedInst(Instruction *I) {
   if (!I)
     return;
   I->dropPoisonGeneratingFlags();
-  // LLVM 12's dropPoisonGeneratingFlags() does not clear FastMathFlags
-  // (nnan / ninf) on FPMathOperators; clear them explicitly.
+  I->dropUBImplyingAttrsAndMetadata();
+  // Clear FastMathFlags (nnan / ninf) on FPMathOperators explicitly.
   if (isa<FPMathOperator>(I)) {
     I->setHasNoNaNs(false);
     I->setHasNoInfs(false);
@@ -568,12 +568,23 @@ bool DDGB2BMelder::isSafeToSpeculateUnconditionally(const Instruction *I) {
     // Reject calls with UB-inducing return/parameter attributes (e.g. nonnull,
     // noundef, dereferenceable, align) that could trigger immediate UB if
     // speculated with unexecuted-path arguments.
+    // Note: LLVM 22 attaches `noundef` return/param attributes to pure
+    // speculatable math intrinsics (e.g. @llvm.fmuladd, @llvm.exp); those are
+    // safely stripped by sanitizeSpeculatedInst() via
+    // dropUBImplyingAttrsAndMetadata().
+    const bool IsPureIntrinsic =
+        isa<IntrinsicInst>(CB) && !CB->mayReadOrWriteMemory() &&
+        !CB->mayHaveSideEffects() && !CB->mayThrow();
     auto hasUBAttr = [&](const AttributeList &Attrs, unsigned Idx) -> bool {
-      return Attrs.hasAttributeAtIndex(Idx, Attribute::NonNull) ||
-             Attrs.hasAttributeAtIndex(Idx, Attribute::NoUndef) ||
-             Attrs.hasAttributeAtIndex(Idx, Attribute::Dereferenceable) ||
-             Attrs.hasAttributeAtIndex(Idx, Attribute::DereferenceableOrNull) ||
-             Attrs.hasAttributeAtIndex(Idx, Attribute::Alignment);
+      if (Attrs.hasAttributeAtIndex(Idx, Attribute::NonNull) ||
+          Attrs.hasAttributeAtIndex(Idx, Attribute::Dereferenceable) ||
+          Attrs.hasAttributeAtIndex(Idx, Attribute::DereferenceableOrNull) ||
+          Attrs.hasAttributeAtIndex(Idx, Attribute::Alignment))
+        return true;
+      if (!IsPureIntrinsic &&
+          Attrs.hasAttributeAtIndex(Idx, Attribute::NoUndef))
+        return true;
+      return false;
     };
     const AttributeList &Attrs = CB->getAttributes();
     if (hasUBAttr(Attrs, AttributeList::ReturnIndex))

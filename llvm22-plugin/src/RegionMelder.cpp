@@ -757,12 +757,26 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
   // Soundness guard: DivergentBB must dominate both matched entry blocks so
   // MA.getDivergentCondition() dominates UnifyBB and the merged region.
   // (For B2R with multiple candidates, dominance is checked per candidate below.)
+  auto sameOrSiblingLoopHeader = [&](BasicBlock *A, BasicBlock *B,
+                                     bool AllowSiblingLoops) -> bool {
+    if (!LI)
+      return true;
+    const Loop *LA = LI->getLoopFor(A);
+    const Loop *LB = LI->getLoopFor(B);
+    if (LA == LB)
+      return true;
+    return AllowSiblingLoops && LA && LB && LA->getHeader() == A &&
+           LB->getHeader() == B && LA->getParentLoop() == LB->getParentLoop();
+  };
   if (!MA.hasB2RCandidates() &&
       (!MA.getDT()->dominates(MA.getDivergentBlock(), EntryBlocks.first) ||
-       !MA.getDT()->dominates(MA.getDivergentBlock(), EntryBlocks.second))) {
+       !MA.getDT()->dominates(MA.getDivergentBlock(), EntryBlocks.second) ||
+       !sameOrSiblingLoopHeader(EntryBlocks.first, EntryBlocks.second,
+                                /*AllowSiblingLoops=*/ExitBlocks.first &&
+                                    ExitBlocks.second))) {
     if (!SilentDryRun)
       INFO << "DDG-CFMelder skipped: DivergentBB does not dominate both "
-              "matched entry blocks\n";
+              "matched entry blocks or loop levels differ\n";
     return false;
   }
 
@@ -889,9 +903,16 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       return PairPlanCache.try_emplace({BL, BR}, std::move(P)).first->second;
     };
 
+    BasicBlock *DivSucc0 =
+        MA.getDivergentBlock()->getTerminator()->getSuccessor(0);
+    BasicBlock *DivSucc1 =
+        MA.getDivergentBlock()->getTerminator()->getSuccessor(1);
+    bool R2REliminatesOuter =
+        (EntryBlocks.first == DivSucc0 && EntryBlocks.second == DivSucc1) ||
+        (EntryBlocks.first == DivSucc1 && EntryBlocks.second == DivSucc0);
     auto OuterBr = getOuterBranchCredit();
     double OuterNBr = OuterBr.first;
-    double OuterCredit = OuterBr.second;
+    double OuterCredit = R2REliminatesOuter ? OuterBr.second : 0.0;
     bool ExitMismatch =
         (ExitBlocks.first != ExitBlocks.second) &&
         (ExitBlocks.first->getTerminator()->getNumSuccessors() > 1 ||
@@ -956,6 +977,10 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
             CM.guardInstructionScore(*ExitBlocks.first->getTerminator()) +
             CM.guardInstructionScore(*ExitBlocks.second->getTerminator());
         ExitGuardCost = OuterNBr * CM.guardSegmentCost(Score, /*TwoWay=*/true);
+        // Moving the outer divergent split from entry to exit yields no net
+        // branch-elimination credit (avoid retained-vs-short arbitrage).
+        if (OuterCredit > ExitGuardCost)
+          ExitGuardCost = OuterCredit;
       }
       double RunningUB = OuterCredit - ExitGuardCost - UnifyPhiCost;
 
@@ -1155,15 +1180,37 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
           !MA.getDT()->dominates(MA.getDivergentBlock(), Right)) {
         continue;
       }
+      if (LI && LI->getLoopFor(Left) != LI->getLoopFor(Right)) {
+        continue;
+      }
 
+      BasicBlock *ExpandedPathEntry =
+          ExpandingLeft ? LeftPathEntry : RightPathEntry;
       bool NeedsRep = !MA.getPDT()->dominates(Cand, OtherPathEntry);
       double RepSelectCost = 0.0;
       double RepGuardCost = 0.0;
       double B2RUnifyPhiCost = 0.0;
+      double RepOuterCredit = 0.0;
       if (NeedsRep) {
         Region *RToRep = getRegionToReplicate(Cand, OtherPathEntry);
         if (!isSafeToReplicateRegion(RToRep, ExpandedBlock, LI)) {
           continue;
+        }
+        bool B2REliminatesOuter =
+            (ExpandedBlock == ExpandedPathEntry &&
+             RToRep->getEntry() == OtherPathEntry);
+        if (B2REliminatesOuter)
+          RepOuterCredit = OuterCredit;
+        bool B2RExitMismatch =
+            !MA.requireRegionSimplification(RToRep) ||
+            (ExpandedBlock->getUniqueSuccessor() != RToRep->getExit());
+        if (B2RExitMismatch) {
+          double ExitCost = CM.guardSegmentCost(/*Score=*/2, /*TwoWay=*/true);
+          // Moving the outer divergent split from entry to exit yields no net
+          // branch-elimination credit.
+          if (RepOuterCredit > ExitCost)
+            ExitCost = RepOuterCredit;
+          RepGuardCost += ExitCost;
         }
         SmallPtrSet<BasicBlock *, 4> ExpSet;
         ExpSet.insert(ExpandedBlock);
@@ -1258,7 +1305,7 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       double PairUB = Melder.estimateBlockPairNetGainUpperBound(
           Left, Right, CandIsCanon, CandMergeBB, CandOuterCredit);
       double UB = PairUB +
-                  (NeedsRep ? (OuterCredit - RepSelectCost - RepGuardCost)
+                  (NeedsRep ? (RepOuterCredit - RepSelectCost - RepGuardCost)
                             : -B2RUnifyPhiCost);
       bool PruneByThresh =
           !AllowNegativeGain &&
@@ -1280,10 +1327,10 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       B2RTerms.addScaled(Plan.Cost.toCostTerms(), 1.0);
       double UsedOuterCredit = Plan.Cost.OuterBranchCredit;
       if (NeedsRep) {
-        B2RTerms.EliminatedBranchCredit += OuterCredit;
+        B2RTerms.EliminatedBranchCredit += RepOuterCredit;
         B2RTerms.SelectCost += RepSelectCost;
         B2RTerms.GuardSegmentCost += RepGuardCost;
-        UsedOuterCredit += OuterCredit;
+        UsedOuterCredit += RepOuterCredit;
       } else {
         B2RTerms.SelectCost += B2RUnifyPhiCost;
       }
