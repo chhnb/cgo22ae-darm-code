@@ -3,6 +3,7 @@
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
@@ -155,16 +156,147 @@ BasicBlock *RegionReplicator::replicateCFG(BasicBlock *ExpandedBlock,
   return ReplicatedEntry;
 }
 
+static const Value *stripIntCast(const Value *V) {
+  while (auto *CI = dyn_cast_or_null<CastInst>(V)) {
+    if (CI->getOpcode() == Instruction::ZExt ||
+        CI->getOpcode() == Instruction::SExt)
+      V = CI->getOperand(0);
+    else
+      break;
+  }
+  return V;
+}
+
+static bool isWorkitemIdX(const Value *V) {
+  const Value *Core = stripIntCast(V);
+  auto *II = dyn_cast_or_null<IntrinsicInst>(Core);
+  if (!II)
+    return false;
+  auto *Callee = II->getCalledFunction();
+  return Callee && Callee->getName() == "llvm.amdgcn.workitem.id.x";
+}
+
+// Verify that every access in F to static LDS global array GV[N x ...]
+// strictly indexes the outer dimension by the same workitem.id.x() value
+// (proving disjoint per-thread LDS partitions with zero cross-thread aliasing),
+// and that the store's inner index is provably in-bounds for all lanes.
+static bool isProvablyThreadPrivateStaticLDSStore(const StoreInst *SI,
+                                                  const DominatorTree *DT,
+                                                  const Instruction *CtxI) {
+  const Function *F = SI->getFunction();
+  const Value *Addr = SI->getPointerOperand();
+  auto *GEP = dyn_cast<GEPOperator>(Addr);
+  if (!GEP || GEP->getNumIndices() < 2)
+    return false;
+  auto *GV = dyn_cast<GlobalVariable>(GEP->getPointerOperand());
+  if (!GV || !GV->hasLocalLinkage() || GV->getAddressSpace() != 3)
+    return false;
+  auto *OuterArr = dyn_cast<ArrayType>(GV->getValueType());
+  if (!OuterArr)
+    return false;
+
+  auto *Idx0 = dyn_cast<ConstantInt>(GEP->getOperand(1));
+  if (!Idx0 || !Idx0->isZero())
+    return false;
+  const Value *TidIdx = GEP->getOperand(2);
+  if (!isWorkitemIdX(TidIdx))
+    return false;
+  const Value *TidCore = stripIntCast(TidIdx);
+
+  // 1. Disjointness check: every use of GV must be a GEP inside F whose
+  //    outer index is the exact same workitem.id.x() (no escape, no cross-lane
+  //    sharing).
+  for (const User *U : GV->users()) {
+    auto *UGEP = dyn_cast<GEPOperator>(U);
+    if (!UGEP || UGEP->getNumIndices() < 2)
+      return false;
+    auto *UI = dyn_cast<Instruction>(UGEP);
+    if (!UI || UI->getFunction() != F)
+      return false;
+    auto *UIdx0 = dyn_cast<ConstantInt>(UGEP->getOperand(1));
+    if (!UIdx0 || !UIdx0->isZero())
+      return false;
+    if (stripIntCast(UGEP->getOperand(2)) != TidCore)
+      return false;
+    // Ensure the resulting pointer does not escape to calls or stores-of-ptr.
+    for (const User *PU : UGEP->users()) {
+      if (isa<LoadInst>(PU))
+        continue;
+      if (auto *PSI = dyn_cast<StoreInst>(PU)) {
+        if (PSI->getPointerOperand() == UGEP &&
+            PSI->getValueOperand() != UGEP)
+          continue;
+      }
+      return false;
+    }
+  }
+
+  // 2. Bounds safety for inactive lanes on inner indices (GEP operands 3..).
+  if (GEP->getNumIndices() == 2)
+    return true;
+  if (GEP->getNumIndices() != 3)
+    return false;
+  auto *InnerArr = dyn_cast<ArrayType>(OuterArr->getElementType());
+  if (!InnerArr)
+    return false;
+  uint64_t InnerLen = InnerArr->getNumElements();
+  const Value *InnerIdx = GEP->getOperand(3);
+  if (auto *CI = dyn_cast<ConstantInt>(InnerIdx))
+    return CI->getZExtValue() < InnerLen;
+
+  // Dynamic inner index: prove it is already dereferenced on all paths
+  // reaching CheckCtx (e.g., loop-header PHI whose every incoming index was
+  // just loaded/stored in GV[tid][incoming] on that incoming edge).
+  auto isIndexAccessedInBB = [&](const BasicBlock *BB, const Value *IdxVal) {
+    for (const Instruction &Inst : *BB) {
+      const Value *Ptr = nullptr;
+      if (auto *LI = dyn_cast<LoadInst>(&Inst))
+        Ptr = LI->getPointerOperand();
+      else if (auto *STI = dyn_cast<StoreInst>(&Inst))
+        Ptr = STI->getPointerOperand();
+      if (!Ptr)
+        continue;
+      auto *IGEP = dyn_cast<GEPOperator>(Ptr);
+      if (!IGEP || IGEP->getPointerOperand() != GV || IGEP->getNumIndices() != 3)
+        continue;
+      auto *IIdx0 = dyn_cast<ConstantInt>(IGEP->getOperand(1));
+      if (!IIdx0 || !IIdx0->isZero())
+        continue;
+      if (stripIntCast(IGEP->getOperand(2)) == TidCore &&
+          IGEP->getOperand(3) == IdxVal)
+        return true;
+    }
+    return false;
+  };
+
+  if (auto *PN = dyn_cast<PHINode>(InnerIdx)) {
+    if (DT && DT->dominates(PN, CtxI ? CtxI : SI) &&
+        PN->getNumIncomingValues() > 0) {
+      for (unsigned i = 0, e = PN->getNumIncomingValues(); i < e; ++i) {
+        if (!isIndexAccessedInBB(PN->getIncomingBlock(i),
+                                 PN->getIncomingValue(i)))
+          return false;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 bool RegionReplicator::isSafeForPredicatedRMW(const StoreInst *SI,
                                               const DominatorTree *DT,
                                               const Instruction *CtxI) {
   if (!SI || SI->isVolatile() || SI->isAtomic())
     return false;
   unsigned AS = SI->getPointerAddressSpace();
-  // Strictly restrict branchless load-select-store RMW to thread-private
-  // scratch/alloca memory (AS == 5). Never perform unguarded RMW on shared
-  // LDS (AS == 3) or global memory (AS == 1/0), where inactive lanes writing
-  // back stale values can cause cross-thread/intra-wavefront lost updates.
+  // Allow branchless load-select-store RMW ONLY for:
+  //   (1) thread-private static scratch/alloca memory (AS == 5), or
+  //   (2) provably thread-partitioned static LDS arrays (AS == 3) indexed
+  //       exclusively by workitem.id.x() with provably in-bounds indices.
+  // Never perform unguarded RMW on shared/global memory where inactive lanes
+  // could race or index out-of-bounds.
+  if (AS == 3)
+    return isProvablyThreadPrivateStaticLDSStore(SI, DT, CtxI);
   if (AS != 5)
     return false;
   const Value *Addr = SI->getPointerOperand();
@@ -185,6 +317,97 @@ bool RegionReplicator::isSafeForPredicatedRMW(const StoreInst *SI,
   const Instruction *CheckCtx = CtxI ? CtxI : SI;
   return isDereferenceableAndAlignedPointer(
       Addr, SI->getValueOperand()->getType(), SI->getAlign(), DL, CheckCtx, DT);
+}
+
+
+Value *RegionReplicator::findLiveValueForPredicatedRMW(
+    const StoreInst *SI, const DominatorTree *DT, const Instruction *CtxI) {
+  if (!SI || SI->getPointerAddressSpace() != 3)
+    return nullptr;
+  auto *GEP = dyn_cast<GEPOperator>(SI->getPointerOperand());
+  if (!GEP || GEP->getNumIndices() != 3)
+    return nullptr;
+  auto *GV = dyn_cast<GlobalVariable>(GEP->getPointerOperand());
+  if (!GV || !GV->hasLocalLinkage() || GV->getAddressSpace() != 3)
+    return nullptr;
+  const Value *TidCore = stripIntCast(GEP->getOperand(2));
+  auto *IdxPN = dyn_cast<PHINode>(GEP->getOperand(3));
+  if (!IdxPN || !DT || !DT->dominates(IdxPN, CtxI ? CtxI : SI))
+    return nullptr;
+
+  if (!isProvablyThreadPrivateStaticLDSStore(SI, DT, CtxI))
+    return nullptr;
+  const BasicBlock *HdrBB = IdxPN->getParent();
+  if (SI->getParent() != HdrBB) {
+    if (SI->getParent()->getSinglePredecessor() != HdrBB)
+      return nullptr;
+    for (const Instruction &Inst : *HdrBB) {
+      if (auto *STI = dyn_cast<StoreInst>(&Inst))
+        if (getUnderlyingObject(STI->getPointerOperand()) == GV)
+          return nullptr;
+    }
+  }
+  for (const Instruction &Inst : *SI->getParent()) {
+    if (&Inst == SI)
+      break;
+    if (auto *STI = dyn_cast<StoreInst>(&Inst))
+      if (getUnderlyingObject(STI->getPointerOperand()) == GV)
+        return nullptr;
+  }
+
+  auto getLastAccessValInBB = [&](const BasicBlock *BB,
+                                  const Value *IdxVal) -> Value * {
+    Value *LastVal = nullptr;
+    for (const Instruction &Inst : *BB) {
+      if (auto *STI = dyn_cast<StoreInst>(&Inst)) {
+        auto *IGEP = dyn_cast<GEPOperator>(STI->getPointerOperand());
+        if (IGEP && IGEP->getPointerOperand() == GV &&
+            IGEP->getNumIndices() == 3 &&
+            stripIntCast(IGEP->getOperand(2)) == TidCore &&
+            IGEP->getOperand(3) == IdxVal) {
+          LastVal = const_cast<Value *>(STI->getValueOperand());
+        } else if (getUnderlyingObject(STI->getPointerOperand()) == GV) {
+          LastVal = nullptr;
+        }
+      } else if (auto *LI = dyn_cast<LoadInst>(&Inst)) {
+        auto *IGEP = dyn_cast<GEPOperator>(LI->getPointerOperand());
+        if (IGEP && IGEP->getPointerOperand() == GV &&
+            IGEP->getNumIndices() == 3 &&
+            stripIntCast(IGEP->getOperand(2)) == TidCore &&
+            IGEP->getOperand(3) == IdxVal) {
+          LastVal = const_cast<LoadInst *>(LI);
+        }
+      }
+    }
+    return LastVal;
+  };
+
+  unsigned NumInc = IdxPN->getNumIncomingValues();
+  SmallVector<Value *, 4> ExpectedVals(NumInc, nullptr);
+  for (unsigned i = 0; i < NumInc; ++i) {
+    ExpectedVals[i] = getLastAccessValInBB(IdxPN->getIncomingBlock(i),
+                                           IdxPN->getIncomingValue(i));
+    if (!ExpectedVals[i] ||
+        ExpectedVals[i]->getType() != SI->getValueOperand()->getType())
+      return nullptr;
+  }
+
+  for (const PHINode &CandPN : HdrBB->phis()) {
+    if (CandPN.getType() != SI->getValueOperand()->getType() ||
+        CandPN.getNumIncomingValues() != NumInc)
+      continue;
+    bool Match = true;
+    for (unsigned i = 0; i < NumInc; ++i) {
+      if (CandPN.getIncomingValueForBlock(IdxPN->getIncomingBlock(i)) !=
+          ExpectedVals[i]) {
+        Match = false;
+        break;
+      }
+    }
+    if (Match)
+      return const_cast<PHINode *>(&CandPN);
+  }
+  return nullptr;
 }
 
 SmallPtrSet<BasicBlock *, 16>
@@ -260,11 +483,15 @@ void RegionReplicator::fullPredicateStores(
 
       Value* NewData = SI->getValueOperand();
       Value* Addr = SI->getPointerOperand();
-      // add a load instruction preserving the store's exact alignment
       Builder.SetInsertPoint(SI);
-      LoadInst* OldData = Builder.CreateLoad(Addr, "rr.redun.load");
-      OldData->setAlignment(SI->getAlign());
-      // add a select to pick the right value to store
+      Value *OldData = findLiveValueForPredicatedRMW(
+          SI, MA.getDT(), MA.getDivergentBlock()->getTerminator());
+      if (!OldData) {
+        LoadInst *RedunLoad = Builder.CreateLoad(Addr, "rr.redun.load");
+        RedunLoad->setAlignment(SI->getAlign());
+        PredicatedRMWInsts.insert(RedunLoad);
+        OldData = RedunLoad;
+      }
       Value *SelectI = IsExpandingLeft
                            ? DDGB2BMelder::createCleanSelect(
                                  MA.getDivergentCondition(), OldData, NewData,
@@ -272,10 +499,8 @@ void RegionReplicator::fullPredicateStores(
                            : DDGB2BMelder::createCleanSelect(
                                  MA.getDivergentCondition(), NewData, OldData,
                                  Builder, "rr.store.sel");
-      // give right value to store
       SI->setOperand(0, SelectI);
       SI->setOperand(1, Addr);
-      PredicatedRMWInsts.insert(OldData);
       if (auto *SelInst = dyn_cast<Instruction>(SelectI))
         PredicatedRMWInsts.insert(SelInst);
       PredicatedRMWInsts.insert(SI);
