@@ -8,6 +8,7 @@
 
 #include "FullILPSolver.h"
 #include "DARMCostModel.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <algorithm>
 #include <chrono>
@@ -39,6 +40,19 @@ bool isBuiltinHiGHSAvailable() {
 }
 
 namespace {
+
+static llvm::cl::opt<unsigned> TopoMaxMatchableNodes(
+    "darm-ilp-topo-max-nodes", llvm::cl::init(320), llvm::cl::Hidden,
+    llvm::cl::desc("Max compressed matchable nodes (|V_L^M|+|V_R^M|) to enable explicit TOPO"));
+
+static llvm::cl::opt<unsigned> TopoMaxPairs(
+    "darm-ilp-topo-max-pairs", llvm::cl::init(6000), llvm::cl::Hidden,
+    llvm::cl::desc("Max PairToCands size to enable explicit TOPO"));
+
+static llvm::cl::opt<bool> RelaxYAsym(
+    "darm-ilp-relax-y-asym", llvm::cl::init(true), llvm::cl::Hidden,
+    llvm::cl::desc("Test relaxing y_s to continuous on highly asymmetric blocks (max>=4*min)"));
+
 
 using Clock = std::chrono::steady_clock;
 
@@ -642,54 +656,13 @@ static void addCliqueAggregatedSelectRows(
   }
 }
 
-static void addTopoVarsAndRows(
-    Highs &H, const Stage1Instance &Inst, unsigned BaseVarCount,
-    const std::map<std::pair<unsigned, unsigned>, std::vector<unsigned>>
-        &PairToCands) {
-  const unsigned NL = Inst.NL, NR = Inst.NR;
-  const double MBig = static_cast<double>(NL + NR);
-  std::vector<double> Lo(NL + NR, 0.0), Hi(NL + NR, MBig);
-  H.addVars(static_cast<HighsInt>(NL + NR), Lo.data(), Hi.data());
-  HighsInt TLBase = static_cast<HighsInt>(BaseVarCount);
-  HighsInt TRBase = static_cast<HighsInt>(BaseVarCount + NL);
-  for (const auto &E : Inst.EdgesL) {
-    HighsInt Cols[2] = {TLBase + static_cast<HighsInt>(E.first),
-                        TLBase + static_cast<HighsInt>(E.second)};
-    double Vals[2] = {1.0, -1.0};
-    H.addRow(-kHighsInf, -1.0, 2, Cols, Vals);
-  }
-  for (const auto &E : Inst.EdgesR) {
-    HighsInt Cols[2] = {TRBase + static_cast<HighsInt>(E.first),
-                        TRBase + static_cast<HighsInt>(E.second)};
-    double Vals[2] = {1.0, -1.0};
-    H.addRow(-kHighsInf, -1.0, 2, Cols, Vals);
-  }
-  for (const auto &KV : PairToCands) {
-    unsigned U = KV.first.first, V = KV.first.second;
-    const auto &PIdxs = KV.second;
-    std::vector<HighsInt> C1 = {TLBase + static_cast<HighsInt>(U),
-                                TRBase + static_cast<HighsInt>(V)};
-    std::vector<double> V1 = {1.0, -1.0};
-    std::vector<HighsInt> C2 = {TRBase + static_cast<HighsInt>(V),
-                                TLBase + static_cast<HighsInt>(U)};
-    std::vector<double> V2 = {1.0, -1.0};
-    for (unsigned PIdx : PIdxs) {
-      C1.push_back(static_cast<HighsInt>(PIdx));
-      V1.push_back(MBig);
-      C2.push_back(static_cast<HighsInt>(PIdx));
-      V2.push_back(MBig);
-    }
-    H.addRow(-kHighsInf, MBig, static_cast<HighsInt>(C1.size()), C1.data(),
-             V1.data());
-    H.addRow(-kHighsInf, MBig, static_cast<HighsInt>(C2.size()), C2.data(),
-             V2.data());
-  }
-}
-
 struct Stage1OldRes {
   bool Optimal = false;
   bool Infeasible = false;
   bool UsedTopo = false;
+  unsigned CutRounds = 0;
+  unsigned TotalCyclesCut = 0;
+  unsigned MatchableNodes = 0;
   std::string LimitHit = "none";
   int64_t MipNodes = 0;
   int64_t LpIters = 0;
@@ -910,7 +883,17 @@ static void addPre2CycleCliqueRows(
     const std::map<std::pair<unsigned, unsigned>, std::vector<unsigned>> &PairToCands,
     const TighteningInfo &T, unsigned MaxRows = 1500) {
   const unsigned NL = Inst.NL, NR = Inst.NR;
-  if (NL + NR > 400 || Inst.Cands.size() > 6000)
+  unsigned MatchL = 0, MatchR = 0;
+  std::vector<uint8_t> HasR(NR, 0);
+  for (unsigned U = 0; U < NL; ++U)
+    if (!UToCands[U].empty())
+      MatchL++;
+  for (const auto &KV : PairToCands)
+    HasR[KV.first.second] = 1;
+  for (unsigned V = 0; V < NR; ++V)
+    if (HasR[V])
+      MatchR++;
+  if (MatchL + MatchR > 400 || Inst.Cands.size() > 6000)
     return;
   // Map u -> unique partner v list
   std::vector<std::vector<unsigned>> UPartners(NL);
@@ -969,6 +952,206 @@ static void addPre2CycleCliqueRows(
   }
 }
 
+struct CompressedTopoGraph {
+  std::vector<unsigned> MatchL;      // original u indices in V_L^M
+  std::vector<unsigned> MatchR;      // original v indices in V_R^M
+  std::vector<int> MapL;             // NL -> [0, ML) or -1
+  std::vector<int> MapR;             // NR -> [0, MR) or -1
+  std::vector<std::pair<unsigned, unsigned>> RedEdgesL; // indices in [0, ML)
+  std::vector<std::pair<unsigned, unsigned>> RedEdgesR; // indices in [0, MR)
+  unsigned MBig = 1;
+
+  unsigned numNodes() const {
+    return static_cast<unsigned>(MatchL.size() + MatchR.size());
+  }
+};
+
+static CompressedTopoGraph buildCompressedTopoGraph(
+    unsigned NL, unsigned NR,
+    const std::vector<std::vector<unsigned>> &UToCands,
+    const std::vector<std::vector<unsigned>> &VToCands,
+    const TighteningInfo &Tight) {
+  CompressedTopoGraph G;
+  G.MapL.assign(NL, -1);
+  G.MapR.assign(NR, -1);
+  for (unsigned U = 0; U < NL; ++U) {
+    if (!UToCands[U].empty()) {
+      G.MapL[U] = static_cast<int>(G.MatchL.size());
+      G.MatchL.push_back(U);
+    }
+  }
+  for (unsigned V = 0; V < NR; ++V) {
+    if (!VToCands[V].empty()) {
+      G.MapR[V] = static_cast<int>(G.MatchR.size());
+      G.MatchR.push_back(V);
+    }
+  }
+
+  auto buildTransitiveReduction =
+      [](const std::vector<unsigned> &Nodes, const ReachBitsets &Reach,
+         std::vector<std::pair<unsigned, unsigned>> &OutEdges) {
+        const unsigned M = static_cast<unsigned>(Nodes.size());
+        if (M <= 1)
+          return;
+        const unsigned Words = (M + 63u) / 64u;
+        std::vector<uint64_t> OutBits(static_cast<size_t>(M) * Words, 0ULL);
+        std::vector<uint64_t> InBits(static_cast<size_t>(M) * Words, 0ULL);
+        for (unsigned I = 0; I < M; ++I) {
+          for (unsigned J = 0; J < M; ++J) {
+            if (I != J && Reach.reaches(Nodes[I], Nodes[J])) {
+              OutBits[static_cast<size_t>(I) * Words + (J >> 6)] |=
+                  (1ULL << (J & 63u));
+              InBits[static_cast<size_t>(J) * Words + (I >> 6)] |=
+                  (1ULL << (I & 63u));
+            }
+          }
+        }
+        for (unsigned I = 0; I < M; ++I) {
+          const uint64_t *RowI = OutBits.data() + static_cast<size_t>(I) * Words;
+          for (unsigned J = 0; J < M; ++J) {
+            if (!((RowI[J >> 6] >> (J & 63u)) & 1ULL))
+              continue;
+            const uint64_t *ColJ = InBits.data() + static_cast<size_t>(J) * Words;
+            bool HasMid = false;
+            for (unsigned W = 0; W < Words; ++W) {
+              if (RowI[W] & ColJ[W]) {
+                HasMid = true;
+                break;
+              }
+            }
+            if (!HasMid)
+              OutEdges.push_back({I, J});
+          }
+        }
+      };
+
+  buildTransitiveReduction(G.MatchL, Tight.ReachL, G.RedEdgesL);
+  buildTransitiveReduction(G.MatchR, Tight.ReachR, G.RedEdgesR);
+
+  const unsigned TotM = G.numNodes();
+  G.MBig = (TotM > 1) ? (TotM - 1u) : 1u;
+  return G;
+}
+
+static void addCompressedTopoVarsAndRows(
+    Highs &H, const CompressedTopoGraph &CTG, unsigned BaseVarCount,
+    const std::map<std::pair<unsigned, unsigned>, std::vector<unsigned>>
+        &PairToCands) {
+  const unsigned ML = static_cast<unsigned>(CTG.MatchL.size());
+  const unsigned MR = static_cast<unsigned>(CTG.MatchR.size());
+  const double MBig = static_cast<double>(CTG.MBig);
+  std::vector<double> Lo(ML + MR, 0.0), Hi(ML + MR, MBig);
+  H.addVars(static_cast<HighsInt>(ML + MR), Lo.data(), Hi.data());
+  HighsInt TLBase = static_cast<HighsInt>(BaseVarCount);
+  HighsInt TRBase = static_cast<HighsInt>(BaseVarCount + ML);
+  for (const auto &E : CTG.RedEdgesL) {
+    HighsInt Cols[2] = {TLBase + static_cast<HighsInt>(E.first),
+                        TLBase + static_cast<HighsInt>(E.second)};
+    double Vals[2] = {1.0, -1.0};
+    H.addRow(-kHighsInf, -1.0, 2, Cols, Vals);
+  }
+  for (const auto &E : CTG.RedEdgesR) {
+    HighsInt Cols[2] = {TRBase + static_cast<HighsInt>(E.first),
+                        TRBase + static_cast<HighsInt>(E.second)};
+    double Vals[2] = {1.0, -1.0};
+    H.addRow(-kHighsInf, -1.0, 2, Cols, Vals);
+  }
+  for (const auto &KV : PairToCands) {
+    int IU = CTG.MapL[KV.first.first];
+    int IV = CTG.MapR[KV.first.second];
+    assert(IU >= 0 && IV >= 0);
+    const auto &PIdxs = KV.second;
+    std::vector<HighsInt> C1 = {TLBase + static_cast<HighsInt>(IU),
+                                TRBase + static_cast<HighsInt>(IV)};
+    std::vector<double> V1 = {1.0, -1.0};
+    std::vector<HighsInt> C2 = {TRBase + static_cast<HighsInt>(IV),
+                                TLBase + static_cast<HighsInt>(IU)};
+    std::vector<double> V2 = {1.0, -1.0};
+    for (unsigned PIdx : PIdxs) {
+      C1.push_back(static_cast<HighsInt>(PIdx));
+      V1.push_back(MBig);
+      C2.push_back(static_cast<HighsInt>(PIdx));
+      V2.push_back(MBig);
+    }
+    H.addRow(-kHighsInf, MBig, static_cast<HighsInt>(C1.size()), C1.data(),
+             V1.data());
+    H.addRow(-kHighsInf, MBig, static_cast<HighsInt>(C2.size()), C2.data(),
+             V2.data());
+  }
+}
+
+static bool computeCompressedWarmStartRanks(
+    const CompressedTopoGraph &CTG,
+    const std::vector<std::pair<unsigned, unsigned>> &Pairs,
+    std::vector<double> &OutTL, std::vector<double> &OutTR) {
+  const unsigned ML = static_cast<unsigned>(CTG.MatchL.size());
+  const unsigned MR = static_cast<unsigned>(CTG.MatchR.size());
+  const unsigned TotM = ML + MR;
+  OutTL.assign(ML, 0.0);
+  OutTR.assign(MR, 0.0);
+  if (TotM == 0)
+    return true;
+
+  std::vector<int> CompId(TotM, -1);
+  unsigned NumComp = 0;
+  for (const auto &P : Pairs) {
+    int IU = CTG.MapL[P.first];
+    int IV = CTG.MapR[P.second];
+    if (IU >= 0 && IV >= 0) {
+      CompId[IU] = static_cast<int>(NumComp);
+      CompId[ML + IV] = static_cast<int>(NumComp);
+      NumComp++;
+    }
+  }
+  for (unsigned I = 0; I < TotM; ++I)
+    if (CompId[I] < 0)
+      CompId[I] = static_cast<int>(NumComp++);
+
+  std::vector<std::vector<unsigned>> Adj(NumComp);
+  std::vector<unsigned> InDeg(NumComp, 0);
+  for (const auto &E : CTG.RedEdgesL) {
+    unsigned A = static_cast<unsigned>(CompId[E.first]);
+    unsigned B = static_cast<unsigned>(CompId[E.second]);
+    if (A == B)
+      return false;
+    Adj[A].push_back(B);
+    InDeg[B]++;
+  }
+  for (const auto &E : CTG.RedEdgesR) {
+    unsigned A = static_cast<unsigned>(CompId[ML + E.first]);
+    unsigned B = static_cast<unsigned>(CompId[ML + E.second]);
+    if (A == B)
+      return false;
+    Adj[A].push_back(B);
+    InDeg[B]++;
+  }
+
+  std::vector<unsigned> Rank(NumComp, 0);
+  std::queue<unsigned> Q;
+  for (unsigned I = 0; I < NumComp; ++I)
+    if (InDeg[I] == 0)
+      Q.push(I);
+  unsigned Visited = 0;
+  while (!Q.empty()) {
+    unsigned U = Q.front();
+    Q.pop();
+    Visited++;
+    for (unsigned V : Adj[U]) {
+      if (Rank[U] + 1 > Rank[V])
+        Rank[V] = Rank[U] + 1;
+      if (--InDeg[V] == 0)
+        Q.push(V);
+    }
+  }
+  if (Visited != NumComp)
+    return false;
+  for (unsigned I = 0; I < ML; ++I)
+    OutTL[I] = static_cast<double>(Rank[CompId[I]]);
+  for (unsigned J = 0; J < MR; ++J)
+    OutTR[J] = static_cast<double>(Rank[CompId[ML + J]]);
+  return true;
+}
+
 static Stage1OldRes solveStage1OldILP(
     const Stage1Instance &Inst,
     const std::vector<std::vector<unsigned>> &UToCands,
@@ -1003,7 +1186,9 @@ static Stage1OldRes solveStage1OldILP(
     // y_s is exact in [0,1] when continuous on compact models (NumC+NumS<=2000);
     // on huge sparse models keep y_s integer so HiGHS presolve/clique probing
     // stays fast.
-    const bool RelaxY = (NumC + NumS <= 4000);
+    const unsigned MinN = std::min(NL, NR), MaxN = std::max(NL, NR);
+    const bool IsHighAsym = (MinN > 0 && MaxN >= 4 * MinN);
+    const bool RelaxY = (NumC + NumS <= 4000) || (RelaxYAsym.getValue() && IsHighAsym);
     for (unsigned S = 0; S < NumS; ++S) {
       if (Inst.Selects[S].Sigma != 0.0)
         H.changeColCost(static_cast<HighsInt>(NumC + S),
@@ -1033,23 +1218,39 @@ static Stage1OldRes solveStage1OldILP(
 
     addCliqueAggregatedSelectRows(H, Inst, PairToCands);
     addSymmetryBreakingRows(H, Inst, UToCands, VToCands, Tight);
-    if (WithTopo)
-      addTopoVarsAndRows(H, Inst, TotalVars, PairToCands);
+    CompressedTopoGraph CTG;
+    if (WithTopo) {
+      CTG = buildCompressedTopoGraph(NL, NR, UToCands, VToCands, Tight);
+      addCompressedTopoVarsAndRows(H, CTG, TotalVars, PairToCands);
+    }
 
     if (WarmStart && WarmStart->Valid) {
-      HighsSolution SolObj;
-      SolObj.col_value.assign(TotalVars + (WithTopo ? (NL + NR) : 0), 0.0);
-      for (unsigned CIdx : WarmStart->ChosenCands)
-        SolObj.col_value[CIdx] = 1.0;
-      for (unsigned S = 0; S < NumS; ++S)
-        SolObj.col_value[NumC + S] = static_cast<double>(WarmStart->Y[S]);
+      bool SetSol = true;
+      std::vector<double> CompTL, CompTR;
       if (WithTopo) {
-        for (unsigned U = 0; U < NL; ++U)
-          SolObj.col_value[TotalVars + U] = WarmStart->TL[U];
-        for (unsigned V = 0; V < NR; ++V)
-          SolObj.col_value[TotalVars + NL + V] = WarmStart->TR[V];
+        std::vector<std::pair<unsigned, unsigned>> WSPairs;
+        WSPairs.reserve(WarmStart->ChosenCands.size());
+        for (unsigned CIdx : WarmStart->ChosenCands)
+          WSPairs.push_back({Inst.Cands[CIdx].U, Inst.Cands[CIdx].V});
+        SetSol = computeCompressedWarmStartRanks(CTG, WSPairs, CompTL, CompTR);
       }
-      H.setSolution(SolObj);
+      if (SetSol) {
+        HighsSolution SolObj;
+        SolObj.col_value.assign(TotalVars + (WithTopo ? CTG.numNodes() : 0), 0.0);
+        for (unsigned CIdx : WarmStart->ChosenCands)
+          SolObj.col_value[CIdx] = 1.0;
+        for (unsigned S = 0; S < NumS; ++S)
+          SolObj.col_value[NumC + S] = static_cast<double>(WarmStart->Y[S]);
+        if (WithTopo) {
+          const unsigned ML = static_cast<unsigned>(CTG.MatchL.size());
+          const unsigned MR = static_cast<unsigned>(CTG.MatchR.size());
+          for (unsigned I = 0; I < ML; ++I)
+            SolObj.col_value[TotalVars + I] = CompTL[I];
+          for (unsigned J = 0; J < MR; ++J)
+            SolObj.col_value[TotalVars + ML + J] = CompTR[J];
+        }
+        H.setSolution(SolObj);
+      }
     }
     return HP;
   };
@@ -1136,26 +1337,57 @@ static Stage1OldRes solveStage1OldILP(
     }
 
     Cuts++;
+    Out.CutRounds = Cuts;
     if (Cuts == 1 && !UsedTopo) {
       addPre2CycleCliqueRows(H, Inst, UToCands, PairToCands, Tight, 800);
     }
-    if (Cuts >= 3 && !UsedTopo && (NL + NR) <= 320) {
+    unsigned MatchNodes = 0;
+    for (unsigned U = 0; U < NL; ++U)
+      if (!UToCands[U].empty())
+        MatchNodes++;
+    for (unsigned V = 0; V < NR; ++V)
+      if (!VToCands[V].empty())
+        MatchNodes++;
+    Out.MatchableNodes = MatchNodes;
+    if (Cuts >= 3 && !UsedTopo &&
+        MatchNodes <= TopoMaxMatchableNodes.getValue() &&
+        PairToCands.size() <= TopoMaxPairs.getValue()) {
       HP = buildModel(/*WithTopo=*/true,
                       Cfg.MaxMipNodes > 0 ? std::max<int64_t>(1, RemNodes) : 0);
       UsedTopo = true;
       continue;
     }
-    std::vector<HighsInt> CutCols;
-    for (const auto &PK : Cyc) {
-      auto It = PairToCands.find(PK);
-      if (It != PairToCands.end())
-        for (unsigned PIdx : It->second)
-          CutCols.push_back(static_cast<HighsInt>(PIdx));
+
+    // Multi-Cycle Separation: iteratively extract all edge-disjoint minimal cycles
+    // from the current integer matching and add all clique-strengthened cuts in one round.
+    std::vector<std::vector<std::pair<unsigned, unsigned>>> FoundCycles;
+    FoundCycles.push_back(std::move(Cyc));
+    std::vector<std::pair<unsigned, unsigned>> WorkPairs = Pairs;
+    while (true) {
+      const auto &LastCyc = FoundCycles.back();
+      auto DropPK = LastCyc[0];
+      WorkPairs.erase(std::remove(WorkPairs.begin(), WorkPairs.end(), DropPK),
+                      WorkPairs.end());
+      auto NextCyc =
+          findMinimalCyclePairs(NL, NR, Inst.EdgesL, Inst.EdgesR, WorkPairs);
+      if (NextCyc.empty())
+        break;
+      FoundCycles.push_back(std::move(NextCyc));
     }
-    std::vector<double> CutVals(CutCols.size(), 1.0);
-    H.addRow(-kHighsInf, static_cast<double>(Cyc.size() - 1),
-             static_cast<HighsInt>(CutCols.size()), CutCols.data(),
-             CutVals.data());
+    Out.TotalCyclesCut += static_cast<unsigned>(FoundCycles.size());
+    for (const auto &CurCyc : FoundCycles) {
+      std::vector<HighsInt> CutCols;
+      for (const auto &PK : CurCyc) {
+        auto It = PairToCands.find(PK);
+        if (It != PairToCands.end())
+          for (unsigned PIdx : It->second)
+            CutCols.push_back(static_cast<HighsInt>(PIdx));
+      }
+      std::vector<double> CutVals(CutCols.size(), 1.0);
+      H.addRow(-kHighsInf, static_cast<double>(CurCyc.size() - 1),
+               static_cast<HighsInt>(CutCols.size()), CutCols.data(),
+               CutVals.data());
+    }
   }
 
   // Deterministic cycle repair if limit hit mid-cycle
@@ -1210,7 +1442,7 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
                             : (Cfg.IsCanonicalDiamond ? Kappa2 : 0.0);
 
   auto emitAudit = [&](const FullILPResult &R, unsigned NonSpecCnt,
-                       double Step1ObjVal) -> FullILPResult {
+                       double Step1ObjVal, unsigned MNodesVal = 0, unsigned CutRoundsVal = 0, unsigned TotCycsVal = 0) -> FullILPResult {
     if (Cfg.AuditStats || Cfg.CaptureAuditOnly) {
       std::string Buf;
       llvm::raw_string_ostream OS(Buf);
@@ -1227,6 +1459,8 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
          << " n2=" << R.Num2Way
          << " nodes=" << R.MipNodes
          << " lp=" << R.LpIters
+         << " mnodes=" << MNodesVal
+         << " cuts=" << CutRoundsVal << "/" << TotCycsVal
          << " ms=" << llvm::format("%.3f", R.SolveMs) << "\n";
       OS.flush();
       FullILPResult Out = R;
@@ -1346,14 +1580,15 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
                          Inst, *PickS1, St, OldR.Optimal, /*FallbackLag=*/false,
                          OldR.LimitHit, OldR.DualBound + Kappa0, OldR.MipNodes,
                          OldR.LpIters, T0),
-                     TotalNonSpec, PickS1->ObjFull2Way);
+                     TotalNonSpec, PickS1->ObjFull2Way, OldR.MatchableNodes, OldR.CutRounds, OldR.TotalCyclesCut);
   }
   ensureLag();
   return emitAudit(makeResultFromDerived(
                        Inst, LagDer, "FallbackLag(" + OldR.LimitHit + ")",
                        /*Certified=*/false, /*FallbackLag=*/true, OldR.LimitHit,
                        OldR.DualBound + Kappa0, OldR.MipNodes, OldR.LpIters, T0),
-                   TotalNonSpec, LagDer.ObjFull2Way);
+                   TotalNonSpec, LagDer.ObjFull2Way, OldR.MatchableNodes,
+                   OldR.CutRounds, OldR.TotalCyclesCut);
 #endif
 }
 
