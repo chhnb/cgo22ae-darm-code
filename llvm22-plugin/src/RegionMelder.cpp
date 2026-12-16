@@ -671,19 +671,30 @@ void RegionMelder::runPostMergeCleanup() {
   }
 }
 
+static bool isSafeToReplicateRegion(Region *R, BasicBlock *ExpandedBlock,
+                                    const LoopInfo *LI);
+
 Region *RegionMelder::getRegionToReplicate(BasicBlock *MatchedBlock,
-                                           BasicBlock *PathEntry) {
+                                           BasicBlock *PathEntry,
+                                           BasicBlock *ExpandedBlock) {
+  BasicBlock *PreferredExit =
+      ExpandedBlock ? ExpandedBlock->getUniqueSuccessor() : nullptr;
   Region *Candidate = MA.getRI()->getRegionFor(MatchedBlock);
+  Region *FirstMatch = nullptr;
   while (Candidate && !Candidate->isTopLevelRegion()) {
     BasicBlock *Entry = Candidate->getEntry();
     if (Candidate->getExit() && Candidate->contains(MatchedBlock) &&
         MA.getDT()->dominates(PathEntry, Entry) &&
         MA.getPDT()->dominates(Entry, PathEntry)) {
-      return Candidate;
+      if (!FirstMatch)
+        FirstMatch = Candidate;
+      if (PreferredExit && Candidate->getExit() == PreferredExit &&
+          isSafeToReplicateRegion(Candidate, ExpandedBlock, LI))
+        return Candidate;
     }
     Candidate = Candidate->getParent();
   }
-  return nullptr;
+  return FirstMatch;
 }
 
 
@@ -1192,7 +1203,8 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
       double B2RUnifyPhiCost = 0.0;
       double RepOuterCredit = 0.0;
       if (NeedsRep) {
-        Region *RToRep = getRegionToReplicate(Cand, OtherPathEntry);
+        Region *RToRep =
+            getRegionToReplicate(Cand, OtherPathEntry, ExpandedBlock);
         if (!isSafeToReplicateRegion(RToRep, ExpandedBlock, LI)) {
           continue;
         }
@@ -1201,9 +1213,22 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
              RToRep->getEntry() == OtherPathEntry);
         if (B2REliminatesOuter)
           RepOuterCredit = OuterCredit;
+        BasicBlock *ExpSucc = ExpandedBlock->getUniqueSuccessor();
+        BasicBlock *RepExit = RToRep->getExit();
+        auto isPureTrampolineTo = [&](BasicBlock *BB, BasicBlock *Target) {
+          if (!BB || !Target || BB->getUniqueSuccessor() != Target)
+            return false;
+          for (const Instruction &I : *BB) {
+            if (isa<PHINode>(&I) || I.isTerminator())
+              continue;
+            if (!DDGB2BMelder::isSafeToSpeculateUnconditionally(&I))
+              return false;
+          }
+          return true;
+        };
         bool B2RExitMismatch =
-            !MA.requireRegionSimplification(RToRep) ||
-            (ExpandedBlock->getUniqueSuccessor() != RToRep->getExit());
+            !((MA.requireRegionSimplification(RToRep) && ExpSucc == RepExit) ||
+              isPureTrampolineTo(RepExit, ExpSucc));
         if (B2RExitMismatch) {
           double ExitCost = CM.guardSegmentCost(/*Score=*/2, /*TwoWay=*/true);
           // Moving the outer divergent split from entry to exit yields no net
@@ -1269,9 +1294,13 @@ bool RegionMelder::evaluateMergeGainImpl(unsigned Index, double &OutGain,
                                                            DivTerm)) {
                 RepSelectCost +=
                     CM.getSafeRMWSelectCost(SI->getValueOperand(), DL);
-                RepGuardCost +=
-                    CM.getSafeRMWLoadCost(
-                                 SI->getValueOperand()->getType(), DL);
+                if (!RegionReplicator::findLiveValueForPredicatedRMW(
+                        SI, MA.getDT(), DivTerm)) {
+                  RepGuardCost +=
+                      CM.getSafeRMWLoadCost(
+                                   SI->getValueOperand()->getType(), DL,
+                                   SI->getPointerAddressSpace());
+                }
               } else {
                 NeedsGuard = true;
               }
@@ -1452,13 +1481,15 @@ bool RegionMelder::merge(unsigned Index) {
       DEBUG << "Replicating right region\n";
       ExpandedBlock = Left;
       MatchedBlock = Right;
-      RToReplicate = getRegionToReplicate(MatchedBlock, RightPathEntry);
+      RToReplicate =
+          getRegionToReplicate(MatchedBlock, RightPathEntry, ExpandedBlock);
       ExpandingLeft = true;
     } else {
       DEBUG << "Replicating left region\n";
       ExpandedBlock = Right;
       MatchedBlock = Left;
-      RToReplicate = getRegionToReplicate(MatchedBlock, LeftPathEntry);
+      RToReplicate =
+          getRegionToReplicate(MatchedBlock, LeftPathEntry, ExpandedBlock);
     }
     if (!isSafeToReplicateRegion(RToReplicate, ExpandedBlock, LI)) {
       INFO << "B2R skipped: region to replicate is invalid, cyclic, or "

@@ -123,7 +123,8 @@ private:
   bool isInsideMeldedRegion(BasicBlock *BB, BasicBlock* Entry, BasicBlock* Exit);
 
   // finds the region whose entry block post dominates the path entry block
-  Region* getRegionToReplicate(BasicBlock * MatchedBlock, BasicBlock* PathEntry);
+  Region *getRegionToReplicate(BasicBlock *MatchedBlock, BasicBlock *PathEntry,
+                               BasicBlock *ExpandedBlock = nullptr);
 
   // Single shared GPU NetGain evaluator & profitability gate for B2B/R2R/B2R.
   // Called by both evaluateMergeGain() (silent dry-run) and merge() (commit).
