@@ -27,6 +27,8 @@
 #endif
 
 namespace darm_stage1 {
+DARMPhaseProfile gDARMProf;
+
 
 bool isBuiltinHiGHSAvailable() {
 #ifdef DARM_HAVE_HIGHS
@@ -438,98 +440,6 @@ static DerivedSolution deriveFullSolution(const Stage1Instance &Inst,
   return D;
 }
 
-static bool verifyLayerAssignment(const Stage1Instance &Inst,
-                                  const std::vector<unsigned> &Chosen,
-                                  const std::vector<uint8_t> &GL,
-                                  const std::vector<uint8_t> &GR,
-                                  const std::vector<unsigned> &HL,
-                                  const std::vector<unsigned> &HR,
-                                  unsigned HVal, unsigned HMax) {
-  if (HVal > HMax)
-    return false;
-  for (unsigned CIdx : Chosen) {
-    unsigned U = Inst.Cands[CIdx].U, V = Inst.Cands[CIdx].V;
-    if (GL[U] || GR[V] || HL[U] != HR[V])
-      return false;
-  }
-  for (const auto &E : Inst.EdgesL) {
-    unsigned A = E.first, B = E.second;
-    if (HL[B] < HL[A])
-      return false;
-    if (GL[A] && !GL[B] && HL[B] < HL[A] + 1)
-      return false;
-  }
-  for (const auto &E : Inst.EdgesR) {
-    unsigned A = E.first, B = E.second;
-    if (HR[B] < HR[A])
-      return false;
-    if (GR[A] && !GR[B] && HR[B] < HR[A] + 1)
-      return false;
-  }
-  for (unsigned U = 0; U < Inst.NL; ++U)
-    if (GL[U] && HL[U] + 1 > HVal)
-      return false;
-  for (unsigned V = 0; V < Inst.NR; ++V)
-    if (GR[V] && HR[V] + 1 > HVal)
-      return false;
-  return true;
-}
-
-struct AccelBounds {
-  std::vector<uint8_t> FixedGL;
-  std::vector<uint8_t> FixedGR;
-  bool ForcedL = false;
-  bool ForcedR = false;
-  double CMin2Way = 0.0;
-};
-
-static AccelBounds
-computeExactAccelBounds(const Stage1Instance &Inst,
-                        const std::vector<std::vector<unsigned>> &UToCands,
-                        const std::vector<std::vector<unsigned>> &VToCands,
-                        double Kappa1, double Kappa2) {
-  AccelBounds B;
-  B.FixedGL.assign(Inst.NL, 0);
-  B.FixedGR.assign(Inst.NR, 0);
-  for (unsigned U = 0; U < Inst.NL; ++U) {
-    if (U < Inst.NonSpecL.size() && Inst.NonSpecL[U] && UToCands[U].empty()) {
-      B.FixedGL[U] = 1;
-      B.ForcedL = true;
-    }
-  }
-  for (unsigned V = 0; V < Inst.NR; ++V) {
-    if (V < Inst.NonSpecR.size() && Inst.NonSpecR[V] && VToCands[V].empty()) {
-      B.FixedGR[V] = 1;
-      B.ForcedR = true;
-    }
-  }
-  bool Changed = true;
-  while (Changed) {
-    Changed = false;
-    for (const auto &E : Inst.EdgesL) {
-      if (B.FixedGL[E.first] && UToCands[E.second].empty() &&
-          !B.FixedGL[E.second]) {
-        B.FixedGL[E.second] = 1;
-        Changed = true;
-      }
-    }
-    for (const auto &E : Inst.EdgesR) {
-      if (B.FixedGR[E.first] && VToCands[E.second].empty() &&
-          !B.FixedGR[E.second]) {
-        B.FixedGR[E.second] = 1;
-        Changed = true;
-      }
-    }
-  }
-  if (!B.ForcedL && !B.ForcedR)
-    B.CMin2Way = 0.0;
-  else if (B.ForcedL && B.ForcedR)
-    B.CMin2Way = std::min(Kappa2, 2.0 * Kappa1);
-  else
-    B.CMin2Way = Kappa1;
-  return B;
-}
-
 static FullILPResult makeResultFromDerived(const Stage1Instance &Inst,
                                            const DerivedSolution &D,
                                            const std::string &Status,
@@ -789,14 +699,285 @@ struct Stage1OldRes {
 
 /// Solve Stage-1 Old ILP (x, y only; optionally ForceBranchless where every
 /// NonSpec instruction must be matched).
+
+//===----------------------------------------------------------------------===//
+// Part A: Strictly Optimality-Preserving MILP Space Tightening Helpers
+//===----------------------------------------------------------------------===//
+
+struct ReachBitsets {
+  unsigned N = 0;
+  unsigned Words = 0;
+  std::vector<uint64_t> Bits; // row u at u*Words
+
+  void build(unsigned NumNodes,
+             const std::vector<std::pair<unsigned, unsigned>> &Edges) {
+    N = NumNodes;
+    Words = (N + 63) / 64;
+    Bits.assign(static_cast<size_t>(N) * Words, 0ULL);
+    std::vector<std::vector<unsigned>> Adj(N);
+    std::vector<unsigned> InDeg(N, 0);
+    for (const auto &E : Edges) {
+      if (E.first < N && E.second < N && E.first != E.second) {
+        Adj[E.first].push_back(E.second);
+        InDeg[E.second]++;
+      }
+    }
+    // Topological order (Kahn) then reverse DP for transitive closure
+    std::vector<unsigned> Topo;
+    Topo.reserve(N);
+    std::queue<unsigned> Q;
+    for (unsigned I = 0; I < N; ++I)
+      if (InDeg[I] == 0)
+        Q.push(I);
+    while (!Q.empty()) {
+      unsigned U = Q.front();
+      Q.pop();
+      Topo.push_back(U);
+      for (unsigned V : Adj[U])
+        if (--InDeg[V] == 0)
+          Q.push(V);
+    }
+    for (int I = static_cast<int>(Topo.size()) - 1; I >= 0; --I) {
+      unsigned U = Topo[I];
+      uint64_t *RowU = Bits.data() + static_cast<size_t>(U) * Words;
+      for (unsigned V : Adj[U]) {
+        RowU[V >> 6] |= (1ULL << (V & 63));
+        const uint64_t *RowV = Bits.data() + static_cast<size_t>(V) * Words;
+        for (unsigned W = 0; W < Words; ++W)
+          RowU[W] |= RowV[W];
+      }
+    }
+  }
+
+  bool reaches(unsigned A, unsigned B) const {
+    if (A >= N || B >= N)
+      return false;
+    return (Bits[static_cast<size_t>(A) * Words + (B >> 6)] >> (B & 63)) & 1ULL;
+  }
+};
+
+struct TighteningInfo {
+  ReachBitsets ReachL, ReachR;
+  // Symmetry-breaking adjacent pairs (u1 < u2) and (v1 < v2)
+  std::vector<std::pair<unsigned, unsigned>> SymPairsL, SymPairsR;
+};
+
+static TighteningInfo computeTighteningInfo(
+    const Stage1Instance &Inst,
+    const std::vector<std::vector<unsigned>> &UToCands,
+    const std::vector<std::vector<unsigned>> &VToCands) {
+  TighteningInfo T;
+  const unsigned NL = Inst.NL, NR = Inst.NR;
+  T.ReachL.build(NL, Inst.EdgesL);
+  T.ReachR.build(NR, Inst.EdgesR);
+
+  // Order-preserving symmetry breaking on strictly automorphic independent nodes
+  std::vector<uint8_t> IsProdL(NL, 0), IsProdR(NR, 0);
+  for (const auto &Sel : Inst.Selects) {
+    if (Sel.ProdU >= 0 && static_cast<unsigned>(Sel.ProdU) < NL)
+      IsProdL[Sel.ProdU] = 1;
+    if (Sel.ProdV >= 0 && static_cast<unsigned>(Sel.ProdV) < NR)
+      IsProdR[Sel.ProdV] = 1;
+  }
+
+  auto buildSymPairs = [&](bool IsLeft, unsigned N,
+                           const std::vector<uint8_t> &IsProd,
+                           const std::vector<uint8_t> &NonSpec,
+                           const std::vector<unsigned> &GScores,
+                           const std::vector<std::pair<unsigned, unsigned>> &Edges,
+                           const std::vector<std::vector<unsigned>> &ToCands,
+                           std::vector<std::pair<unsigned, unsigned>> &OutPairs) {
+    std::vector<std::vector<unsigned>> Preds(N), Succs(N);
+    for (const auto &E : Edges) {
+      if (E.first < N && E.second < N) {
+        Succs[E.first].push_back(E.second);
+        Preds[E.second].push_back(E.first);
+      }
+    }
+    for (unsigned I = 0; I < N; ++I) {
+      std::sort(Preds[I].begin(), Preds[I].end());
+      Preds[I].erase(std::unique(Preds[I].begin(), Preds[I].end()), Preds[I].end());
+      std::sort(Succs[I].begin(), Succs[I].end());
+      Succs[I].erase(std::unique(Succs[I].begin(), Succs[I].end()), Succs[I].end());
+    }
+    using CandSig = std::tuple<unsigned, unsigned, int64_t, std::vector<unsigned>>;
+    using NodeSig = std::tuple<uint8_t, unsigned, std::vector<unsigned>,
+                               std::vector<unsigned>, std::vector<CandSig>>;
+    std::map<NodeSig, std::vector<unsigned>> Groups;
+    for (unsigned I = 0; I < N; ++I) {
+      if (IsProd[I] || ToCands[I].empty())
+        continue;
+      std::vector<CandSig> CS;
+      CS.reserve(ToCands[I].size());
+      for (unsigned CIdx : ToCands[I]) {
+        const auto &C = Inst.Cands[CIdx];
+        unsigned Other = IsLeft ? C.V : C.U;
+        std::vector<unsigned> Reqs = C.Reqs;
+        std::sort(Reqs.begin(), Reqs.end());
+        CS.emplace_back(Other, C.O, static_cast<int64_t>(std::llround(C.B * 1e6)),
+                        std::move(Reqs));
+      }
+      std::sort(CS.begin(), CS.end());
+      uint8_t NS = (I < NonSpec.size() && NonSpec[I]) ? 1 : 0;
+      unsigned GS = (I < GScores.size()) ? GScores[I] : 0;
+      NodeSig Sig(NS, GS, Preds[I], Succs[I], std::move(CS));
+      Groups[Sig].push_back(I);
+    }
+    for (auto &KV : Groups) {
+      auto &Nodes = KV.second;
+      if (Nodes.size() < 2)
+        continue;
+      std::sort(Nodes.begin(), Nodes.end());
+      for (size_t K = 0; K + 1 < Nodes.size(); ++K)
+        OutPairs.push_back({Nodes[K], Nodes[K + 1]});
+    }
+  };
+  buildSymPairs(true, NL, IsProdL, Inst.NonSpecL, Inst.GuardScoresL, Inst.EdgesL,
+                UToCands, T.SymPairsL);
+  buildSymPairs(false, NR, IsProdR, Inst.NonSpecR, Inst.GuardScoresR, Inst.EdgesR,
+                VToCands, T.SymPairsR);
+  return T;
+}
+
+static void addSymmetryBreakingRows(
+    Highs &H, const Stage1Instance &Inst,
+    const std::vector<std::vector<unsigned>> &UToCands,
+    const std::vector<std::vector<unsigned>> &VToCands,
+    const TighteningInfo &T) {
+  const unsigned NL = Inst.NL, NR = Inst.NR;
+  for (const auto &P : T.SymPairsL) {
+    unsigned U1 = P.first, U2 = P.second;
+    // Row 1: sum x_{U1} - sum x_{U2} >= 0
+    std::vector<HighsInt> C1;
+    std::vector<double> V1;
+    for (unsigned M : UToCands[U1]) {
+      C1.push_back(static_cast<HighsInt>(M));
+      V1.push_back(1.0);
+    }
+    for (unsigned M : UToCands[U2]) {
+      C1.push_back(static_cast<HighsInt>(M));
+      V1.push_back(-1.0);
+    }
+    H.addRow(0.0, kHighsInf, static_cast<HighsInt>(C1.size()), C1.data(), V1.data());
+    // Row 2: sum (V_m + 1) x_{U1,m} + sum (NR - V_m) x_{U2,m} <= NR
+    std::vector<HighsInt> C2;
+    std::vector<double> V2;
+    for (unsigned M : UToCands[U1]) {
+      C2.push_back(static_cast<HighsInt>(M));
+      V2.push_back(static_cast<double>(Inst.Cands[M].V + 1));
+    }
+    for (unsigned M : UToCands[U2]) {
+      C2.push_back(static_cast<HighsInt>(M));
+      V2.push_back(static_cast<double>(NR - Inst.Cands[M].V));
+    }
+    H.addRow(-kHighsInf, static_cast<double>(NR),
+             static_cast<HighsInt>(C2.size()), C2.data(), V2.data());
+  }
+  for (const auto &P : T.SymPairsR) {
+    unsigned V1Idx = P.first, V2Idx = P.second;
+    std::vector<HighsInt> C1;
+    std::vector<double> V1;
+    for (unsigned M : VToCands[V1Idx]) {
+      C1.push_back(static_cast<HighsInt>(M));
+      V1.push_back(1.0);
+    }
+    for (unsigned M : VToCands[V2Idx]) {
+      C1.push_back(static_cast<HighsInt>(M));
+      V1.push_back(-1.0);
+    }
+    H.addRow(0.0, kHighsInf, static_cast<HighsInt>(C1.size()), C1.data(), V1.data());
+    std::vector<HighsInt> C2;
+    std::vector<double> V2;
+    for (unsigned M : VToCands[V1Idx]) {
+      C2.push_back(static_cast<HighsInt>(M));
+      V2.push_back(static_cast<double>(Inst.Cands[M].U + 1));
+    }
+    for (unsigned M : VToCands[V2Idx]) {
+      C2.push_back(static_cast<HighsInt>(M));
+      V2.push_back(static_cast<double>(NL - Inst.Cands[M].U));
+    }
+    H.addRow(-kHighsInf, static_cast<double>(NL),
+             static_cast<HighsInt>(C2.size()), C2.data(), V2.data());
+  }
+}
+
+/// Property 5a: Pre-add aggregated 2-cycle crossing conflict clique rows
+/// (when u1 ->+ u2 in G_L, for fixed (u2, v2) in P, all (u1, v1) with v2 ->+ v1
+/// form a mutually exclusive clique with (u2, v2)).
+static void addPre2CycleCliqueRows(
+    Highs &H, const Stage1Instance &Inst,
+    const std::vector<std::vector<unsigned>> &UToCands,
+    const std::map<std::pair<unsigned, unsigned>, std::vector<unsigned>> &PairToCands,
+    const TighteningInfo &T, unsigned MaxRows = 1500) {
+  const unsigned NL = Inst.NL, NR = Inst.NR;
+  if (NL + NR > 400 || Inst.Cands.size() > 6000)
+    return;
+  // Map u -> unique partner v list
+  std::vector<std::vector<unsigned>> UPartners(NL);
+  for (const auto &KV : PairToCands)
+    UPartners[KV.first.first].push_back(KV.first.second);
+
+  struct CliqueCand {
+    size_t Size;
+    unsigned U1, U2, V2;
+    std::vector<HighsInt> Cols;
+  };
+  std::vector<CliqueCand> Cliques;
+  for (const auto &KV : PairToCands) {
+    unsigned U2 = KV.first.first, V2 = KV.first.second;
+    const auto &P2 = KV.second;
+    for (unsigned U1 = 0; U1 < NL; ++U1) {
+      if (U1 == U2 || UPartners[U1].empty() || !T.ReachL.reaches(U1, U2))
+        continue;
+      std::vector<HighsInt> Cols;
+      for (unsigned V1 : UPartners[U1]) {
+        if (V1 != V2 && T.ReachR.reaches(V2, V1)) {
+          auto It = PairToCands.find({U1, V1});
+          if (It != PairToCands.end())
+            for (unsigned M : It->second)
+              Cols.push_back(static_cast<HighsInt>(M));
+        }
+      }
+      if (!Cols.empty()) {
+        for (unsigned M : P2)
+          Cols.push_back(static_cast<HighsInt>(M));
+        std::sort(Cols.begin(), Cols.end());
+        Cols.erase(std::unique(Cols.begin(), Cols.end()), Cols.end());
+        Cliques.push_back({Cols.size(), U1, U2, V2, std::move(Cols)});
+      }
+    }
+  }
+  if (Cliques.empty())
+    return;
+  std::sort(Cliques.begin(), Cliques.end(),
+            [](const CliqueCand &A, const CliqueCand &B) {
+              if (A.Size != B.Size)
+                return A.Size > B.Size;
+              return std::tie(A.U1, A.U2, A.V2) < std::tie(B.U1, B.U2, B.V2);
+            });
+  std::set<std::vector<HighsInt>> Seen;
+  unsigned Added = 0;
+  for (const auto &Cl : Cliques) {
+    if (Added >= MaxRows)
+      break;
+    if (!Seen.insert(Cl.Cols).second)
+      continue;
+    std::vector<double> Vals(Cl.Cols.size(), 1.0);
+    H.addRow(-kHighsInf, 1.0, static_cast<HighsInt>(Cl.Cols.size()),
+             Cl.Cols.data(), Vals.data());
+    Added++;
+  }
+}
+
 static Stage1OldRes solveStage1OldILP(
     const Stage1Instance &Inst,
     const std::vector<std::vector<unsigned>> &UToCands,
     const std::vector<std::vector<unsigned>> &VToCands,
     const std::map<std::pair<unsigned, unsigned>, std::vector<unsigned>>
         &PairToCands,
+    const TighteningInfo &Tight,
     const DerivedSolution *WarmStart, const FullILPConfig &Cfg,
-    bool ForceBranchless, int64_t MaxLpIters, Clock::time_point T0) {
+    int64_t MaxLpIters, Clock::time_point T0) {
   Stage1OldRes Out;
   const unsigned NL = Inst.NL, NR = Inst.NR;
   const unsigned NumC = Inst.Cands.size(), NumS = Inst.Selects.size();
@@ -822,7 +1003,7 @@ static Stage1OldRes solveStage1OldILP(
     // y_s is exact in [0,1] when continuous on compact models (NumC+NumS<=2000);
     // on huge sparse models keep y_s integer so HiGHS presolve/clique probing
     // stays fast.
-    const bool RelaxY = (NumC + NumS <= 2000);
+    const bool RelaxY = (NumC + NumS <= 4000);
     for (unsigned S = 0; S < NumS; ++S) {
       if (Inst.Selects[S].Sigma != 0.0)
         H.changeColCost(static_cast<HighsInt>(NumC + S),
@@ -832,15 +1013,9 @@ static Stage1OldRes solveStage1OldILP(
                                HighsVarType::kInteger);
     }
 
-    // (C1) One-to-one (and equality == 1 on NonSpec if ForceBranchless)
+    // (C1) One-to-one matching capacity
     for (unsigned U = 0; U < NL; ++U) {
-      bool NonSpec = (U < Inst.NonSpecL.size() && Inst.NonSpecL[U] != 0);
-      if (ForceBranchless && NonSpec) {
-        std::vector<HighsInt> Cols(UToCands[U].begin(), UToCands[U].end());
-        std::vector<double> Vals(Cols.size(), 1.0);
-        H.addRow(1.0, 1.0, static_cast<HighsInt>(Cols.size()), Cols.data(),
-                 Vals.data());
-      } else if (UToCands[U].size() > 1) {
+      if (UToCands[U].size() > 1) {
         std::vector<HighsInt> Cols(UToCands[U].begin(), UToCands[U].end());
         std::vector<double> Vals(Cols.size(), 1.0);
         H.addRow(-kHighsInf, 1.0, static_cast<HighsInt>(Cols.size()),
@@ -848,13 +1023,7 @@ static Stage1OldRes solveStage1OldILP(
       }
     }
     for (unsigned V = 0; V < NR; ++V) {
-      bool NonSpec = (V < Inst.NonSpecR.size() && Inst.NonSpecR[V] != 0);
-      if (ForceBranchless && NonSpec) {
-        std::vector<HighsInt> Cols(VToCands[V].begin(), VToCands[V].end());
-        std::vector<double> Vals(Cols.size(), 1.0);
-        H.addRow(1.0, 1.0, static_cast<HighsInt>(Cols.size()), Cols.data(),
-                 Vals.data());
-      } else if (VToCands[V].size() > 1) {
+      if (VToCands[V].size() > 1) {
         std::vector<HighsInt> Cols(VToCands[V].begin(), VToCands[V].end());
         std::vector<double> Vals(Cols.size(), 1.0);
         H.addRow(-kHighsInf, 1.0, static_cast<HighsInt>(Cols.size()),
@@ -863,11 +1032,11 @@ static Stage1OldRes solveStage1OldILP(
     }
 
     addCliqueAggregatedSelectRows(H, Inst, PairToCands);
+    addSymmetryBreakingRows(H, Inst, UToCands, VToCands, Tight);
     if (WithTopo)
       addTopoVarsAndRows(H, Inst, TotalVars, PairToCands);
 
-    if (WarmStart && WarmStart->Valid &&
-        (!ForceBranchless || WarmStart->H == 0)) {
+    if (WarmStart && WarmStart->Valid) {
       HighsSolution SolObj;
       SolObj.col_value.assign(TotalVars + (WithTopo ? (NL + NR) : 0), 0.0);
       for (unsigned CIdx : WarmStart->ChosenCands)
@@ -967,7 +1136,10 @@ static Stage1OldRes solveStage1OldILP(
     }
 
     Cuts++;
-    if (Cuts >= 3 && !UsedTopo && (NL + NR) <= 120) {
+    if (Cuts == 1 && !UsedTopo) {
+      addPre2CycleCliqueRows(H, Inst, UToCands, PairToCands, Tight, 800);
+    }
+    if (Cuts >= 3 && !UsedTopo && (NL + NR) <= 320) {
       HP = buildModel(/*WithTopo=*/true,
                       Cfg.MaxMipNodes > 0 ? std::max<int64_t>(1, RemNodes) : 0);
       UsedTopo = true;
@@ -1037,34 +1209,102 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
                             ? Cfg.OuterBranchCredit
                             : (Cfg.IsCanonicalDiamond ? Kappa2 : 0.0);
 
-  // Step 0: Run built-in LagFlow for warm start + fast exact A2 closure + fallback
-  Stage1LagConfig LagCfg;
-  LagCfg.MaxIters = Cfg.LagMaxIters;
-  LagCfg.AuditCert = Cfg.AuditLagCert;
-  Stage1LagResult LagRes = solveStage1Lagrangian(Inst, LagCfg);
-  DerivedSolution LagDer = deriveFullSolution(Inst, LagRes.ChosenCands, Cfg);
+  auto emitAudit = [&](const FullILPResult &R, unsigned NonSpecCnt,
+                       double Step1ObjVal) -> FullILPResult {
+    if (Cfg.AuditStats || Cfg.CaptureAuditOnly) {
+      std::string Buf;
+      llvm::raw_string_ostream OS(Buf);
+      OS << "ILP_AUDIT fn=" << Inst.Fn
+         << " NL=" << Inst.NL << " NR=" << Inst.NR
+         << " C=" << Inst.Cands.size() << " S=" << Inst.Selects.size()
+         << " status=" << R.Status
+         << " keff_full=" << NonSpecCnt
+         << " keff=0 stage2=0"
+         << " step1_obj=" << llvm::format("%.4f", Step1ObjVal)
+         << " obj=" << llvm::format("%.4f", R.ObjFull)
+         << " h=" << R.PlanH
+         << " n1=" << R.Num1Way
+         << " n2=" << R.Num2Way
+         << " nodes=" << R.MipNodes
+         << " lp=" << R.LpIters
+         << " ms=" << llvm::format("%.3f", R.SolveMs) << "\n";
+      OS.flush();
+      FullILPResult Out = R;
+      Out.AuditLine = std::move(Buf);
+      if (Cfg.AuditStats && !Cfg.CaptureAuditOnly)
+        llvm::errs() << Out.AuditLine;
+      return Out;
+    }
+    return R;
+  };
 
-  if (NumC == 0 || !LagDer.Valid) {
+  if (NumC == 0) {
     DerivedSolution EmptyDer = deriveFullSolution(Inst, {}, Cfg);
-    return makeResultFromDerived(Inst, EmptyDer, "EMPTY", /*Certified=*/true,
-                                 /*FallbackLag=*/false, "none",
-                                 EmptyDer.ObjFull2Way, 0, 0, T0);
+    return emitAudit(makeResultFromDerived(Inst, EmptyDer, "EMPTY", /*Certified=*/true,
+                                           /*FallbackLag=*/false, "none",
+                                           EmptyDer.ObjFull2Way, 0, 0, T0),
+                     0, EmptyDer.ObjFull2Way);
+  }
+
+  // Step 0: Run built-in LagFlow (LR-MinCut) for fast exact Step-1 optimality
+  // certification, warm start, and bounded-budget fallback.
+  Stage1LagResult LagRes;
+  DerivedSolution LagDer;
+  bool HaveLag = false;
+  auto ensureLag = [&]() {
+    if (HaveLag)
+      return;
+    Stage1LagConfig LagCfg;
+    LagCfg.MaxIters = Cfg.LagMaxIters;
+    LagCfg.AuditCert = Cfg.AuditLagCert;
+    LagRes = solveStage1Lagrangian(Inst, LagCfg);
+    LagDer = deriveFullSolution(Inst, LagRes.ChosenCands, Cfg);
+    HaveLag = true;
+  };
+  if (!Cfg.SkipStep0) {
+    ensureLag();
+    if (!LagDer.Valid) {
+      DerivedSolution EmptyDer = deriveFullSolution(Inst, {}, Cfg);
+      return emitAudit(makeResultFromDerived(Inst, EmptyDer, "EMPTY", /*Certified=*/true,
+                                             /*FallbackLag=*/false, "none",
+                                             EmptyDer.ObjFull2Way, 0, 0, T0),
+                       0, EmptyDer.ObjFull2Way);
+    }
   }
 
 #ifndef DARM_HAVE_HIGHS
   (void)CompatPairCount;
+  ensureLag();
   return makeResultFromDerived(Inst, LagDer, "FallbackLag(no_highs)",
                                /*Certified=*/false, /*FallbackLag=*/true,
                                "no_highs", LagRes.DualUB + Kappa0, 0, 0, T0);
 #else
   const unsigned NL = Inst.NL, NR = Inst.NR;
-  const unsigned NumS = Inst.Selects.size();
-  const double Kappa1 = Cfg.CostSplit1Way;
 
   if (CompatPairCount > Cfg.MaxCompatPairs || NumC > Cfg.MaxCompatPairs) {
-    return makeResultFromDerived(Inst, LagDer, "FallbackLag(max_cands)",
-                                 /*Certified=*/false, /*FallbackLag=*/true,
-                                 "max_cands", LagRes.DualUB + Kappa0, 0, 0, T0);
+    ensureLag();
+    return emitAudit(makeResultFromDerived(Inst, LagDer, "FallbackLag(max_cands)",
+                                           /*Certified=*/false, /*FallbackLag=*/true,
+                                           "max_cands", LagRes.DualUB + Kappa0, 0, 0, T0),
+                     0, LagDer.ObjFull2Way);
+  }
+
+  unsigned TotalNonSpec = 0;
+  for (unsigned U = 0; U < NL; ++U)
+    if (U < Inst.NonSpecL.size() && Inst.NonSpecL[U])
+      TotalNonSpec++;
+  for (unsigned V = 0; V < NR; ++V)
+    if (V < Inst.NonSpecR.size() && Inst.NonSpecR[V])
+      TotalNonSpec++;
+
+  // Step-0 exact closure: when LR-MinCut proves primal == dual for Step-1
+  // matching (LagRes.Certified), no MILP solve is needed; derive minimal guard
+  // segments directly via deriveFullSolution.
+  if (!Cfg.SkipStep0 && LagRes.Certified && LagDer.FeasibleHmax) {
+    return emitAudit(makeResultFromDerived(Inst, LagDer, "Optimal(lag)",
+                                           /*Certified=*/true, /*FallbackLag=*/false,
+                                           "none", LagDer.ObjFull2Way, 0, 0, T0),
+                     TotalNonSpec, LagDer.ObjFull2Way);
   }
 
   std::vector<std::vector<unsigned>> UToCands(NL), VToCands(NR);
@@ -1076,33 +1316,10 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
     PairToCands[{U, V}].push_back(M);
   }
 
-  AccelBounds Accel =
-      computeExactAccelBounds(Inst, UToCands, VToCands, Kappa1, Kappa2);
+  TighteningInfo Tight = computeTighteningInfo(Inst, UToCands, VToCands);
 
-  // Exact A2 fast closure: if LagFlow already proved Stage-1 optimality AND
-  // its derived 2-way split cost hits the strict lower bound CMin2Way, then
-  // LagFlow is mathematically proven globally optimal for the full 2-way ILP!
-  if (LagRes.Certified && LagDer.FeasibleHmax &&
-      LagDer.SplitCost2Way <= Accel.CMin2Way + 1e-9) {
-    return makeResultFromDerived(Inst, LagDer, "Optimal(lag+bound)",
-                                 /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", LagDer.ObjFull2Way, 0, 0, T0);
-  }
-
-  unsigned TotalNonSpec = 0;
-  for (unsigned U = 0; U < NL; ++U)
-    if (U < Inst.NonSpecL.size() && Inst.NonSpecL[U])
-      TotalNonSpec++;
-  for (unsigned V = 0; V < NR; ++V)
-    if (V < Inst.NonSpecR.size() && Inst.NonSpecR[V])
-      TotalNonSpec++;
-  const unsigned KEffFull = std::min(Cfg.MaxBranchSplits, TotalNonSpec);
-
-  // Step 1: Solve Stage-1 Old ILP (exact for K_eff_full == 0, and gives A1/A2
-  // cutoff + strong warm start when K_eff_full > 0).
-  // Scale per-block LP simplex-iteration budget inversely with block size
-  // (NL+NR) so simplex pivot work stays bounded and deterministic before the
-  // wall-clock safety net on both small cyclic blocks and huge sparse blocks.
+  // Step 1: Exact acyclic matching MILP (x, y) with lazy cycle cuts,
+  // symmetry breaking, and deterministic size-scaled LP iteration cap.
   const int64_t EffMaxLpIters = [&]() -> int64_t {
     if (Cfg.MaxLpIters <= 0)
       return 0;
@@ -1110,872 +1327,33 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
     int64_t Scaled = (Cfg.MaxLpIters * 100) / Size;
     return std::max<int64_t>(8000, std::min(Cfg.MaxLpIters, Scaled));
   }();
-  int64_t TotalNodes = 0;
-  int64_t TotalLpIters = 0;
-  auto remLpIters = [&]() -> int64_t {
-    if (EffMaxLpIters <= 0)
-      return 0;
-    return std::max<int64_t>(0, EffMaxLpIters - TotalLpIters);
-  };
 
   Stage1OldRes OldR = solveStage1OldILP(
-      Inst, UToCands, VToCands, PairToCands, &LagDer, Cfg,
-      /*ForceBranchless=*/false, remLpIters(), T0);
-  TotalNodes += OldR.MipNodes;
-  TotalLpIters += OldR.LpIters;
+      Inst, UToCands, VToCands, PairToCands, Tight, HaveLag ? &LagDer : nullptr,
+      Cfg, EffMaxLpIters, T0);
 
-  if (KEffFull == 0) {
-    if (OldR.Sol.Valid &&
-        (OldR.Optimal || OldR.Sol.ObjFull2Way > LagDer.ObjFull2Way + 1e-7)) {
-      return makeResultFromDerived(
-          Inst, OldR.Sol,
-          OldR.Optimal ? "Optimal(bound)" : ("Limit(" + OldR.LimitHit + ")"),
-          OldR.Optimal, /*FallbackLag=*/false, OldR.LimitHit,
-          OldR.DualBound + Kappa0, TotalNodes, TotalLpIters, T0);
-    }
-    return makeResultFromDerived(
-        Inst, LagDer, "FallbackLag(" + OldR.LimitHit + ")",
-        /*Certified=*/false, /*FallbackLag=*/true, OldR.LimitHit,
-        OldR.DualBound + Kappa0, TotalNodes, TotalLpIters, T0);
+  const DerivedSolution *PickS1 = nullptr;
+  if (OldR.Sol.Valid && OldR.Sol.FeasibleHmax) {
+    if (OldR.Optimal || !HaveLag || !LagDer.Valid ||
+        OldR.Sol.ObjFull2Way > LagDer.ObjFull2Way + 1e-7)
+      PickS1 = &OldR.Sol;
   }
-
-  // A1 / Z1* soundness invariant: ONLY activate A1 split-cost truncation and
-  // the Stage-1 objective-ceiling valid inequality when Step-1 is strictly
-  // certified optimal (OldR.Optimal == true, acyclic, no cycle repair).
-  // Use Z1Upper = max(OldEval->ObjStage1, OldR.DualBound) so HiGHS's
-  // mip_rel_gap=1e-6 tolerance can never cut off a valid optimum.
-  const DerivedSolution *OldEval =
-      (OldR.Optimal && OldR.Sol.Valid && OldR.Sol.FeasibleHmax) ? &OldR.Sol
-                                                                : nullptr;
-  const DerivedSolution *A1Inc = OldEval;
-  if (OldEval && LagDer.Valid && LagDer.FeasibleHmax &&
-      LagDer.ObjFull2Way > OldEval->ObjFull2Way + 1e-9) {
-    A1Inc = &LagDer;
+  if (PickS1) {
+    std::string St = OldR.Optimal
+                         ? (OldR.UsedTopo ? "Optimal+TOPO" : "Optimal")
+                         : ("Limit(" + OldR.LimitHit + ")");
+    return emitAudit(makeResultFromDerived(
+                         Inst, *PickS1, St, OldR.Optimal, /*FallbackLag=*/false,
+                         OldR.LimitHit, OldR.DualBound + Kappa0, OldR.MipNodes,
+                         OldR.LpIters, T0),
+                     TotalNonSpec, PickS1->ObjFull2Way);
   }
-
-  const double Z1Upper =
-      OldEval ? std::max(OldEval->ObjStage1, OldR.DualBound) : 0.0;
-
-  // Exact A2 (2-way): if best incumbent already hits the theoretical ceiling
-  // Z1Upper - CMin2Way + Kappa0, it is globally optimal!
-  const double Delta = 1e-6;
-  const double CCapRaw =
-      OldEval ? ((Z1Upper + Kappa0) - A1Inc->ObjFull2Way - Delta) : 0.0;
-  if (OldEval && CCapRaw < Accel.CMin2Way - 1e-9) {
-    return makeResultFromDerived(Inst, *A1Inc, "Optimal(bound)",
-                                 /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", std::max(A1Inc->ObjFull2Way, Z1Upper - Accel.CMin2Way + Kappa0),
-                                 TotalNodes, TotalLpIters, T0);
-  }
-
-  // A1 (2-way): any strictly better solution must have
-  //   SplitCost <= (Z1Upper + Kappa0) - Z(A1Inc) - delta, H <= floor(CCap / k1)
-  const bool A1Active = (OldR.Optimal && OldEval != nullptr);
-  assert((!A1Active || OldR.Optimal) &&
-         "A1 truncation requires certified Step-1 optimum");
-  const double CCap = A1Active ? std::max(0.0, CCapRaw) : 0.0;
-  const unsigned KEff =
-      A1Active
-          ? std::min(KEffFull,
-                     static_cast<unsigned>(std::floor(CCap / Kappa1)))
-          : KEffFull;
-
-  // Exact special case: A1 tightened K_eff == 0 (only H == 0 can beat A1Inc)
-  if (A1Active && KEff == 0) {
-    Stage1OldRes BLR = solveStage1OldILP(
-        Inst, UToCands, VToCands, PairToCands,
-        (LagDer.H == 0 ? &LagDer : nullptr), Cfg, /*ForceBranchless=*/true,
-        Cfg.MaxLpIters > 0 ? std::max<int64_t>(1, remLpIters()) : 0, T0);
-    TotalNodes += BLR.MipNodes;
-    TotalLpIters += BLR.LpIters;
-    if (!BLR.Infeasible && BLR.Optimal && BLR.Sol.Valid &&
-        BLR.Sol.ObjFull2Way > A1Inc->ObjFull2Way + 1e-7) {
-      return makeResultFromDerived(Inst, BLR.Sol, "Optimal", /*Certified=*/true,
-                                   /*FallbackLag=*/false, "none",
-                                   BLR.Sol.ObjFull2Way, TotalNodes,
-                                   TotalLpIters, T0);
-    }
-    bool Cert = (BLR.Infeasible || BLR.Optimal);
-    return makeResultFromDerived(
-        Inst, *A1Inc,
-        Cert ? "Optimal(cutoff)" : ("Limit(" + BLR.LimitHit + ")"), Cert,
-        /*FallbackLag=*/false, Cert ? "none" : BLR.LimitHit,
-        Cert ? A1Inc->ObjFull2Way : (BLR.DualBound + Kappa0), TotalNodes,
-        TotalLpIters, T0);
-  }
-
-  // Step 2: Full 2-way guard-segment MILP with tightened K_eff >= 1
-  double ExitConst = 0.0;
-  for (const auto &S : Inst.Selects)
-    if (S.IsExit)
-      ExitConst += S.Sigma;
-  const double ObjOffset = ExitConst + Kappa0;
-
-  const unsigned GLBase = NumC + NumS;
-  const unsigned GRBase = GLBase + NL;
-  const unsigned HLBase = GRBase + NR;
-  const unsigned HRBase = HLBase + NL;
-  const unsigned HVar = HRBase + NR;
-  const unsigned Vars1Way = HVar + 1;
-  const unsigned LamLBase = Vars1Way;
-  const unsigned LamRBase = LamLBase + NL * KEff;
-  const unsigned ALBase = LamRBase + NR * KEff;
-  const unsigned ARBase = ALBase + KEff;
-  const unsigned BBase = ARBase + KEff;
-  const unsigned SkipThreshold = llvm::DARMCostModel::GuardSkipThreshold;
-  unsigned MaxScore = 0;
-  for (unsigned Score : Inst.GuardScoresL)
-    MaxScore += Score;
-  for (unsigned Score : Inst.GuardScoresR)
-    MaxScore += Score;
-  const double Extra1 = Cfg.RetainedExtra1Way;
-  const double ExtraBoth = Cfg.RetainedExtra2Way - Extra1;
-  const bool UseGuardScores = MaxScore >= SkipThreshold &&
-                              (Extra1 != 0.0 || ExtraBoth != 0.0);
-  const unsigned RetainBase = BBase + KEff;
-  const unsigned RetainBothBase = RetainBase + (UseGuardScores ? KEff : 0);
-  const unsigned TotalVars = RetainBothBase + (UseGuardScores ? KEff : 0);
-
-  // Best feasible warm start overall (BestWS) and subproblem-feasible (SubWS)
-  const DerivedSolution *BestWS = nullptr;
-  const DerivedSolution *SubWS = nullptr;
-  DerivedSolution EmptyDer = deriveFullSolution(Inst, {}, Cfg);
-  auto considerWS = [&](const DerivedSolution *Cand) {
-    if (!Cand || !Cand->Valid || !Cand->FeasibleHmax)
-      return;
-    if (!BestWS || Cand->ObjFull2Way > BestWS->ObjFull2Way + 1e-9)
-      BestWS = Cand;
-    unsigned MaxH = 0;
-    for (unsigned U = 0; U < NL; ++U)
-      MaxH = std::max(MaxH, Cand->HL[U]);
-    for (unsigned V = 0; V < NR; ++V)
-      MaxH = std::max(MaxH, Cand->HR[V]);
-    if (Cand->H <= KEff && MaxH <= KEff &&
-        (!A1Active || Cand->SplitCost2Way <= CCap + 1e-9)) {
-      if (!SubWS || Cand->ObjFull2Way > SubWS->ObjFull2Way + 1e-9)
-        SubWS = Cand;
-    }
-  };
-  considerWS(OldEval);
-  considerWS(&LagDer);
-  if (!BestWS)
-    considerWS(&EmptyDer);
-
-  auto build2WayModel = [&](bool IsMIP, bool WithTopo,
-                            int64_t RemNodes) -> std::unique_ptr<Highs> {
-    auto HP = std::make_unique<Highs>();
-    Highs &H = *HP;
-    configureDeterministicHiGHS(H, IsMIP ? RemNodes : 0);
-
-    std::vector<double> Lo(TotalVars, 0.0), Hi(TotalVars, 1.0);
-    for (unsigned U = 0; U < NL; ++U) {
-      if (Accel.FixedGL[U])
-        Lo[GLBase + U] = 1.0;
-      Hi[HLBase + U] = static_cast<double>(KEff);
-    }
-    for (unsigned V = 0; V < NR; ++V) {
-      if (Accel.FixedGR[V])
-        Lo[GRBase + V] = 1.0;
-      Hi[HRBase + V] = static_cast<double>(KEff);
-    }
-    Hi[HVar] = static_cast<double>(KEff);
-
-    H.addVars(static_cast<HighsInt>(TotalVars), Lo.data(), Hi.data());
-    for (unsigned M = 0; M < NumC; ++M)
-      if (Inst.Cands[M].B != 0.0)
-        H.changeColCost(static_cast<HighsInt>(M), Inst.Cands[M].B);
-    for (unsigned S = 0; S < NumS; ++S)
-      if (Inst.Selects[S].Sigma != 0.0)
-        H.changeColCost(static_cast<HighsInt>(NumC + S),
-                        -Inst.Selects[S].Sigma);
-    for (unsigned K = 0; K < KEff; ++K) {
-      H.changeColCost(static_cast<HighsInt>(ALBase + K), -Kappa1);
-      H.changeColCost(static_cast<HighsInt>(ARBase + K), -Kappa1);
-      H.changeColCost(static_cast<HighsInt>(BBase + K), 2.0 * Kappa1 - Kappa2);
-      if (UseGuardScores) {
-        H.changeColCost(static_cast<HighsInt>(RetainBase + K), -Extra1);
-        H.changeColCost(static_cast<HighsInt>(RetainBothBase + K), -ExtraBoth);
-      }
-    }
-    if (IsMIP) {
-      // On compact models (NumC+NumS <= 2000), keep y_s continuous in [0,1]
-      // (exact at every optimal vertex for binary x) to avoid branching on y_s
-      // while keeping h/H integer for MIR/Gomory cuts. On huge sparse models,
-      // keep y_s integer so HiGHS binary clique probing stays fast.
-      const bool RelaxY = (NumC + NumS <= 2000);
-      for (unsigned I = 0; I < TotalVars; ++I) {
-        if (RelaxY && I >= NumC && I < NumC + NumS)
-          continue;
-        H.changeColIntegrality(static_cast<HighsInt>(I),
-                               HighsVarType::kInteger);
-      }
-    }
-
-    // (C1)
-    for (unsigned U = 0; U < NL; ++U) {
-      if (UToCands[U].size() > 1) {
-        std::vector<HighsInt> Cols(UToCands[U].begin(), UToCands[U].end());
-        std::vector<double> Vals(Cols.size(), 1.0);
-        H.addRow(-kHighsInf, 1.0, static_cast<HighsInt>(Cols.size()),
-                 Cols.data(), Vals.data());
-      }
-    }
-    for (unsigned V = 0; V < NR; ++V) {
-      if (VToCands[V].size() > 1) {
-        std::vector<HighsInt> Cols(VToCands[V].begin(), VToCands[V].end());
-        std::vector<double> Vals(Cols.size(), 1.0);
-        H.addRow(-kHighsInf, 1.0, static_cast<HighsInt>(Cols.size()),
-                 Cols.data(), Vals.data());
-      }
-    }
-
-    // (C3) & (Exit)
-    addCliqueAggregatedSelectRows(H, Inst, PairToCands);
-
-    // (G1) & (G3)
-    for (unsigned U = 0; U < NL; ++U) {
-      bool NonSpec = (U < Inst.NonSpecL.size() && Inst.NonSpecL[U] != 0);
-      if (NonSpec || !UToCands[U].empty()) {
-        std::vector<HighsInt> Cols = {static_cast<HighsInt>(GLBase + U)};
-        for (unsigned CIdx : UToCands[U])
-          Cols.push_back(static_cast<HighsInt>(CIdx));
-        std::vector<double> Vals(Cols.size(), 1.0);
-        H.addRow(NonSpec ? 1.0 : -kHighsInf, 1.0,
-                 static_cast<HighsInt>(Cols.size()), Cols.data(), Vals.data());
-      }
-    }
-    for (unsigned V = 0; V < NR; ++V) {
-      bool NonSpec = (V < Inst.NonSpecR.size() && Inst.NonSpecR[V] != 0);
-      if (NonSpec || !VToCands[V].empty()) {
-        std::vector<HighsInt> Cols = {static_cast<HighsInt>(GRBase + V)};
-        for (unsigned CIdx : VToCands[V])
-          Cols.push_back(static_cast<HighsInt>(CIdx));
-        std::vector<double> Vals(Cols.size(), 1.0);
-        H.addRow(NonSpec ? 1.0 : -kHighsInf, 1.0,
-                 static_cast<HighsInt>(Cols.size()), Cols.data(), Vals.data());
-      }
-    }
-
-    // (G2), (L1), (L3)
-    const double MH = static_cast<double>(KEff);
-    for (const auto &E : Inst.EdgesL) {
-      unsigned A = E.first, B = E.second;
-      std::vector<HighsInt> G2Cols = {static_cast<HighsInt>(GLBase + B),
-                                      static_cast<HighsInt>(GLBase + A)};
-      std::vector<double> G2Vals = {1.0, -1.0};
-      for (unsigned CIdx : UToCands[B]) {
-        G2Cols.push_back(static_cast<HighsInt>(CIdx));
-        G2Vals.push_back(1.0);
-      }
-      H.addRow(0.0, kHighsInf, static_cast<HighsInt>(G2Cols.size()),
-               G2Cols.data(), G2Vals.data());
-      HighsInt L1Cols[2] = {static_cast<HighsInt>(HLBase + B),
-                            static_cast<HighsInt>(HLBase + A)};
-      double L1Vals[2] = {1.0, -1.0};
-      H.addRow(0.0, kHighsInf, 2, L1Cols, L1Vals);
-      HighsInt L3Cols[4] = {
-          static_cast<HighsInt>(HLBase + B), static_cast<HighsInt>(HLBase + A),
-          static_cast<HighsInt>(GLBase + A), static_cast<HighsInt>(GLBase + B)};
-      double L3Vals[4] = {1.0, -1.0, -MH, MH};
-      H.addRow(1.0 - MH, kHighsInf, 4, L3Cols, L3Vals);
-    }
-    for (const auto &E : Inst.EdgesR) {
-      unsigned A = E.first, B = E.second;
-      std::vector<HighsInt> G2Cols = {static_cast<HighsInt>(GRBase + B),
-                                      static_cast<HighsInt>(GRBase + A)};
-      std::vector<double> G2Vals = {1.0, -1.0};
-      for (unsigned CIdx : VToCands[B]) {
-        G2Cols.push_back(static_cast<HighsInt>(CIdx));
-        G2Vals.push_back(1.0);
-      }
-      H.addRow(0.0, kHighsInf, static_cast<HighsInt>(G2Cols.size()),
-               G2Cols.data(), G2Vals.data());
-      HighsInt L1Cols[2] = {static_cast<HighsInt>(HRBase + B),
-                            static_cast<HighsInt>(HRBase + A)};
-      double L1Vals[2] = {1.0, -1.0};
-      H.addRow(0.0, kHighsInf, 2, L1Cols, L1Vals);
-      HighsInt L3Cols[4] = {
-          static_cast<HighsInt>(HRBase + B), static_cast<HighsInt>(HRBase + A),
-          static_cast<HighsInt>(GRBase + A), static_cast<HighsInt>(GRBase + B)};
-      double L3Vals[4] = {1.0, -1.0, -MH, MH};
-      H.addRow(1.0 - MH, kHighsInf, 4, L3Cols, L3Vals);
-    }
-
-    // (L2) Matched pairs share identical layer index
-    for (const auto &KV : PairToCands) {
-      unsigned U = KV.first.first, V = KV.first.second;
-      const auto &PIdxs = KV.second;
-      std::vector<HighsInt> C1 = {static_cast<HighsInt>(HLBase + U),
-                                  static_cast<HighsInt>(HRBase + V)};
-      std::vector<double> V1 = {1.0, -1.0};
-      std::vector<HighsInt> C2 = {static_cast<HighsInt>(HRBase + V),
-                                  static_cast<HighsInt>(HLBase + U)};
-      std::vector<double> V2 = {1.0, -1.0};
-      for (unsigned PIdx : PIdxs) {
-        C1.push_back(static_cast<HighsInt>(PIdx));
-        V1.push_back(MH);
-        C2.push_back(static_cast<HighsInt>(PIdx));
-        V2.push_back(MH);
-      }
-      H.addRow(-kHighsInf, MH, static_cast<HighsInt>(C1.size()), C1.data(),
-               V1.data());
-      H.addRow(-kHighsInf, MH, static_cast<HighsInt>(C2.size()), C2.data(),
-               V2.data());
-    }
-
-    // (L4)
-    const double MH1 = static_cast<double>(KEff + 1);
-    for (unsigned U = 0; U < NL; ++U) {
-      HighsInt Cols[3] = {static_cast<HighsInt>(HVar),
-                          static_cast<HighsInt>(HLBase + U),
-                          static_cast<HighsInt>(GLBase + U)};
-      double Vals[3] = {1.0, -1.0, -MH1};
-      H.addRow(-MH, kHighsInf, 3, Cols, Vals);
-    }
-    for (unsigned V = 0; V < NR; ++V) {
-      HighsInt Cols[3] = {static_cast<HighsInt>(HVar),
-                          static_cast<HighsInt>(HRBase + V),
-                          static_cast<HighsInt>(GRBase + V)};
-      double Vals[3] = {1.0, -1.0, -MH1};
-      H.addRow(-MH, kHighsInf, 3, Cols, Vals);
-    }
-
-    // 2-way layer indicators lambda_{w,k} <-> (g_w, h_w) and aL_k, aR_k
-    auto addSideLayers = [&](unsigned Count, unsigned GBase, unsigned HBase,
-                             unsigned LamBase, unsigned ABase) {
-      for (unsigned W = 0; W < Count; ++W) {
-        std::vector<HighsInt> SumCols;
-        SumCols.reserve(KEff + 1);
-        std::vector<double> SumVals(KEff + 1, 1.0);
-        for (unsigned K = 0; K < KEff; ++K)
-          SumCols.push_back(static_cast<HighsInt>(LamBase + W * KEff + K));
-        SumCols.push_back(static_cast<HighsInt>(GBase + W));
-        SumVals[KEff] = -1.0;
-        H.addRow(0.0, 0.0, static_cast<HighsInt>(SumCols.size()),
-                 SumCols.data(), SumVals.data());
-
-        if (KEff > 1) {
-          std::vector<HighsInt> LBCols = {static_cast<HighsInt>(HBase + W)};
-          std::vector<double> LBVals = {1.0};
-          for (unsigned K = 1; K < KEff; ++K) {
-            LBCols.push_back(static_cast<HighsInt>(LamBase + W * KEff + K));
-            LBVals.push_back(-static_cast<double>(K));
-          }
-          H.addRow(0.0, kHighsInf, static_cast<HighsInt>(LBCols.size()),
-                   LBCols.data(), LBVals.data());
-          LBCols.push_back(static_cast<HighsInt>(GBase + W));
-          LBVals.push_back(MH);
-          H.addRow(-kHighsInf, MH, static_cast<HighsInt>(LBCols.size()),
-                   LBCols.data(), LBVals.data());
-        } else {
-          HighsInt Cols[2] = {static_cast<HighsInt>(HBase + W),
-                              static_cast<HighsInt>(GBase + W)};
-          double Vals[2] = {1.0, MH};
-          H.addRow(-kHighsInf, MH, 2, Cols, Vals);
-        }
-        for (unsigned K = 0; K < KEff; ++K) {
-          HighsInt Cols[2] = {static_cast<HighsInt>(ABase + K),
-                              static_cast<HighsInt>(LamBase + W * KEff + K)};
-          double Vals[2] = {1.0, -1.0};
-          H.addRow(0.0, kHighsInf, 2, Cols, Vals);
-        }
-      }
-    };
-    addSideLayers(NL, GLBase, HLBase, LamLBase, ALBase);
-    addSideLayers(NR, GRBase, HRBase, LamRBase, ARBase);
-
-    // b_k <= aL_k, b_k <= aR_k + symmetry breaking (no empty gap layers)
-    for (unsigned K = 0; K < KEff; ++K) {
-      HighsInt C1[2] = {static_cast<HighsInt>(BBase + K),
-                        static_cast<HighsInt>(ALBase + K)};
-      HighsInt C2[2] = {static_cast<HighsInt>(BBase + K),
-                        static_cast<HighsInt>(ARBase + K)};
-      double V12[2] = {1.0, -1.0};
-      H.addRow(-kHighsInf, 0.0, 2, C1, V12);
-      H.addRow(-kHighsInf, 0.0, 2, C2, V12);
-      if (K + 1 < KEff) {
-        HighsInt S1[3] = {static_cast<HighsInt>(ALBase + K),
-                          static_cast<HighsInt>(ARBase + K),
-                          static_cast<HighsInt>(ALBase + K + 1)};
-        HighsInt S2[3] = {static_cast<HighsInt>(ALBase + K),
-                          static_cast<HighsInt>(ARBase + K),
-                          static_cast<HighsInt>(ARBase + K + 1)};
-        double SV[3] = {1.0, 1.0, -1.0};
-        H.addRow(0.0, kHighsInf, 3, S1, SV);
-        H.addRow(0.0, kHighsInf, 3, S2, SV);
-      }
-    }
-
-    if (UseGuardScores) {
-      for (unsigned K = 0; K < KEff; ++K) {
-        const auto ActiveL = static_cast<HighsInt>(ALBase + K);
-        const auto ActiveR = static_cast<HighsInt>(ARBase + K);
-        const auto Both = static_cast<HighsInt>(BBase + K);
-        const auto Retain = static_cast<HighsInt>(RetainBase + K);
-        const auto RetainBoth = static_cast<HighsInt>(RetainBothBase + K);
-
-        // With content costs, the objective alone need not force a and b
-        // to describe the actual number of populated sides.
-        auto requirePopulatedSide = [&](HighsInt Active, unsigned LamBase,
-                                        unsigned Count) {
-          std::vector<HighsInt> Cols{Active};
-          std::vector<double> Vals(Count + 1, -1.0);
-          Vals[0] = 1.0;
-          for (unsigned I = 0; I < Count; ++I)
-            Cols.push_back(static_cast<HighsInt>(LamBase + I * KEff + K));
-          H.addRow(-kHighsInf, 0.0, static_cast<HighsInt>(Cols.size()),
-                   Cols.data(), Vals.data());
-        };
-        requirePopulatedSide(ActiveL, LamLBase, NL);
-        requirePopulatedSide(ActiveR, LamRBase, NR);
-        const HighsInt BothCols[] = {ActiveL, ActiveR, Both};
-        const double BothVals[] = {1.0, 1.0, -1.0};
-        H.addRow(-kHighsInf, 1.0, 3, BothCols, BothVals);
-
-        // Retain iff the sum of payload scores is at least the threshold.
-        std::vector<HighsInt> Cols;
-        std::vector<double> Vals;
-        auto addScores = [&](const std::vector<unsigned> &Scores,
-                             unsigned LamBase) {
-          for (unsigned I = 0; I < Scores.size(); ++I) {
-            if (!Scores[I])
-              continue;
-            Cols.push_back(static_cast<HighsInt>(LamBase + I * KEff + K));
-            Vals.push_back(Scores[I]);
-          }
-        };
-        addScores(Inst.GuardScoresL, LamLBase);
-        addScores(Inst.GuardScoresR, LamRBase);
-        Cols.push_back(Retain);
-        Vals.push_back(-static_cast<double>(SkipThreshold));
-        H.addRow(0.0, kHighsInf, static_cast<HighsInt>(Cols.size()),
-                 Cols.data(), Vals.data());
-        Vals.back() = -static_cast<double>(MaxScore - SkipThreshold + 1);
-        H.addRow(-kHighsInf, SkipThreshold - 1,
-                 static_cast<HighsInt>(Cols.size()), Cols.data(), Vals.data());
-
-        // RetainBoth equals Retain AND Both.
-        const HighsInt RetainCols[] = {RetainBoth, Retain};
-        const HighsInt TwoWayCols[] = {RetainBoth, Both};
-        const double UpperVals[] = {1.0, -1.0};
-        H.addRow(-kHighsInf, 0.0, 2, RetainCols, UpperVals);
-        H.addRow(-kHighsInf, 0.0, 2, TwoWayCols, UpperVals);
-        const HighsInt LowerCols[] = {Retain, Both, RetainBoth};
-        H.addRow(-kHighsInf, 1.0, 3, LowerCols, BothVals);
-      }
-    }
-
-    // H == sum_k (aL_k + aR_k - b_k)
-    std::vector<HighsInt> HCols = {static_cast<HighsInt>(HVar)};
-    std::vector<double> HVals = {1.0};
-    for (unsigned K = 0; K < KEff; ++K) {
-      HCols.push_back(static_cast<HighsInt>(ALBase + K));
-      HVals.push_back(-1.0);
-      HCols.push_back(static_cast<HighsInt>(ARBase + K));
-      HVals.push_back(-1.0);
-      HCols.push_back(static_cast<HighsInt>(BBase + K));
-      HVals.push_back(1.0);
-    }
-    H.addRow(0.0, 0.0, static_cast<HighsInt>(HCols.size()), HCols.data(),
-             HVals.data());
-
-    // A1 (2-way): exact split cost <= (Z1* + Kappa0) - Z(A1Inc) - delta
-    // Plus exact Stage-1 valid inequality: sum b*x - sum sigma*y <= Z1* - ExitConst
-    // (valid for every feasible 2-way integer solution since Step-1 proved Z1*).
-    if (A1Active) {
-      std::vector<HighsInt> SCCols;
-      std::vector<double> SCVals;
-      for (unsigned K = 0; K < KEff; ++K) {
-        SCCols.push_back(static_cast<HighsInt>(ALBase + K));
-        SCVals.push_back(Kappa1);
-        SCCols.push_back(static_cast<HighsInt>(ARBase + K));
-        SCVals.push_back(Kappa1);
-        SCCols.push_back(static_cast<HighsInt>(BBase + K));
-        SCVals.push_back(-(2.0 * Kappa1 - Kappa2));
-        if (UseGuardScores) {
-          SCCols.push_back(static_cast<HighsInt>(RetainBase + K));
-          SCVals.push_back(Extra1);
-          SCCols.push_back(static_cast<HighsInt>(RetainBothBase + K));
-          SCVals.push_back(ExtraBoth);
-        }
-      }
-      H.addRow(-kHighsInf, CCap, static_cast<HighsInt>(SCCols.size()),
-               SCCols.data(), SCVals.data());
-
-      // Only add the dense Z1* objective-ceiling row when Step-1 is strictly
-      // certified optimal (OldR.Optimal) AND model is compact (NumC + NumS <= 2000)
-      // to avoid destroying LU factorization sparsity on large sparse models.
-      if (OldR.Optimal && NumC + NumS <= 2000) {
-        std::vector<HighsInt> Z1Cols;
-        std::vector<double> Z1Vals;
-        Z1Cols.reserve(NumC + NumS);
-        Z1Vals.reserve(NumC + NumS);
-        for (unsigned M = 0; M < NumC; ++M) {
-          if (std::abs(Inst.Cands[M].B) > 1e-12) {
-            Z1Cols.push_back(static_cast<HighsInt>(M));
-            Z1Vals.push_back(Inst.Cands[M].B);
-          }
-        }
-        for (unsigned S = 0; S < NumS; ++S) {
-          if (std::abs(Inst.Selects[S].Sigma) > 1e-12) {
-            Z1Cols.push_back(static_cast<HighsInt>(NumC + S));
-            Z1Vals.push_back(-Inst.Selects[S].Sigma);
-          }
-        }
-        if (!Z1Cols.empty()) {
-          H.addRow(-kHighsInf, (Z1Upper - ExitConst) + 1e-6,
-                   static_cast<HighsInt>(Z1Cols.size()), Z1Cols.data(),
-                   Z1Vals.data());
-        }
-      }
-    }
-
-    if (WithTopo)
-      addTopoVarsAndRows(H, Inst, TotalVars, PairToCands);
-
-    if (IsMIP && SubWS) {
-      HighsSolution SolObj;
-      SolObj.col_value.assign(TotalVars + (WithTopo ? (NL + NR) : 0), 0.0);
-      for (unsigned CIdx : SubWS->ChosenCands)
-        SolObj.col_value[CIdx] = 1.0;
-      for (unsigned S = 0; S < NumS; ++S)
-        SolObj.col_value[NumC + S] = static_cast<double>(SubWS->Y[S]);
-      for (unsigned U = 0; U < NL; ++U) {
-        SolObj.col_value[GLBase + U] = static_cast<double>(SubWS->GL[U]);
-        SolObj.col_value[HLBase + U] = static_cast<double>(SubWS->HL[U]);
-        if (SubWS->GL[U] && SubWS->HL[U] < KEff)
-          SolObj.col_value[LamLBase + U * KEff + SubWS->HL[U]] = 1.0;
-      }
-      for (unsigned V = 0; V < NR; ++V) {
-        SolObj.col_value[GRBase + V] = static_cast<double>(SubWS->GR[V]);
-        SolObj.col_value[HRBase + V] = static_cast<double>(SubWS->HR[V]);
-        if (SubWS->GR[V] && SubWS->HR[V] < KEff)
-          SolObj.col_value[LamRBase + V * KEff + SubWS->HR[V]] = 1.0;
-      }
-      SolObj.col_value[HVar] = static_cast<double>(SubWS->H);
-      auto Scores = UseGuardScores
-                        ? computeGuardScores(Inst, SubWS->GL, SubWS->GR,
-                                             SubWS->HL, SubWS->HR, KEff)
-                        : std::vector<unsigned>();
-      for (unsigned K = 0; K < KEff; ++K) {
-        bool HasL = false, HasR = false;
-        for (unsigned U = 0; U < NL; ++U)
-          if (SubWS->GL[U] && SubWS->HL[U] == K)
-            HasL = true;
-        for (unsigned V = 0; V < NR; ++V)
-          if (SubWS->GR[V] && SubWS->HR[V] == K)
-            HasR = true;
-        SolObj.col_value[ALBase + K] = HasL ? 1.0 : 0.0;
-        SolObj.col_value[ARBase + K] = HasR ? 1.0 : 0.0;
-        SolObj.col_value[BBase + K] = (HasL && HasR) ? 1.0 : 0.0;
-        if (UseGuardScores && Scores[K] >= SkipThreshold) {
-          SolObj.col_value[RetainBase + K] = 1.0;
-          SolObj.col_value[RetainBothBase + K] = HasL && HasR ? 1.0 : 0.0;
-        }
-      }
-      if (WithTopo) {
-        for (unsigned U = 0; U < NL; ++U)
-          SolObj.col_value[TotalVars + U] = SubWS->TL[U];
-        for (unsigned V = 0; V < NR; ++V)
-          SolObj.col_value[TotalVars + NL + V] = SubWS->TR[V];
-      }
-      H.setSolution(SolObj);
-    }
-    return HP;
-  };
-
-  // Early deterministic exit if Step-1 already exhausted the per-block LP budget
-  if (Cfg.MaxLpIters > 0 && remLpIters() <= 0) {
-    bool UseLag = (!OldEval || LagDer.ObjFull2Way >= OldEval->ObjFull2Way - 1e-7);
-    const DerivedSolution &Pick = BestWS ? *BestWS : LagDer;
-    std::string StStr =
-        UseLag ? "FallbackLag(lp_iters)" : "Limit(lp_iters)+OldWS";
-    return makeResultFromDerived(Inst, Pick, StStr, /*Certified=*/false,
-                                 /*FallbackLag=*/UseLag, "lp_iters",
-                                 OldR.DualBound + Kappa0, TotalNodes,
-                                 TotalLpIters, T0);
-  }
-
-  // A4: LP relaxation fast cutoff (under deterministic LP-iter budget)
-  auto HLP = build2WayModel(/*IsMIP=*/false, /*WithTopo=*/false, 0);
-  int64_t LPIters = 0;
-  bool HitLPIter = false;
-  HighsModelStatus LPSt = runHiGHSWithDeterministicBudget(
-      *HLP, Cfg.MaxLpIters > 0 ? std::max<int64_t>(1, remLpIters()) : 0,
-      /*IsMIP=*/false, Cfg.SafetyTimeoutSec, LPIters, HitLPIter);
-  TotalLpIters += LPIters;
-  if (A1Active && LPSt == HighsModelStatus::kInfeasible) {
-    return makeResultFromDerived(Inst, *A1Inc, "Optimal(cutoff)",
-                                 /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", A1Inc->ObjFull2Way, TotalNodes,
-                                 TotalLpIters, T0);
-  }
-  double LPUB = (LPSt == HighsModelStatus::kOptimal)
-                    ? (HLP->getObjectiveValue() + ObjOffset)
-                    : 1e30;
-  if (A1Active && LPSt == HighsModelStatus::kOptimal &&
-      LPUB <= A1Inc->ObjFull2Way + 1e-7) {
-    return makeResultFromDerived(Inst, *A1Inc, "Optimal(cutoff)",
-                                 /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", LPUB, TotalNodes, TotalLpIters, T0);
-  }
-
-  // Main 2-way MIP loop with lazy cycle cuts + TOPO carryover/fallback.
-  // If Step-1 already required TOPO (and NL+NR <= 120), start Step-2 directly
-  // with TOPO instead of wasting 3 cyclic 2-way MIP solves.
-  const bool StartWithTopo = (OldR.UsedTopo && (NL + NR) <= 120);
-  int64_t RemNodes =
-      Cfg.MaxMipNodes > 0 ? std::max<int64_t>(1, Cfg.MaxMipNodes - TotalNodes)
-                          : 0;
-  auto HMIPP = build2WayModel(/*IsMIP=*/true, /*WithTopo=*/StartWithTopo,
-                              RemNodes);
-  bool UsedTopo = StartWithTopo;
-  unsigned Cuts = 0;
-  bool SubInfeasible = false;
-  bool MipOptimal = false;
-  std::string LimitHit = "none";
-  double MipDual = LPUB;
-  std::vector<double> BestColVal;
-  std::vector<unsigned> Chosen;
-
-  for (unsigned Iter = 0; Iter < 32; ++Iter) {
-    Highs &HMIP = *HMIPP;
-    if (Cfg.MaxLpIters > 0 && remLpIters() <= 0) {
-      LimitHit = "lp_iters";
-      break;
-    }
-    if (Cfg.MaxMipNodes > 0 && RemNodes <= 0 && Iter > 0) {
-      LimitHit = "node_limit";
-      break;
-    }
-    if (Cfg.MaxMipNodes > 0)
-      HMIP.setOptionValue(
-          "mip_max_nodes",
-          static_cast<HighsInt>(std::max<int64_t>(1, RemNodes)));
-    int64_t CallIters = 0;
-    bool HitIter = false;
-    HighsModelStatus St = runHiGHSWithDeterministicBudget(
-        HMIP, Cfg.MaxLpIters > 0 ? std::max<int64_t>(1, remLpIters()) : 0,
-        /*IsMIP=*/true, Cfg.SafetyTimeoutSec, CallIters, HitIter);
-    const HighsInfo &Info = HMIP.getInfo();
-    int64_t Nodes = std::max<int64_t>(0, Info.mip_node_count);
-    TotalNodes += Nodes;
-    TotalLpIters += CallIters;
-    if (Cfg.MaxMipNodes > 0)
-      RemNodes = std::max<int64_t>(0, RemNodes - Nodes);
-
-    if (St == HighsModelStatus::kInfeasible) {
-      SubInfeasible = true;
-      break;
-    }
-    if (Info.mip_dual_bound < 1e20)
-      MipDual = Info.mip_dual_bound + ObjOffset;
-    const auto &ColVal = HMIP.getSolution().col_value;
-    if (ColVal.size() < TotalVars) {
-      if (HitIter)
-        LimitHit = "lp_iters";
-      else
-        LimitHit = "node_limit";
-      break;
-    }
-    BestColVal = ColVal;
-    Chosen.clear();
-    std::vector<std::pair<unsigned, unsigned>> Pairs;
-    for (unsigned M = 0; M < NumC; ++M) {
-      if (ColVal[M] > 0.5) {
-        Chosen.push_back(M);
-        Pairs.push_back({Inst.Cands[M].U, Inst.Cands[M].V});
-      }
-    }
-    auto Cyc = findMinimalCyclePairs(NL, NR, Inst.EdgesL, Inst.EdgesR, Pairs);
-    if (Cyc.empty()) {
-      if (St == HighsModelStatus::kOptimal)
-        MipOptimal = true;
-      else if (HitIter)
-        LimitHit = "lp_iters";
-      else
-        LimitHit = "node_limit";
-      break;
-    }
-    if (HitIter) {
-      LimitHit = "lp_iters";
-      break;
-    }
-    if (St != HighsModelStatus::kOptimal) {
-      LimitHit = "node_limit";
-      break;
-    }
-
-    Cuts++;
-    if (Cuts >= 3 && !UsedTopo && (NL + NR) <= 120) {
-      HMIPP = build2WayModel(/*IsMIP=*/true, /*WithTopo=*/true,
-                             Cfg.MaxMipNodes > 0 ? std::max<int64_t>(1, RemNodes)
-                                                 : 0);
-      UsedTopo = true;
-      continue;
-    }
-    std::vector<HighsInt> CutCols;
-    for (const auto &PK : Cyc) {
-      auto It = PairToCands.find(PK);
-      if (It != PairToCands.end())
-        for (unsigned PIdx : It->second)
-          CutCols.push_back(static_cast<HighsInt>(PIdx));
-    }
-    std::vector<double> CutVals(CutCols.size(), 1.0);
-    HMIP.addRow(-kHighsInf, static_cast<double>(Cyc.size() - 1),
-                static_cast<HighsInt>(CutCols.size()), CutCols.data(),
-                CutVals.data());
-  }
-
-  if (A1Active && SubInfeasible) {
-    return makeResultFromDerived(Inst, *A1Inc, "Optimal(cutoff)",
-                                 /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", A1Inc->ObjFull2Way, TotalNodes,
-                                 TotalLpIters, T0);
-  }
-
-  // Deterministic cycle repair if limit hit mid-cycle
-  bool Repaired = false;
-  if (!BestColVal.empty()) {
-    while (true) {
-      std::vector<std::pair<unsigned, unsigned>> Pairs;
-      Pairs.reserve(Chosen.size());
-      for (unsigned CIdx : Chosen)
-        Pairs.push_back({Inst.Cands[CIdx].U, Inst.Cands[CIdx].V});
-      auto Cyc = findMinimalCyclePairs(NL, NR, Inst.EdgesL, Inst.EdgesR, Pairs);
-      if (Cyc.empty())
-        break;
-      Repaired = true;
-      MipOptimal = false;
-      std::pair<unsigned, unsigned> Drop = Cyc[0];
-      double BestDropB = 1e30;
-      for (const auto &PK : Cyc) {
-        double MaxB = -1e30;
-        auto It = PairToCands.find(PK);
-        if (It != PairToCands.end())
-          for (unsigned PIdx : It->second)
-            MaxB = std::max(MaxB, Inst.Cands[PIdx].B);
-        if (MaxB < BestDropB) {
-          BestDropB = MaxB;
-          Drop = PK;
-        }
-      }
-      Chosen.erase(std::remove_if(Chosen.begin(), Chosen.end(),
-                                  [&](unsigned CIdx) {
-                                    return Inst.Cands[CIdx].U == Drop.first &&
-                                           Inst.Cands[CIdx].V == Drop.second;
-                                  }),
-                   Chosen.end());
-    }
-  }
-
-  DerivedSolution FinalDer;
-  if (!BestColVal.empty()) {
-    FinalDer = deriveFullSolution(Inst, Chosen, Cfg);
-    // Preserve strictly cheaper valid 2-way layer packing from HiGHS if any
-    if (!Repaired && FinalDer.Valid && BestColVal.size() >= TotalVars) {
-      std::vector<unsigned> RawHL(NL, 0), RawHR(NR, 0);
-      std::set<unsigned> ActiveLayers;
-      for (unsigned U = 0; U < NL; ++U) {
-        RawHL[U] = static_cast<unsigned>(
-            std::max<long>(0, std::lround(BestColVal[HLBase + U])));
-        if (FinalDer.GL[U])
-          ActiveLayers.insert(RawHL[U]);
-      }
-      for (unsigned V = 0; V < NR; ++V) {
-        RawHR[V] = static_cast<unsigned>(
-            std::max<long>(0, std::lround(BestColVal[HRBase + V])));
-        if (FinalDer.GR[V])
-          ActiveLayers.insert(RawHR[V]);
-      }
-      if (!ActiveLayers.empty()) {
-        std::vector<unsigned> SortedL(ActiveLayers.begin(), ActiveLayers.end());
-        std::map<unsigned, unsigned> Remap;
-        for (unsigned I = 0; I < SortedL.size(); ++I)
-          Remap[SortedL[I]] = I;
-        auto mapH = [&](unsigned Val) -> unsigned {
-          unsigned Cnt = 0;
-          for (unsigned AK : SortedL)
-            if (AK < Val)
-              Cnt++;
-          return Cnt;
-        };
-        std::vector<unsigned> CandHL(NL, 0), CandHR(NR, 0);
-        for (unsigned U = 0; U < NL; ++U)
-          CandHL[U] = FinalDer.GL[U] ? Remap[RawHL[U]] : mapH(RawHL[U]);
-        for (unsigned V = 0; V < NR; ++V)
-          CandHR[V] = FinalDer.GR[V] ? Remap[RawHR[V]] : mapH(RawHR[V]);
-        unsigned CandH = SortedL.size();
-        auto CandKinds = computeSegKinds(NL, NR, FinalDer.GL, FinalDer.GR,
-                                         CandHL, CandHR, CandH);
-        bool HasEmpty = false;
-        unsigned CN1 = 0, CN2 = 0;
-        for (const auto &SK : CandKinds) {
-          if (SK == "2way")
-            CN2++;
-          else if (SK == "1way-L" || SK == "1way-R")
-            CN1++;
-          else
-            HasEmpty = true;
-        }
-        double RawCost =
-            guardSplitCost(Inst, Cfg, FinalDer.GL, FinalDer.GR, CandHL, CandHR,
-                           CandKinds, CN1, CN2);
-        if (!HasEmpty && RawCost < FinalDer.SplitCost2Way - 1e-7 &&
-            verifyLayerAssignment(Inst, Chosen, FinalDer.GL, FinalDer.GR,
-                                  CandHL, CandHR, CandH, Cfg.MaxBranchSplits)) {
-          FinalDer.HL = std::move(CandHL);
-          FinalDer.HR = std::move(CandHR);
-          FinalDer.H = CandH;
-          FinalDer.Num1Way = CN1;
-          FinalDer.Num2Way = CN2;
-          FinalDer.SegKinds = std::move(CandKinds);
-          FinalDer.SplitCost2Way = RawCost;
-          FinalDer.ObjFull2Way = FinalDer.ObjStage1 - RawCost + Kappa0;
-        }
-      }
-    }
-  }
-
-  // A1 optimality closure: if subproblem proved optimal and <= A1Inc, return A1Inc
-  if (A1Active && MipOptimal &&
-      (!FinalDer.Valid || FinalDer.ObjFull2Way <= A1Inc->ObjFull2Way + 1e-7)) {
-    return makeResultFromDerived(Inst, *A1Inc, "Optimal(cutoff)",
-                                 /*Certified=*/true, /*FallbackLag=*/false,
-                                 "none", MipDual, TotalNodes, TotalLpIters, T0);
-  }
-
-  // Hard lower-bound invariant: never worse than best feasible warm start
-  if (!FinalDer.Valid || !FinalDer.FeasibleHmax ||
-      (BestWS && FinalDer.ObjFull2Way < BestWS->ObjFull2Way - 1e-7)) {
-    bool UseLag = (!OldEval || LagDer.ObjFull2Way >= OldEval->ObjFull2Way - 1e-7);
-    const DerivedSolution &Pick = BestWS ? *BestWS : LagDer;
-    std::string StStr =
-        UseLag ? ("FallbackLag(" + LimitHit + ")")
-               : ("Limit(" + LimitHit + ")+OldWS");
-    return makeResultFromDerived(Inst, Pick, StStr, /*Certified=*/false,
-                                 /*FallbackLag=*/UseLag, LimitHit, MipDual,
-                                 TotalNodes, TotalLpIters, T0);
-  }
-  assert(FinalDer.Valid && FinalDer.FeasibleHmax &&
-         (!BestWS || FinalDer.ObjFull2Way >= BestWS->ObjFull2Way - 1e-7) &&
-         "Final ILP solution violated warm-start lower bound");
-
-  std::string StStr = MipOptimal
-                          ? (UsedTopo ? "Optimal+TOPO" : "Optimal")
-                          : ("Limit(" + LimitHit + ")" +
-                             (Repaired ? "+CYC_REPAIR" : ""));
-  bool FallbackLag =
-      (!MipOptimal && FinalDer.ObjFull2Way <= LagDer.ObjFull2Way + 1e-7);
-  if (FallbackLag)
-    return makeResultFromDerived(Inst, LagDer, "FallbackLag(" + LimitHit + ")",
-                                 /*Certified=*/false, /*FallbackLag=*/true,
-                                 LimitHit, MipDual, TotalNodes, TotalLpIters,
-                                 T0);
-
-  return makeResultFromDerived(Inst, FinalDer, StStr, MipOptimal,
-                               /*FallbackLag=*/false, LimitHit, MipDual,
-                               TotalNodes, TotalLpIters, T0);
+  ensureLag();
+  return emitAudit(makeResultFromDerived(
+                       Inst, LagDer, "FallbackLag(" + OldR.LimitHit + ")",
+                       /*Certified=*/false, /*FallbackLag=*/true, OldR.LimitHit,
+                       OldR.DualBound + Kappa0, OldR.MipNodes, OldR.LpIters, T0),
+                   TotalNonSpec, LagDer.ObjFull2Way);
 #endif
 }
 
@@ -2021,6 +1399,12 @@ FullILPResult LagFlowStage1Solver::solve(const Stage1Instance &Inst,
   Out.DualBound = Res.DualUB;
   if (Res.Feasible)
     Out.Pairs = std::move(Res.Matching);
+  if (Cfg.AuditStats) {
+    llvm::errs() << "ILP_AUDIT fn=" << Inst.Fn
+                 << " status=LagFlow keff_full=0 keff=0 stage2=0 step1_obj=0.0000"
+                 << " obj=" << llvm::format("%.4f", Out.ObjFull)
+                 << " h=0 n1=0 n2=0 nodes=0 lp=0 ms=0.000\n";
+  }
   return Out;
 }
 

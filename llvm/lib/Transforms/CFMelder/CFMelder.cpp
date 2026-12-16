@@ -1,3 +1,5 @@
+#include "FullILPSolver.h"
+#include <chrono>
 //===- CFMelder.cpp - Greedy control-flow melding ---------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -58,6 +60,9 @@ static cl::opt<bool>
     cl::desc("Do not simplify the CFG after control-flow melding"));
 
 static cl::opt<bool>
+    ProfilePhases(
+        "darm-profile-phases", cl::init(false), cl::Hidden,
+        cl::desc("Print per-function phase timing breakdown")),
     AuditCascadeIters(
         "darm-audit-cascade", cl::init(false), cl::Hidden,
         cl::desc("Log fixed-point greedy iteration count, commits, and cache "
@@ -173,9 +178,21 @@ public:
     DenseMap<uint64_t, size_t> Blocks;
     DenseMap<uint64_t, size_t> JoinPhis;
   };
+  struct ExtDefSnap {
+    WeakVH Handle;
+    bool Divergent = false;
+    unsigned Opcode = 0;
+    unsigned SubclassData = 0;
+  };
+  struct OutUseSnap {
+    WeakVH Handle;
+    bool HasExternalUse = false;
+  };
   struct Entry {
     PairEvaluation Evaluation;
     SmallVector<uint64_t, 16> RegionIDs;
+    SmallVector<ExtDefSnap, 8> ExtDefs;
+    SmallVector<OutUseSnap, 8> OutUses;
     uint64_t JoinID = 0;
   };
   std::map<Key, Entry> Entries;
@@ -206,34 +223,76 @@ public:
     return Out;
   }
 
-  SmallVector<uint64_t, 16> regionIDs(Function &F, BasicBlock *Root,
-                                      BasicBlock *Join, DominatorTree &DT,
-                                      PostDominatorTree &PDT) {
-    SmallVector<const BasicBlock *, 16> Blocks;
-    SmallPtrSet<const BasicBlock *, 32> Seen;
-    auto add = [&](const BasicBlock *BB) {
-      if (Seen.insert(BB).second)
-        Blocks.push_back(BB);
-    };
-    for (BasicBlock &B : F)
+  void collectDeps(Function &F, BasicBlock *Root, BasicBlock *Join,
+                   DominatorTree &DT, PostDominatorTree &PDT,
+                   const GPUDivergenceAnalysis *DA,
+                   SmallVectorImpl<uint64_t> &OutRegionIDs,
+                   SmallVectorImpl<ExtDefSnap> &OutExtDefs,
+                   SmallVectorImpl<OutUseSnap> &OutUses) {
+    SmallVector<const BasicBlock *, 16> Interior;
+    SmallPtrSet<const BasicBlock *, 32> InteriorSet;
+    for (BasicBlock &B : F) {
       if (&B != Join && DT.dominates(Root, &B) &&
-          (&B == Root || (Join && PDT.dominates(Join, &B))))
-        add(&B);
-
-    // External definitions can change aliasing or operand costs in a region.
-    // Join's PHINodes are tracked separately via JoinPhis so unrelated
-    // predecessor changes on a shared exit/join block do not wipe the cache.
-    SmallVector<uint64_t, 16> Out;
-    for (size_t Index = 0; Index < Blocks.size(); ++Index) {
-      const BasicBlock *BB = Blocks[Index];
-      Out.push_back(idFor(BB));
-      for (const Instruction &I : *BB)
-        for (const Value *V : I.operands())
-          if (auto *Def = dyn_cast<Instruction>(V))
-            if (Def->getParent() != Join)
-              add(Def->getParent());
+          (&B == Root || (Join && PDT.dominates(Join, &B)))) {
+        Interior.push_back(&B);
+        InteriorSet.insert(&B);
+      }
     }
-    return Out;
+
+    SmallPtrSet<const BasicBlock *, 32> TrackedBBs;
+    auto trackBB = [&](const BasicBlock *BB) {
+      if (BB && TrackedBBs.insert(BB).second)
+        OutRegionIDs.push_back(idFor(BB));
+    };
+    SmallPtrSet<const Instruction *, 32> SeenExt;
+    SmallVector<const Instruction *, 16> PtrWork;
+    SmallPtrSet<const Instruction *, 32> SeenPtr;
+
+    for (const BasicBlock *BB : Interior) {
+      trackBB(BB);
+      for (const Instruction &I : *BB) {
+        bool HasExtU = false;
+        for (const User *U : I.users()) {
+          if (auto *UI = dyn_cast<Instruction>(U)) {
+            if (!InteriorSet.count(UI->getParent())) {
+              HasExtU = true;
+              break;
+            }
+          }
+        }
+        if (HasExtU)
+          OutUses.push_back(OutUseSnap{const_cast<Instruction *>(&I), true});
+        for (const Value *V : I.operands()) {
+          auto *Def = dyn_cast<Instruction>(V);
+          if (!Def || InteriorSet.count(Def->getParent()) ||
+              Def->getParent() == Join)
+            continue;
+          if (Def->getType()->isPointerTy()) {
+            if (SeenPtr.insert(Def).second)
+              PtrWork.push_back(Def);
+          } else if (SeenExt.insert(Def).second) {
+            OutExtDefs.push_back(
+                ExtDefSnap{const_cast<Instruction *>(Def),
+                           DA && DA->isDivergent(*Def), Def->getOpcode(),
+                           Def->getRawSubclassOptionalData()});
+          }
+        }
+      }
+    }
+    // Trace pointer provenance chains only (for AliasAnalysis soundness),
+    // never walking transitively through unrelated scalar arithmetic blocks.
+    while (!PtrWork.empty()) {
+      const Instruction *PI = PtrWork.pop_back_val();
+      trackBB(PI->getParent());
+      for (const Value *V : PI->operands()) {
+        if (auto *Def = dyn_cast<Instruction>(V)) {
+          if (Def->getType()->isPointerTy() && Def->getParent() != Join &&
+              !InteriorSet.count(Def->getParent()) &&
+              SeenPtr.insert(Def).second)
+            PtrWork.push_back(Def);
+        }
+      }
+    }
   }
 
   uint64_t joinID(BasicBlock *Join) { return Join ? idFor(Join) : 0; }
@@ -335,7 +394,25 @@ public:
       bool StaleJoin = It->second.JoinID != 0 &&
                        (AffectedJoins.count(It->second.JoinID) ||
                         !After.JoinPhis.count(It->second.JoinID));
-      if (StaleJoin ||
+      bool StaleExt = llvm::any_of(It->second.ExtDefs, [&](const ExtDefSnap &S) {
+        if (!S.Handle)
+          return true;
+        auto *I = dyn_cast<Instruction>(S.Handle);
+        if (!I || !I->getParent())
+          return true;
+        return (DA && DA->isDivergent(*I)) != S.Divergent ||
+               I->getOpcode() != S.Opcode ||
+               I->getRawSubclassOptionalData() != S.SubclassData;
+      });
+      bool StaleOut = llvm::any_of(It->second.OutUses, [&](const OutUseSnap &S) {
+        if (!S.Handle)
+          return true;
+        auto *I = dyn_cast<Instruction>(S.Handle);
+        if (!I || !I->getParent())
+          return true;
+        return I->use_empty() == S.HasExternalUse;
+      });
+      if (StaleJoin || StaleExt || StaleOut ||
           llvm::any_of(It->second.RegionIDs, [&](uint64_t ID) {
             return Affected.count(ID) || !After.Blocks.count(ID);
           }))
@@ -437,18 +514,26 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
       return false;
     BasicBlock *Gate = C.SubtreeBranch ? C.SubtreeBranch
                                       : DP.reusableBranch(C.Left, C.Right);
+    darm_stage1::gDARMProf.EvalCalls++;
     TemporaryDispatchPair Prepared(DT, PDT, LI, &State);
+    const auto PrepT0 = std::chrono::steady_clock::now();
     if (!Gate) {
-      if (!Prepared.prepare(DP, C.Left, C.Right, Divergent))
+      darm_stage1::gDARMProf.PrepareCalls++;
+      if (!Prepared.prepare(DP, C.Left, C.Right, Divergent)) {
+        darm_stage1::gDARMProf.PrepareMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - PrepT0).count();
         return false;
+      }
       Gate = Prepared.getGate();
     }
+    darm_stage1::gDARMProf.PrepareMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - PrepT0).count();
     bool Feasible = false;
     double MeldGain = 0.0, OuterCredit = 0.0;
     unsigned BestMatchIdx = 0;
     {
+      const auto RAT0 = std::chrono::steady_clock::now();
       RegionAnalyzer RA(Gate, DT, PDT);
       RA.computeRegionMatch();
+      darm_stage1::gDARMProf.RegAnalyzerMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - RAT0).count();
       if (RA.hasAnyProfitableMatch()) {
         RegionMelder RM(RA, GPUDA.get(), AA, &LI, &State);
         if (Prepared.getGate())
@@ -456,7 +541,10 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
         unsigned NumMatches = RA.regionMatchSize();
         for (unsigned Idx = 0; Idx < NumMatches; ++Idx) {
           double CandGain = 0.0, CandOuter = 0.0;
-          if (!RM.evaluateMergeGain(Idx, CandGain, &CandOuter))
+          const auto RMT0 = std::chrono::steady_clock::now();
+          bool OkM = RM.evaluateMergeGain(Idx, CandGain, &CandOuter);
+          darm_stage1::gDARMProf.EvalB2BMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - RMT0).count();
+          if (!OkM)
             continue;
           if (!Feasible || CandGain > MeldGain + 1e-9) {
             Feasible = true;
@@ -477,7 +565,9 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
         OutGain = composeGain(MeldGain, OuterCredit, Cost);
       }
     }
+    const auto RbT0 = std::chrono::steady_clock::now();
     Prepared.rollback();
+    darm_stage1::gDARMProf.PrepareMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - RbT0).count();
     return Feasible;
   };
 
@@ -492,12 +582,62 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     Optional<BestPair> Best;
     std::set<Key> SeenSubtreePairs;
     ReversePostOrderTraversal<Function *> RPO(&F);
+    // Part B3: Deterministic parallel Stage-1 prefetch for uncached read-only diamonds
+    if (!GreedyNoCache && getParallelJobs() > 1) {
+      std::vector<Stage1BatchJob> BatchJobs;
+      std::set<Key> SeenPrefetch;
+      for (BasicBlock *BB : RPO) {
+        DispatchPoint DP;
+        if (!DispatchPoint::recognizeAt(BB, DT, PDT, DP))
+          continue;
+        SmallVector<DispatchPoint::Candidate, 16> Candidates;
+        DP.candidates(Candidates);
+        for (const auto &C : Candidates) {
+          Key K = Cache.keyFor(DP, C, PDT);
+          if (FailedCommits.count(K) || Cache.Entries.count(K) ||
+              !SeenPrefetch.insert(K).second)
+            continue;
+          if (SkipUniformBranchInDDG && !isDivergent(DP, C))
+            continue;
+          BasicBlock *Gate = C.SubtreeBranch ? C.SubtreeBranch
+                                             : DP.reusableBranch(C.Left, C.Right);
+          BasicBlock *L = nullptr, *R = nullptr, *Join = nullptr;
+          bool AllowUnprof = (Gate == nullptr);
+          if (Gate) {
+            auto *BI = dyn_cast<BranchInst>(Gate->getTerminator());
+            if (!BI || !BI->isConditional())
+              continue;
+            L = BI->getSuccessor(0);
+            R = BI->getSuccessor(1);
+            auto *Node = PDT.getNode(Gate);
+            Join = (Node && Node->getIDom()) ? Node->getIDom()->getBlock() : nullptr;
+          } else if (C.Left < DP.Arms.size() && C.Right < DP.Arms.size()) {
+            L = DP.Arms[C.Left].Entry;
+            R = DP.Arms[C.Right].Entry;
+            Join = DP.Join;
+          }
+          if (L && R && Join && L != Join && R != Join &&
+              L->getSingleSuccessor() == Join && R->getSingleSuccessor() == Join) {
+            Stage1BatchJob Job;
+            if (collectB2BStage1Job(L, R, Gate, Join, GPUDA.get(), AA, &LI,
+                                    &PassState, Job, AllowUnprof))
+              BatchJobs.push_back(std::move(Job));
+          }
+        }
+      }
+      if (BatchJobs.size() >= 2)
+        prefetchB2BStage1Jobs(BatchJobs, &PassState);
+    }
     for (BasicBlock *BB : RPO) {
+      const auto RecT0 = std::chrono::steady_clock::now();
       DispatchPoint DP;
-      if (!DispatchPoint::recognizeAt(BB, DT, PDT, DP))
-        continue;
+      bool RecOk = DispatchPoint::recognizeAt(BB, DT, PDT, DP);
       SmallVector<DispatchPoint::Candidate, 16> Candidates;
-      DP.candidates(Candidates);
+      if (RecOk)
+        DP.candidates(Candidates);
+      darm_stage1::gDARMProf.RecognizeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - RecT0).count();
+      if (!RecOk)
+        continue;
       for (const auto &C : Candidates) {
         Key K = Cache.keyFor(DP, C, PDT);
         if (FailedCommits.count(K) ||
@@ -512,10 +652,12 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
           Local.Feasible = evaluate(DP, C, PassState, Local);
           if (!GreedyNoCache) {
             auto Scope = candidateRegion(DP, C, PDT);
-            auto Region = Cache.regionIDs(F, Scope.first, Scope.second, DT, PDT);
-            uint64_t JID = Cache.joinID(Scope.second);
-            E = &Cache.Entries
-                     .emplace(K, GreedyPairCache::Entry{Local, Region, JID})
+            GreedyPairCache::Entry NewEntry;
+            NewEntry.Evaluation = Local;
+            NewEntry.JoinID = Cache.joinID(Scope.second);
+            Cache.collectDeps(F, Scope.first, Scope.second, DT, PDT, GPUDA.get(),
+                              NewEntry.RegionIDs, NewEntry.ExtDefs, NewEntry.OutUses);
+            E = &Cache.Entries.emplace(K, std::move(NewEntry))
                      .first->second.Evaluation;
           }
         } else {
@@ -537,6 +679,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
           Best = BestPair{DP, C, K, *E};
       }
     }
+    PassState.PrefetchCache.clear();
     return Best;
   };
 
@@ -633,6 +776,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
 
     const DispatchPoint &DP = Best->DP;
     const auto &Expected = Best->Evaluation;
+    const auto SnapT0 = std::chrono::steady_clock::now();
     auto Before = GreedyNoCache ? GreedyPairCache::Snapshot()
                                 : Cache.capture(F, GPUDA.get());
     SmallVector<uint64_t, 16> Touched;
@@ -640,10 +784,14 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
       auto Scope = candidateRegion(DP, Best->Candidate, PDT);
       Touched = Cache.interiorIDs(F, Scope.first, Scope.second, DT, PDT);
     }
+    darm_stage1::gDARMProf.CacheSnapMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - SnapT0).count();
     StaticCost BeforeCost;
     if (AuditGain)
       BeforeCost = staticCost(F);
-    if (!commit(*Best)) {
+    const auto ComT0 = std::chrono::steady_clock::now();
+    bool ComOk = commit(*Best);
+    darm_stage1::gDARMProf.CommitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ComT0).count();
+    if (!ComOk) {
       FailedCommits.insert(Best->CacheKey);
       ++CommitFailures;
       continue;
@@ -651,6 +799,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     ++Commits;
     Changed = true;
     FailedCommits.clear();
+    const auto ReT0 = std::chrono::steady_clock::now();
     if (!NoSimplifyCFGAfterMelding)
       Utils::simplifyFunction(F, TTI);
     DT.recalculate(F);
@@ -659,6 +808,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     LI.analyze(DT);
     if (TTI.hasBranchDivergence())
       GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
+    darm_stage1::gDARMProf.RecomputeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ReT0).count();
     if (AuditGain) {
       StaticCost AfterCost = staticCost(F);
       double Actual = BeforeCost.total() - AfterCost.total();
@@ -674,8 +824,15 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
              << " delta_dispatch=" << BeforeCost.Dispatch - AfterCost.Dispatch
              << "\n";
     }
-    if (!GreedyNoCache)
+    if (!GreedyNoCache) {
+      const auto InvT0 = std::chrono::steady_clock::now();
+      size_t SzB = Cache.Entries.size();
       Cache.invalidate(F, GPUDA.get(), Before, Touched);
+      size_t SzA = Cache.Entries.size();
+      darm_stage1::gDARMProf.CacheErased += (SzB - SzA);
+      darm_stage1::gDARMProf.CacheKept += SzA;
+      darm_stage1::gDARMProf.CacheSnapMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - InvT0).count();
+    }
   }
   if (AuditCascadeIters || AuditGain)
     errs() << "AUDIT_CASCADE fn=" << F.getName()
@@ -688,6 +845,27 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
            << " overestimates=" << AuditOverestimates
            << " mean_error=" << (Commits ? AuditErrorSum / Commits : 0.0)
            << " max_abs_error=" << AuditErrorMax << "\n";
+  if (ProfilePhases) {
+    const auto &P = darm_stage1::gDARMProf;
+    errs() << "PHASE_PROF fn=" << F.getName()
+           << " commits=" << Commits
+           << " hits=" << CacheHits << " misses=" << CacheMisses
+           << " erased=" << P.CacheErased << " kept=" << P.CacheKept
+           << " eval_calls=" << P.EvalCalls << " prep_calls=" << P.PrepareCalls
+           << " s1_solves=" << P.Stage1SolveCalls << " s1_chits=" << P.Stage1CacheHits
+           << " | rec_ms=" << format("%.1f", P.RecognizeMs)
+           << " prep_ms=" << format("%.1f", P.PrepareMs)
+           << " ra_ms=" << format("%.1f", P.RegAnalyzerMs)
+           << " rm_eval_ms=" << format("%.1f", P.EvalB2BMs)
+           << " [inst_ms=" << format("%.1f", P.BuildInstMs)
+           << " s1_tot_ms=" << format("%.1f", P.Stage1CacheHitMs)
+           << " s1_solve_ms=" << format("%.1f", P.Stage1SolveMs)
+           << " s2_sched_ms=" << format("%.1f", P.Stage2SchedMs) << "]"
+           << " commit_ms=" << format("%.1f", P.CommitMs)
+           << " recomp_ms=" << format("%.1f", P.RecomputeMs)
+           << " cache_snap_ms=" << format("%.1f", P.CacheSnapMs) << "\n";
+    darm_stage1::gDARMProf.reset();
+  }
   return Changed;
 }
 

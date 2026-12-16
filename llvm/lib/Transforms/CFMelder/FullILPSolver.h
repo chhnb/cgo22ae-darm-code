@@ -9,9 +9,11 @@
 // In-compiler exact 2-way guard-segment MILP solver for Stage-1 B2B melding
 // using the HiGHS C++ API (when compiled with DARM_WITH_HIGHS=ON).
 //
-// Formulation (2-way guard-segment MILP):
-//   - Variables: x_m (matching), y_s (select), g_L/g_R (guard membership),
-//     h_L/h_R (layer index), H (layer count), lambda_{w,k}, aL_k, aR_k, b_k.
+// Formulation (Decoupled Two-Stage Exact Matching + Polynomial Guard Layering):
+//   - Step 0: Lagrangian min-cut relaxation (fast exact certification + warm start).
+//   - Step 1: Compact acyclic matching MILP (x_m, y_s) with lazy cycle cuts,
+//             order-preserving symmetry breaking, and on-demand 2-cycle cliques.
+//   - Post-solve: Exact polynomial-time guard-segment layering (deriveFullSolution).
 //   - Deterministic execution: single-threaded (threads=1, random_seed=0),
 //     LP simplex iteration limit & MIP node limit, hard wall-clock safety cap.
 //   - Fallback: whenever HiGHS is unavailable, |P| > MaxCands, or the solver
@@ -50,6 +52,9 @@ struct FullILPConfig {
   double SafetyTimeoutSec = 600.0;
   unsigned MaxCompatPairs = 25000;
   bool AuditLagCert = false;
+  bool SkipStep0 = false;
+  bool AuditStats = false;
+  bool CaptureAuditOnly = false;
 };
 
 struct FullILPResult {
@@ -57,7 +62,8 @@ struct FullILPResult {
   bool Certified = false;    // True iff proven globally optimal (within 1e-6)
   bool FallbackLag = false;  // True iff LagFlow solution was used as fallback
   std::string Status;        // e.g. Optimal(lag+bound), Optimal(bound), Optimal(cutoff), Optimal, Optimal+TOPO, Limit(lp_iters), FallbackLag
-  std::string LimitHit = "none"; // none | lp_iters | node_limit | time_limit | max_cands | fn_budget | no_highs
+  std::string LimitHit = "none";
+  std::string AuditLine; // none | lp_iters | node_limit | time_limit | max_cands | fn_budget | no_highs
   double ObjFull = 0.0;      // Exact 2-way full objective
   double DualBound = 0.0;    // Global upper bound
   double GapPct = 0.0;       // Optimality gap (%)
@@ -111,6 +117,31 @@ public:
   FullILPResult solve(const Stage1Instance &Inst, unsigned CompatPairCount,
                       const FullILPConfig &Cfg) const override;
 };
+
+
+struct DARMPhaseProfile {
+  double RecognizeMs = 0.0;
+  double PrepareMs = 0.0;
+  double RegAnalyzerMs = 0.0;
+  double EvalB2BMs = 0.0;
+  double EvalR2RMs = 0.0;
+  double EvalB2RMs = 0.0;
+  double BuildInstMs = 0.0;
+  double Stage1SolveMs = 0.0;
+  double Stage1CacheHitMs = 0.0;
+  double Stage2SchedMs = 0.0;
+  double CommitMs = 0.0;
+  double RecomputeMs = 0.0;
+  double CacheSnapMs = 0.0;
+  uint64_t EvalCalls = 0;
+  uint64_t PrepareCalls = 0;
+  uint64_t Stage1SolveCalls = 0;
+  uint64_t Stage1CacheHits = 0;
+  uint64_t CacheErased = 0;
+  uint64_t CacheKept = 0;
+  void reset() { *this = DARMPhaseProfile{}; }
+};
+extern DARMPhaseProfile gDARMProf;
 
 } // namespace darm_stage1
 

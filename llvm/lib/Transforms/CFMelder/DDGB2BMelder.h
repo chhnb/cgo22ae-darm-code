@@ -110,6 +110,7 @@ struct B2BPlan {
 struct DDGPassState {
   int64_t FnILPLpItersUsed = 0;
   std::map<std::string, darm_stage1::FullILPResult> ILPCache;
+  std::map<std::string, darm_stage1::FullILPResult> PrefetchCache;
   SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;
   void markFreshDivergentBlock(const BasicBlock *BB) {
     if (BB)
@@ -231,6 +232,30 @@ private:
   bool SilentDryRun = false;
   SmallPtrSet<const BasicBlock *, 16> FreshDivergentBBs;
 };
+
+
+/// Self-contained read-only Stage-1 solver job for deterministic parallel prefetch.
+struct Stage1BatchJob {
+  std::string CacheKey;
+  darm_stage1::Stage1Instance Inst;
+  unsigned CompatPairCount = 0;
+  darm_stage1::FullILPConfig Cfg;
+  bool UseILP = true;
+};
+
+/// Collect a read-only Stage-1 job for a single-BB canonical pair (no IR mutation).
+/// Returns false if already cached, empty, or trivial.
+bool collectB2BStage1Job(
+    BasicBlock *LeftBB, BasicBlock *RightBB, BasicBlock *DivergentBB,
+    BasicBlock *MergeBB, const GPUDivergenceAnalysis *DA, AAResults *AA,
+    const LoopInfo *LI, DDGPassState *PassState, Stage1BatchJob &OutJob,
+    bool AllowUnprofitablePlan = false);
+
+/// Solve a batch of unique uncached Stage-1 jobs in parallel (each HiGHS instance
+/// strictly threads=1) and commit results into PassState->ILPCache in deterministic order.
+unsigned getParallelJobs();
+void prefetchB2BStage1Jobs(std::vector<Stage1BatchJob> &Jobs,
+                           DDGPassState *PassState);
 
 } // namespace llvm
 
