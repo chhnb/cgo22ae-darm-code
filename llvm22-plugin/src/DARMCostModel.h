@@ -158,11 +158,13 @@ struct DARMCostTerms {
 /// throughput unit).
 enum class DARMCostMode { Cycles, Insts };
 enum class GlobalLoadTier { L2, L1, HBM };
+enum class TargetProfile { GFX906, GFX1100 };
 
 struct DARMCostModel {
   // --- Active mode & model occupancy ---
   DARMCostMode Mode = DARMCostMode::Cycles;
   GlobalLoadTier LoadTier = GlobalLoadTier::L2;
+  TargetProfile Profile = TargetProfile::GFX906;
   double ActiveOccupancy = 2.0; // Fixed gfx906 model occupancy waves/SIMD in [1.0, 8.5333]
 
   // --- Core per-operation / CFG-split cost constants ---
