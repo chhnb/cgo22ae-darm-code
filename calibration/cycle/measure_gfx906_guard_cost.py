@@ -17,7 +17,7 @@ import statistics
 import subprocess
 from pathlib import Path
 
-from measure_gfx906_cycles import GRID_FOR_OCC, LDS_FOR_OCC, gfx906_hw_occ
+from measure_amdgpu_cycles import GRID_FOR_OCC, LDS_FOR_OCC, gfx906_hw_occ
 
 CONTENTS = ("alu", "lds", "global")
 DISTRIBUTIONS = ("on", "off", "mixed")

@@ -38,6 +38,11 @@ cl::opt<std::string> OptGlobalLoadTier(
     cl::desc("Assumed cache tier for latency-exposed global/flat loads and "
              "atomics in cycle mode: 'l2' (default), 'l1', or 'hbm'"));
 
+cl::opt<std::string> OptTargetProfile(
+    "darm-target-profile", cl::init("gfx906"), cl::Hidden,
+    cl::desc("Hardware cycle calibration profile: 'gfx906' (Vega20, default) "
+             "or 'gfx1100' (RDNA3 / Radeon PRO W7900D)"));
+
 cl::opt<double> OptModelOccupancy(
     "darm-model-occupancy", cl::init(2.0), cl::Hidden,
     cl::desc("Fixed gfx906 model occupancy O (waves/SIMD in [1.0, 8.5333], "
@@ -98,6 +103,30 @@ constexpr double kLoadGHBM_64Cycles[kOccGridSize]   = {575.7, 292.6, 149.3, 99.4
 constexpr double kAtomicGL2_32Cycles[kOccGridSize]  = {298.6, 147.3, 75.5, 50.7, 39.0, 36.8};
 constexpr double kAtomicGL2_64Cycles[kOccGridSize]  = {317.0, 155.6, 79.5, 65.3, 63.6, 63.6};
 constexpr double kAtomicGHBM_32Cycles[kOccGridSize] = {558.9, 285.2, 147.1, 97.8, 74.0, 69.7};
+
+// Empirically calibrated RDNA 3 (gfx1100 / Radeon PRO W7900D, Wave64 on SIMD32)
+// cycle tables measured by measure_gfx1100_cycles.py across O in {1,2,4,6,8}.
+constexpr double kBr1DivCycles_1100[kOccGridSize] = {34.78, 14.09, 5.46, 2.28, 0.75, 0.75};
+constexpr double kBr2DivCycles_1100[kOccGridSize] = {39.73, 16.17, 4.58, 0.39, 0.39, 0.39};
+constexpr double kBr1RetainedCycles_1100[kOccGridSize] = {39.40, 17.36, 7.20, 3.38, 1.25, 1.25};
+constexpr double kBr2RetainedCycles_1100[kOccGridSize] = {50.51, 22.33, 10.36, 5.32, 3.27, 3.27};
+
+constexpr double kLoadLDS32Cycles_1100[kOccGridSize]     = {46.6, 23.8, 12.5, 8.4, 6.6, 6.6};
+constexpr double kLoadLDS64Cycles_1100[kOccGridSize]     = {47.3, 24.7, 13.1, 9.1, 8.0, 8.0};
+constexpr double kAtomicLDS32Cycles_1100[kOccGridSize]   = {46.6, 23.3, 12.9, 8.4, 6.9, 6.9};
+constexpr double kAtomicLDS64Cycles_1100[kOccGridSize]   = {47.8, 25.2, 13.4, 9.3, 8.3, 8.3};
+constexpr double kLoadScratch32Cycles_1100[kOccGridSize] = {26.0, 39.7, 29.2, 30.8, 30.2, 30.2};
+
+constexpr double kLoadGL1_32Cycles_1100[kOccGridSize]    = {94.9, 47.8, 27.1, 17.7, 14.4, 14.4};
+constexpr double kLoadGL1_64Cycles_1100[kOccGridSize]    = {93.8, 51.3, 26.9, 18.6, 14.6, 14.6};
+constexpr double kLoadGL2_32Cycles_1100[kOccGridSize]    = {252.4, 128.7, 71.5, 47.0, 36.3, 36.3};
+constexpr double kLoadGL2_64Cycles_1100[kOccGridSize]    = {254.9, 129.9, 70.8, 46.2, 36.6, 36.6};
+constexpr double kLoadGHBM_32Cycles_1100[kOccGridSize]   = {435.3, 223.2, 154.3, 108.4, 89.1, 89.1};
+constexpr double kLoadGHBM_64Cycles_1100[kOccGridSize]   = {438.0, 264.4, 178.4, 107.7, 88.3, 88.3};
+
+constexpr double kAtomicGL2_32Cycles_1100[kOccGridSize]  = {248.3, 130.2, 68.8, 47.2, 35.6, 35.6};
+constexpr double kAtomicGL2_64Cycles_1100[kOccGridSize]  = {259.5, 131.3, 71.8, 47.5, 36.7, 36.7};
+constexpr double kAtomicGHBM_32Cycles_1100[kOccGridSize] = {602.0, 262.4, 154.1, 108.1, 88.5, 88.5};
 
 } // namespace
 
@@ -203,14 +232,27 @@ DARMCostModel llvm::getDARMCostModel() {
   assert(M.ActiveOccupancy >= 1.0 && M.ActiveOccupancy <= kCap &&
          "ActiveOccupancy out of range");
 
+  M.Profile = (OptTargetProfile == "gfx1100") ? TargetProfile::GFX1100
+                                              : TargetProfile::GFX906;
+
   if (M.Mode == DARMCostMode::Cycles) {
-    M.CostSelectUnit = 4.0;
-    M.CostSplit1Way = interpOcc(M.ActiveOccupancy, kBr1DivCycles);
-    M.CostSplit2Way = interpOcc(M.ActiveOccupancy, kBr2DivCycles);
-    M.CostRetainedSplit1Way = interpOcc(M.ActiveOccupancy, kBr1RetainedCycles);
-    M.CostRetainedSplit2Way = interpOcc(M.ActiveOccupancy, kBr2RetainedCycles);
-    M.SafeRMWLoadPer32bWord = interpOcc(M.ActiveOccupancy, kLoadScratch32Cycles);
-    M.NonFoldableFlipXorCost = 4.0;
+    if (M.Profile == TargetProfile::GFX1100) {
+      M.CostSelectUnit = 1.47;
+      M.CostSplit1Way = interpOcc(M.ActiveOccupancy, kBr1DivCycles_1100);
+      M.CostSplit2Way = interpOcc(M.ActiveOccupancy, kBr2DivCycles_1100);
+      M.CostRetainedSplit1Way = interpOcc(M.ActiveOccupancy, kBr1RetainedCycles_1100);
+      M.CostRetainedSplit2Way = interpOcc(M.ActiveOccupancy, kBr2RetainedCycles_1100);
+      M.SafeRMWLoadPer32bWord = interpOcc(M.ActiveOccupancy, kLoadScratch32Cycles_1100);
+      M.NonFoldableFlipXorCost = 2.02;
+    } else {
+      M.CostSelectUnit = 4.0;
+      M.CostSplit1Way = interpOcc(M.ActiveOccupancy, kBr1DivCycles);
+      M.CostSplit2Way = interpOcc(M.ActiveOccupancy, kBr2DivCycles);
+      M.CostRetainedSplit1Way = interpOcc(M.ActiveOccupancy, kBr1RetainedCycles);
+      M.CostRetainedSplit2Way = interpOcc(M.ActiveOccupancy, kBr2RetainedCycles);
+      M.SafeRMWLoadPer32bWord = interpOcc(M.ActiveOccupancy, kLoadScratch32Cycles);
+      M.NonFoldableFlipXorCost = 4.0;
+    }
   } else {
     M.CostSelectUnit = 1.0;
     M.CostSplit1Way = 4.0;
@@ -282,7 +324,11 @@ double DARMCostModel::getSelectCost(const Value *A, const Value *B,
   Type *Ty = A->getType();
   SelectSigmaTable Tbl = SelectSigmaTable::forGFX906();
   if (Mode == DARMCostMode::Cycles) {
-    Tbl.I1VarVar = 13.8 / 4.0;
+    if (Profile == TargetProfile::GFX1100) {
+      Tbl.I1VarVar = 7.67 / 1.47;
+    } else {
+      Tbl.I1VarVar = 13.8 / 4.0;
+    }
   }
 
   if (Ty->isIntegerTy(1)) {
@@ -355,8 +401,13 @@ double DARMCostModel::getSafeRMWSelectCost(const Value *NewVal,
     return 0.0;
   Type *Ty = NewVal->getType();
   SelectSigmaTable Tbl = SelectSigmaTable::forGFX906();
-  if (Mode == DARMCostMode::Cycles)
-    Tbl.I1VarVar = 13.8 / 4.0;
+  if (Mode == DARMCostMode::Cycles) {
+    if (Profile == TargetProfile::GFX1100) {
+      Tbl.I1VarVar = 7.67 / 1.47;
+    } else {
+      Tbl.I1VarVar = 13.8 / 4.0;
+    }
+  }
   if (Ty->isIntegerTy(1)) {
     return (isa<Constant>(NewVal) ? Tbl.I1VarConst : Tbl.I1VarVar) *
            CostSelectUnit;
@@ -812,14 +863,336 @@ static double getGFX906CycleWeight(const Instruction *I, const DataLayout &DL,
   }
 }
 
+
+static double getGFX1100CycleWeight(const Instruction *I, const DataLayout &DL,
+                                    const DARMCostModel &CM) {
+  const double Occ = CM.ActiveOccupancy;
+  const GlobalLoadTier Tier = CM.LoadTier;
+
+  auto getGlobalLoadCycle = [&](int Slots) -> double {
+    if (Slots <= 1) {
+      if (Tier == GlobalLoadTier::L1)
+        return interpOcc(Occ, kLoadGL1_32Cycles_1100);
+      if (Tier == GlobalLoadTier::HBM)
+        return interpOcc(Occ, kLoadGHBM_32Cycles_1100);
+      return interpOcc(Occ, kLoadGL2_32Cycles_1100);
+    }
+    int Units64 = std::max(1, (Slots + 1) / 2);
+    double C64 = (Tier == GlobalLoadTier::L1)
+                     ? interpOcc(Occ, kLoadGL1_64Cycles_1100)
+                     : (Tier == GlobalLoadTier::HBM
+                            ? interpOcc(Occ, kLoadGHBM_64Cycles_1100)
+                            : interpOcc(Occ, kLoadGL2_64Cycles_1100));
+    return C64 * static_cast<double>(Units64);
+  };
+
+  auto getGlobalAtomicCycle = [&](bool Is64) -> double {
+    if (Tier == GlobalLoadTier::L1)
+      return Is64 ? interpOcc(Occ, kLoadGL1_64Cycles_1100)
+                  : interpOcc(Occ, kLoadGL1_32Cycles_1100);
+    if (Tier == GlobalLoadTier::HBM)
+      return Is64 ? interpOcc(Occ, kLoadGHBM_64Cycles_1100)
+                  : interpOcc(Occ, kAtomicGHBM_32Cycles_1100);
+    return Is64 ? interpOcc(Occ, kAtomicGL2_64Cycles_1100)
+                : interpOcc(Occ, kAtomicGL2_32Cycles_1100);
+  };
+
+  // 1. Load / Store
+  if (auto *LI = dyn_cast<LoadInst>(I)) {
+    unsigned AS = LI->getPointerAddressSpace();
+    int Slots = std::max(1, getTypeVGPRSlots(LI->getType(), DL));
+    if (AS == 5)
+      return interpOcc(Occ, kLoadScratch32Cycles_1100) * static_cast<double>(Slots);
+    if (AS == 3) {
+      if (Slots <= 1)
+        return interpOcc(Occ, kLoadLDS32Cycles_1100);
+      int Units64 = std::max(1, (Slots + 1) / 2);
+      return interpOcc(Occ, kLoadLDS64Cycles_1100) * static_cast<double>(Units64);
+    }
+    if (AS == 4) {
+      if (Slots <= 1)
+        return interpOcc(Occ, kLoadGL1_32Cycles_1100);
+      int Units64 = std::max(1, (Slots + 1) / 2);
+      return interpOcc(Occ, kLoadGL1_64Cycles_1100) * static_cast<double>(Units64);
+    }
+    return getGlobalLoadCycle(Slots);
+  }
+  if (auto *SI = dyn_cast<StoreInst>(I)) {
+    unsigned AS = SI->getPointerAddressSpace();
+    int Slots =
+        std::max(1, getTypeVGPRSlots(SI->getValueOperand()->getType(), DL));
+    if (AS == 5)
+      return 29.2 * static_cast<double>(Slots);
+    if (AS == 3) {
+      if (Slots <= 1)
+        return 8.1; // store_lds_32 @ O=4
+      int Units64 = std::max(1, (Slots + 1) / 2);
+      return 12.3 * static_cast<double>(Units64); // store_lds_64 @ O=4
+    }
+    if (Slots <= 1)
+      return 75.2; // store_global_32 @ O=4
+    int Units64 = std::max(1, (Slots + 1) / 2);
+    return 81.5 * static_cast<double>(Units64); // store_global_64 @ O=4
+  }
+
+  // 2. AtomicRMW / AtomicCmpXchg
+  if (auto *RMW = dyn_cast<AtomicRMWInst>(I)) {
+    unsigned AS = RMW->getPointerAddressSpace();
+    bool Is64 = RMW->getType()->getPrimitiveSizeInBits() > 32;
+    if (AS == 3)
+      return Is64 ? interpOcc(Occ, kAtomicLDS64Cycles_1100)
+                  : interpOcc(Occ, kAtomicLDS32Cycles_1100);
+    double BaseC = getGlobalAtomicCycle(Is64);
+    if (RMW->getSyncScopeID() == SyncScope::System) {
+      auto Op = RMW->getOperation();
+      if (Op == AtomicRMWInst::Max || Op == AtomicRMWInst::Min ||
+          Op == AtomicRMWInst::UMax || Op == AtomicRMWInst::UMin) {
+        return BaseC + (Is64 ? 30.0 : 22.0);
+      }
+    }
+    return BaseC;
+  }
+  if (auto *CX = dyn_cast<AtomicCmpXchgInst>(I)) {
+    unsigned AS = CX->getPointerAddressSpace();
+    bool Is64 = CX->getCompareOperand()->getType()->getPrimitiveSizeInBits() > 32;
+    if (AS == 3)
+      return Is64 ? interpOcc(Occ, kAtomicLDS64Cycles_1100)
+                  : interpOcc(Occ, kAtomicLDS32Cycles_1100);
+    return getGlobalAtomicCycle(Is64);
+  }
+
+  // 3. Select
+  if (auto *Sel = dyn_cast<SelectInst>(I))
+    return CM.getSelectCost(Sel->getTrueValue(), Sel->getFalseValue(), DL);
+
+  // 4. GEP
+  if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
+    unsigned AS = GEP->getPointerAddressSpace();
+    bool Is32BitAS = (AS == 3 || AS == 5);
+    if (GEP->hasAllConstantIndices()) {
+      if (isConstGepFoldedIntoMemUsers(GEP))
+        return 0.0;
+      return Is32BitAS ? 2.04 : 7.79;
+    }
+    if (Is32BitAS)
+      return 2.04;
+    if (AS == 4)
+      return 10.0;
+    return 7.79;
+  }
+
+  // 5. Calls / Intrinsics / OCML device math (W7900D gfx1100 C1 measurements)
+  if (auto *CI = dyn_cast<CallInst>(I)) {
+    Type *RetTy = CI->getType();
+    double NumElems = static_cast<double>(getNumVecElements(RetTy));
+    bool IsF64 = RetTy->getScalarType()->isDoubleTy();
+
+    if (auto *II = dyn_cast<IntrinsicInst>(CI)) {
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::fma:
+      case Intrinsic::fmuladd:
+        return (IsF64 ? 62.0 : 1.36) * NumElems;
+      case Intrinsic::fabs:
+        if (!II->use_empty() &&
+            llvm::all_of(II->users(), isAMDGPUFPModifierUser))
+          return 0.0;
+        return 2.04 * NumElems;
+      case Intrinsic::copysign:
+        return 4.08 * NumElems;
+      case Intrinsic::minnum:
+      case Intrinsic::maxnum:
+        return (II->hasNoNaNs() ? 1.36 : 2.52) * NumElems;
+      case Intrinsic::sqrt:
+        return (IsF64 ? 811.3 : 30.3) * NumElems;
+      case Intrinsic::exp2:
+        return (IsF64 ? 1121.2 : 14.0) * NumElems;
+      case Intrinsic::log2:
+        return (IsF64 ? 4430.1 : 14.6) * NumElems;
+      case Intrinsic::exp:
+        return (IsF64 ? 1121.2 : 24.0) * NumElems;
+      case Intrinsic::log:
+        return (IsF64 ? 4430.1 : 22.6) * NumElems;
+      case Intrinsic::sin:
+        return (IsF64 ? 2560.6 : 57.6) * NumElems;
+      case Intrinsic::cos:
+        return (IsF64 ? 2562.8 : 50.6) * NumElems;
+      case Intrinsic::powi:
+      case Intrinsic::pow:
+        return (IsF64 ? 5500.0 : 373.6) * NumElems;
+      default:
+        return 2.04;
+      }
+    }
+
+    if (const Function *Callee = CI->getCalledFunction()) {
+      StringRef Name = Callee->getName();
+      if (Name.startswith("__ocml_")) {
+        if (Name == "__ocml_sin_f32") return 57.6;
+        if (Name == "__ocml_sin_f64") return 2560.6;
+        if (Name == "__ocml_cos_f32") return 50.6;
+        if (Name == "__ocml_cos_f64") return 2562.8;
+        if (Name == "__ocml_exp_f32") return 24.0;
+        if (Name == "__ocml_exp_f64") return 1121.2;
+        if (Name == "__ocml_exp2_f32") return 14.0;
+        if (Name == "__ocml_exp2_f64") return 1121.2;
+        if (Name == "__ocml_log_f32") return 22.6;
+        if (Name == "__ocml_log_f64") return 4430.1;
+        if (Name == "__ocml_log2_f32") return 14.6;
+        if (Name == "__ocml_log2_f64") return 4430.1;
+        if (Name == "__ocml_sqrt_f32") return 30.3;
+        if (Name == "__ocml_sqrt_f64") return 811.3;
+        if (Name == "__ocml_pown_f32" || Name == "__ocml_pow_f32") return 373.6;
+        if (Name == "__ocml_pown_f64" || Name == "__ocml_pow_f64") return 5500.0;
+        if (Name == "__ocml_fmod_f32") return 193.4;
+        if (Name == "__ocml_fmod_f64") return 670.3;
+        if (Name == "__ocml_fma_f32") return 1.36;
+        if (Name == "__ocml_fma_f64") return 62.0;
+        if (Name == "__ocml_fabs_f32" || Name == "__ocml_fabs_f64") {
+          if (!CI->use_empty() &&
+              llvm::all_of(CI->users(), isAMDGPUFPModifierUser))
+            return 0.0;
+          return 2.04;
+        }
+        if (Name == "__ocml_copysign_f32" || Name == "__ocml_copysign_f64")
+          return 4.08;
+        if (Name == "__ocml_fmin_f32" || Name == "__ocml_fmin_f64" ||
+            Name == "__ocml_fmax_f32" || Name == "__ocml_fmax_f64")
+          return 2.52;
+      }
+    }
+    return 25.0;
+  }
+
+  Type *Ty = I->getType();
+  double NumElems = static_cast<double>(getNumVecElements(Ty));
+  Type *ScalarTy = Ty->getScalarType();
+  unsigned ElemBits =
+      ScalarTy->isIntegerTy() ? ScalarTy->getIntegerBitWidth() : 32;
+
+  switch (I->getOpcode()) {
+  // 6. Integer ALU & Div/Rem (W7900D gfx1100 C1)
+  case Instruction::Add:
+  case Instruction::Sub:
+  case Instruction::And:
+  case Instruction::Or:
+  case Instruction::Xor:
+    if (ElemBits <= 32)
+      return 2.04 * NumElems;
+    if (ElemBits <= 64)
+      return 7.79 * NumElems;
+    return static_cast<double>((ElemBits + 31) / 32) * 2.04 * NumElems;
+  case Instruction::Shl:
+  case Instruction::LShr:
+  case Instruction::AShr:
+    if (ElemBits <= 32)
+      return 2.04 * NumElems;
+    if (ElemBits <= 64)
+      return 4.33 * NumElems;
+    return static_cast<double>((ElemBits + 31) / 32) * 2.04 * NumElems;
+  case Instruction::Mul:
+    return (ElemBits <= 32 ? 7.92 : 26.26) * NumElems;
+  case Instruction::UDiv:
+    return (ElemBits > 32 ? 111.5 : 34.8) * NumElems;
+  case Instruction::SDiv:
+    return (ElemBits > 32 ? 99.3 : 49.2) * NumElems;
+  case Instruction::URem:
+    return (ElemBits > 32 ? 111.5 : 31.5) * NumElems;
+  case Instruction::SRem:
+    return (ElemBits > 32 ? 99.3 : 43.4) * NumElems;
+
+  // 7. Floating-Point ALU & Div/Rem (W7900D 1/32-rate FP64 = 62.0 vs FP32 = 1.32)
+  case Instruction::FAdd:
+  case Instruction::FSub:
+  case Instruction::FMul:
+    return (ScalarTy->isDoubleTy() ? 61.3 : 1.32) * NumElems;
+  case Instruction::FNeg:
+    if (!I->use_empty() && llvm::all_of(I->users(), isAMDGPUFPModifierUser))
+      return 0.0;
+    return 2.04 * NumElems;
+  case Instruction::FDiv:
+    if (ScalarTy->isHalfTy())
+      return 14.0 * NumElems;
+    if (ScalarTy->isDoubleTy())
+      return 738.4 * NumElems;
+    return 27.1 * NumElems;
+  case Instruction::FRem:
+    return (ScalarTy->isDoubleTy() ? 670.3 : 193.4) * NumElems;
+
+  // 8. Compare
+  case Instruction::ICmp:
+    return 7.0 * NumElems;
+  case Instruction::FCmp: {
+    Type *OpScalar = I->getOperand(0)->getType()->getScalarType();
+    return (OpScalar->isDoubleTy() ? 8.0 : 3.9) * NumElems;
+  }
+
+  // 9. Casts
+  case Instruction::ZExt:
+  case Instruction::SExt:
+    return 2.04 * NumElems;
+  case Instruction::Trunc:
+    return (ScalarTy->isIntegerTy(1) ? 4.08 : 0.0) * NumElems;
+  case Instruction::FPToSI:
+  case Instruction::FPToUI:
+    return (ElemBits <= 32 ? 2.02 : 367.3) * NumElems;
+  case Instruction::SIToFP:
+  case Instruction::UIToFP: {
+    Type *SrcScalar = I->getOperand(0)->getType()->getScalarType();
+    unsigned SrcBits =
+        SrcScalar->isIntegerTy() ? SrcScalar->getIntegerBitWidth() : 32;
+    if (SrcBits <= 32)
+      return 2.16 * NumElems;
+    return (ScalarTy->isDoubleTy() ? 245.6 : 120.0) * NumElems;
+  }
+  case Instruction::FPExt:
+  case Instruction::FPTrunc:
+    return 4.0 * NumElems;
+  case Instruction::BitCast:
+  case Instruction::PtrToInt:
+  case Instruction::IntToPtr:
+    return 0.0;
+  case Instruction::AddrSpaceCast: {
+    auto *SrcPT = dyn_cast<PointerType>(I->getOperand(0)->getType());
+    auto *DstPT = dyn_cast<PointerType>(I->getType());
+    if (SrcPT && DstPT) {
+      unsigned SrcAS = SrcPT->getAddressSpace();
+      unsigned DstAS = DstPT->getAddressSpace();
+      if ((SrcAS == 1 && DstAS == 0) || (SrcAS == 0 && DstAS == 1) ||
+          (SrcAS == 3 && DstAS == 0))
+        return 0.0;
+      if (SrcAS == 5 && DstAS == 0)
+        return 2.04;
+      if (SrcAS == 0 && (DstAS == 3 || DstAS == 5))
+        return 4.08;
+    }
+    return 2.04;
+  }
+
+  // 10. Sub-register / aggregate ops
+  case Instruction::ExtractValue:
+  case Instruction::InsertValue:
+  case Instruction::Freeze:
+    return 0.0;
+  case Instruction::ExtractElement:
+    return isa<ConstantInt>(I->getOperand(1)) ? 0.0 : 2.04;
+  case Instruction::InsertElement:
+    return isa<ConstantInt>(I->getOperand(2)) ? 0.0 : 2.04;
+  default:
+    return std::max(1.0, static_cast<double>(getTypeVGPRSlots(Ty, DL))) * 2.04;
+  }
+}
+
 double DARMCostModel::getInstructionWeight(const Instruction *I,
                                            const DataLayout &DL) const {
   if (!I || isa<PHINode>(I) || I->isTerminator() ||
       isa<DbgInfoIntrinsic>(I) || I->isLifetimeStartOrEnd())
     return 0.0;
 
-  if (Mode == DARMCostMode::Cycles)
+  if (Mode == DARMCostMode::Cycles) {
+    if (Profile == TargetProfile::GFX1100)
+      return getGFX1100CycleWeight(I, DL, *this);
     return getGFX906CycleWeight(I, DL, *this);
+  }
 
   const InstWeightTable Tbl = InstWeightTable::forGFX906();
 
