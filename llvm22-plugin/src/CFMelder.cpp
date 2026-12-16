@@ -732,8 +732,8 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
     }
     if (AuditGain && Prepared.getGate() && TTI.hasBranchDivergence(&F) &&
         !ForceMerging) {
-      const UniformityInfo *PreparedDA = refreshUniformityInfo(F, AM, TTI);
-      if (PreparedDA->isDivergent(Gate->getTerminator()) != Divergent)
+      GPUDA = refreshUniformityInfo(F, AM, TTI);
+      if (GPUDA->isDivergent(Gate->getTerminator()) != Divergent)
         report_fatal_error("CFMelder v7 prepared gate divergence mismatch on '" +
                            F.getName() + "'");
     }
@@ -770,6 +770,7 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
       if (AuditGain)
         report_fatal_error("CFMelder v7 selected pair failed to commit");
       Prepared.rollback();
+      GPUDA = refreshUniformityInfo(F, AM, TTI);
       if (verifyFunction(F, &errs()))
         report_fatal_error("CFMelder v7 invalid IR after failed merge");
 #endif
