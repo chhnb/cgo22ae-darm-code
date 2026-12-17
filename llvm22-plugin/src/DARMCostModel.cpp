@@ -78,13 +78,12 @@ double interpOcc(double Occ, const double (&Vals)[kOccGridSize]) {
 constexpr double kBr1DivCycles[kOccGridSize] = {40.7, 18.9, 9.7, 7.6, 7.2, 7.2};
 constexpr double kBr2DivCycles[kOccGridSize] = {57.2, 24.9, 11.7, 9.3, 8.3, 8.3};
 
-// Guard control cost at the same occupancy knots, measured with mixed
-// wave64 masks by measure_gfx906_guard_cost.py. Use the larger of the LDS
-// and global-store estimates when the final memory class is unknown.
+// Guard control cost at the same occupancy knots, measured with uniform
+// wave64 masks (br_{1,2}way_unif) by measure_amdgpu_cycles.py.
 constexpr double kBr1RetainedCycles[kOccGridSize] =
-    {52.01, 25.98, 10.97, 9.19, 12.11, 9.94};
+    {50.61, 23.87, 11.21, 8.65, 10.27, 11.09};
 constexpr double kBr2RetainedCycles[kOccGridSize] =
-    {64.11, 30.06, 20.79, 19.88, 11.28, 10.98};
+    {70.56, 34.49, 17.34, 13.04, 12.90, 14.06};
 
 // Latency-exposed load/atomic costs (cycles/wave64) across occupancy grid.
 constexpr double kLoadLDS32Cycles[kOccGridSize]     = {63.0, 31.4, 15.3, 9.9, 7.3, 7.3};
@@ -105,7 +104,7 @@ constexpr double kAtomicGL2_64Cycles[kOccGridSize]  = {317.0, 155.6, 79.5, 65.3,
 constexpr double kAtomicGHBM_32Cycles[kOccGridSize] = {558.9, 285.2, 147.1, 97.8, 74.0, 69.7};
 
 // Empirically calibrated RDNA 3 (gfx1100 / Radeon PRO W7900D, Wave64 on SIMD32)
-// cycle tables measured by measure_gfx1100_cycles.py across O in {1,2,4,6,8}.
+// cycle tables measured by measure_amdgpu_cycles.py across O in {1,2,4,6,8}.
 constexpr double kBr1DivCycles_1100[kOccGridSize] = {34.78, 14.09, 5.46, 2.28, 0.75, 0.75};
 constexpr double kBr2DivCycles_1100[kOccGridSize] = {39.73, 16.17, 4.58, 0.39, 0.39, 0.39};
 constexpr double kBr1RetainedCycles_1100[kOccGridSize] = {39.40, 17.36, 7.20, 3.38, 1.25, 1.25};
