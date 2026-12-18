@@ -79,7 +79,115 @@ static cl::opt<bool> ILPAuditStats(
     "darm-ilp-audit-stats", cl::init(false), cl::Hidden,
     cl::desc("Emit per-block ILP solver stage and timing telemetry lines"));
 
+static cl::opt<std::string> B2BEngineMode(
+    "darm-b2b-engine", cl::init("ddg"), cl::Hidden,
+    cl::desc("Ablation: B2B matching engine: ddg (default, Ours) or sw "
+             "(DARM order-preserving Smith-Waterman sequence alignment)"));
+
 } // namespace llvm
+
+namespace {
+// Exact O(NL * NR) implementation of DARM's Smith-Waterman sequence alignment
+// with constant gap penalty (gap = 2) and InstructionMatch::getInstructionCost
+// scoring — mathematically identical to SmithWaterman.h +
+// InstrMeldingProfitabilityModel, avoiding O(N^3) blowup on 2500+ inst blocks.
+static void computeDarmSWMatching(ArrayRef<Instruction *> LInsts,
+                                  ArrayRef<Instruction *> RInsts,
+                                  SmallVectorImpl<darm_qap::PairKey> &Out) {
+  const unsigned NL = LInsts.size();
+  const unsigned NR = RInsts.size();
+  if (NL == 0 || NR == 0)
+    return;
+
+  constexpr int kGap = 2;
+  // Direction: 0 = DIAG, 1 = LEFT, 2 = TOP
+  std::vector<int> CostMat(static_cast<size_t>(NL) * NR, 0);
+  std::vector<uint8_t> DirMat(static_cast<size_t>(NL) * NR, 0);
+  std::vector<int> ColMax(NR, 0);
+
+  auto scorePair = [&](unsigned I, unsigned J) -> int {
+    Instruction *I1 = LInsts[I];
+    Instruction *I2 = RInsts[J];
+    if (!InstructionMatch::match(I1, I2) ||
+        !DDGB2BMelder::canMatchInstructions(I1, I2))
+      return 0;
+    return InstructionMatch::getInstructionCost(I1);
+  };
+
+  for (unsigned I = 0; I < NL; ++I) {
+    int RowMax = 0;
+    const size_t RowOff = static_cast<size_t>(I) * NR;
+    const size_t PrevRowOff = (I > 0) ? static_cast<size_t>(I - 1) * NR : 0;
+    for (unsigned J = 0; J < NR; ++J) {
+      int PrevDiag = (I > 0 && J > 0) ? CostMat[PrevRowOff + (J - 1)] : 0;
+      int DiagCost = PrevDiag + scorePair(I, J);
+      int LeftCost = RowMax - kGap;
+      int TopCost = ColMax[J] - kGap;
+
+      int Best = DiagCost;
+      uint8_t Dir = 0; // DIAG
+      if (Best < LeftCost) {
+        Best = LeftCost;
+        Dir = 1; // LEFT
+      }
+      if (Best < TopCost) {
+        Best = TopCost;
+        Dir = 2; // TOP
+      }
+      if (Best < 0)
+        Best = 0;
+
+      CostMat[RowOff + J] = Best;
+      DirMat[RowOff + J] = Dir;
+      if (Best > RowMax)
+        RowMax = Best;
+      if (Best > ColMax[J])
+        ColMax[J] = Best;
+    }
+  }
+
+  // Exact constructSoln recursion from SmithWaterman.h
+  std::function<void(int, int, int, int)> reconstruct =
+      [&](int StartR, int EndR, int StartC, int EndC) {
+        if (StartR > EndR || StartC > EndC)
+          return;
+        int MaxR = EndR, MaxC = EndC;
+        int MaxCost = CostMat[static_cast<size_t>(EndR) * NR + EndC];
+        for (int I = StartR; I <= EndR; ++I) {
+          const size_t Off = static_cast<size_t>(I) * NR;
+          for (int J = StartC; J <= EndC; ++J) {
+            if (CostMat[Off + J] > MaxCost) {
+              MaxR = I;
+              MaxC = J;
+              MaxCost = CostMat[Off + J];
+            }
+          }
+        }
+        SmallVector<darm_qap::PairKey, 64> LocalPairs;
+        int CurR = MaxR, CurC = MaxC;
+        while (CurR >= StartR && CurC >= StartC) {
+          uint8_t D = DirMat[static_cast<size_t>(CurR) * NR + CurC];
+          if (D == 0) {
+            if (scorePair(CurR, CurC) > 0)
+              LocalPairs.push_back(
+                  {static_cast<unsigned>(CurR), static_cast<unsigned>(CurC)});
+            --CurR;
+            --CurC;
+          } else if (D == 1) {
+            --CurC;
+          } else {
+            --CurR;
+          }
+        }
+        for (auto It = LocalPairs.rbegin(); It != LocalPairs.rend(); ++It)
+          Out.push_back(*It);
+        if (MaxR < EndR && MaxC < EndC)
+          reconstruct(MaxR + 1, EndR, MaxC + 1, EndC);
+      };
+
+  reconstruct(0, static_cast<int>(NL) - 1, 0, static_cast<int>(NR) - 1);
+}
+} // namespace
 
 //===----------------------------------------------------------------------===//
 // Debug printing helpers
@@ -2556,7 +2664,9 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
       Plan.IsCanonicalDiamond ? CM.outerDiamondCredit(LeftBB, RightBB) : 0.0;
   const double OuterBrNorm = OuterBrCredit;
 
-  if (Plan.IsCanonicalDiamond && !AllowUnprofitablePlan) {
+  const bool UseSWB2B = (B2BEngineMode == "sw");
+
+  if (!UseSWB2B && Plan.IsCanonicalDiamond && !AllowUnprofitablePlan) {
     double PairUB = estimateBlockPairNetGainUpperBound(
         LeftBB, RightBB, /*IsCanonicalDiamond=*/true, Plan.MergeBB,
         OuterBrCredit);
@@ -2628,25 +2738,33 @@ B2BPlan DDGB2BMelder::planBlockPair(BasicBlock *LeftBB, BasicBlock *RightBB,
   darm_qap::Stage1MatchResult QAPRes;
   DirectILPPlan DirectPlan;
   if (NL > 0 && NR > 0) {
-    unsigned CompatPairCount = 0;
-    const auto InstT0 = std::chrono::steady_clock::now();
-    darm_stage1::Stage1Instance S1Inst =
-        buildB2BStage1Instance(Ctx, CompatPairCount);
-    darm_stage1::gDARMProf.BuildInstMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - InstT0).count();
-    const auto MatchT0 = std::chrono::steady_clock::now();
-    solveB2BStage1Matching(Ctx, S1Inst, CompatPairCount, SilentDryRun,
-                           PassState, QAPRes, DirectPlan);
-    darm_stage1::gDARMProf.Stage1CacheHitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - MatchT0).count();
+    if (UseSWB2B) {
+      // Ablation (DARM + Ours-Greedy): preserve DARM's exact order-preserving
+      // Smith-Waterman instruction sequence alignment, then feed the matched
+      // pairs into Stage 2 legalization and cycle-cost gain evaluation.
+      computeDarmSWMatching(DDGL.Insts, DDGR.Insts, QAPRes.Matching);
+    } else {
+      unsigned CompatPairCount = 0;
+      const auto InstT0 = std::chrono::steady_clock::now();
+      darm_stage1::Stage1Instance S1Inst =
+          buildB2BStage1Instance(Ctx, CompatPairCount);
+      darm_stage1::gDARMProf.BuildInstMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - InstT0).count();
+      const auto MatchT0 = std::chrono::steady_clock::now();
+      solveB2BStage1Matching(Ctx, S1Inst, CompatPairCount, SilentDryRun,
+                             PassState, QAPRes, DirectPlan);
+      darm_stage1::gDARMProf.Stage1CacheHitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - MatchT0).count();
+    }
   }
 
   const B2BPlan PlanTemplate = Plan;
   const auto S2T0 = std::chrono::steady_clock::now();
-  Plan = buildStage2Plan(Ctx, PlanTemplate, QAPRes, &DirectPlan);
+  Plan = buildStage2Plan(Ctx, PlanTemplate, QAPRes,
+                         UseSWB2B ? nullptr : &DirectPlan);
   darm_stage1::gDARMProf.Stage2SchedMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - S2T0).count();
 
   // Compete an explicit all-speculative (empty-matching) flattening candidate
   // whenever the canonical diamond contains only speculatable instructions.
-  if (Plan.IsCanonicalDiamond && !QAPRes.Matching.empty()) {
+  if (!UseSWB2B && Plan.IsCanonicalDiamond && !QAPRes.Matching.empty()) {
     bool AllSpecSafe = true;
     for (unsigned U = 0; U < NL && AllSpecSafe; ++U)
       if (!canSafelySpeculate(DDGL.Insts[U]))

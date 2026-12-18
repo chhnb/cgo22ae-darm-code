@@ -90,6 +90,12 @@ static cl::opt<bool>
                  "NewGVN -> InstCombine) so semantically equivalent values "
                  "share SSA Value* before select cost modeling"));
 
+static cl::opt<std::string>
+    FnStrategyMode(
+        "darm-fn-strategy", cl::init("greedy"), cl::Hidden,
+        cl::desc("Ablation: function-level melding strategy: greedy (default, "
+                 "Ours) or darm (DARM local 2-way region-filtering iteration)"));
+
 
     
 namespace {
@@ -869,6 +875,106 @@ static bool runDispatchGreedy(Function &F, DominatorTree &DT,
   return Changed;
 }
 
+// Original DARM 2-way merge location check (no multi-way switch/chain splitting).
+static bool isValidDarmMergeLocation(BasicBlock &BB, PostDominatorTree &PDT) {
+  const BranchInst *BI = dyn_cast<BranchInst>(BB.getTerminator());
+  if (!BI || BI->getNumSuccessors() != 2)
+    return false;
+  BasicBlock *BBLeft = BI->getSuccessor(0);
+  BasicBlock *BBRight = BI->getSuccessor(1);
+  if (BBLeft == BBRight)
+    return false;
+  for (BasicBlock *S : successors(BBLeft))
+    if (S == BBRight)
+      return false;
+  for (BasicBlock *S : successors(BBRight))
+    if (S == BBLeft)
+      return false;
+  if (PDT.dominates(BBLeft, BBRight) || PDT.dominates(BBRight, BBLeft))
+    return false;
+  auto *Node = PDT.getNode(&BB);
+  if (!Node || !Node->getIDom() || !Node->getIDom()->getBlock())
+    return false;
+  return true;
+}
+
+// Ablation (DARM + Ours-B2B): DARM's original function-level iterative loop
+// (scans native 2-way merge locations in function order and commits the first
+// profitable match without DispatchPoint multi-way splitting or function-wide
+// greedy gain ranking).
+static bool runDarmLocalIterative(Function &F, DominatorTree &DT,
+                                  PostDominatorTree &PDT, LoopInfo &LI,
+                                  TargetTransformInfo &TTI, AAResults *AA,
+                                  DDGPassState &PassState) {
+  bool Changed = false;
+  bool LocalChange = false;
+  SmallPtrSet<BasicBlock *, 32> RejectedBBs;
+  const unsigned MaxIters = 256;
+  unsigned Iter = 0;
+
+  do {
+    if (++Iter > MaxIters)
+      break;
+    LocalChange = false;
+
+    std::unique_ptr<GPUDivergenceAnalysis> GPUDA;
+    if (TTI.hasBranchDivergence())
+      GPUDA = std::make_unique<GPUDivergenceAnalysis>(F, DT, PDT, LI, TTI);
+
+    SmallVector<BasicBlock *, 64> WorkBBs;
+    for (BasicBlock &BBRef : F)
+      WorkBBs.push_back(&BBRef);
+
+    for (BasicBlock *BBPtr : WorkBBs) {
+      BasicBlock &BB = *BBPtr;
+      if (RejectedBBs.count(&BB))
+        continue;
+      if (!isValidDarmMergeLocation(BB, PDT))
+        continue;
+      if (SkipUniformBranchInDDG && GPUDA && !ForceMerging &&
+          !GPUDA->isDivergent(*BB.getTerminator())) {
+        RejectedBBs.insert(&BB);
+        continue;
+      }
+
+      RegionAnalyzer MA(&BB, DT, PDT);
+      MA.computeRegionMatch();
+
+      bool TryDDGB2B =
+          (MA.regionMatchSize() == 1 && !MA.hasB2RCandidates() &&
+           !MA.requireRegionReplication() &&
+           !MA.getRegionMatchExitBlocks(0).first &&
+           !MA.getRegionMatchExitBlocks(0).second);
+
+      if (MA.hasAnyProfitableMatch() || TryDDGB2B) {
+        for (unsigned I = 0; I < MA.regionMatchSize(); ++I) {
+          RegionMelder RM(MA, GPUDA.get(), AA, &LI, &PassState);
+          if (RM.merge(I)) {
+            LocalChange = true;
+            break;
+          }
+        }
+        if (LocalChange) {
+          if (!NoSimplifyCFGAfterMelding)
+            Utils::simplifyFunction(F, TTI);
+          DT.recalculate(F);
+          PDT.recalculate(F);
+          LI.releaseMemory();
+          LI.analyze(DT);
+          RejectedBBs.clear();
+          break;
+        }
+        RejectedBBs.insert(&BB);
+      } else {
+        RejectedBBs.insert(&BB);
+      }
+    }
+    Changed |= LocalChange;
+  } while (LocalChange);
+
+  return Changed;
+}
+
 static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
                     LoopInfo &LI, TargetTransformInfo &TTI,
                     AAResults *AA = nullptr) {
@@ -935,7 +1041,10 @@ static bool runImpl(Function &F, DominatorTree &DT, PostDominatorTree &PDT,
     }
   }
 
-  Changed |= runDispatchGreedy(F, DT, PDT, LI, TTI, AA, PassState);
+  if (FnStrategyMode == "darm")
+    Changed |= runDarmLocalIterative(F, DT, PDT, LI, TTI, AA, PassState);
+  else
+    Changed |= runDispatchGreedy(F, DT, PDT, LI, TTI, AA, PassState);
   if (Changed)
     Utils::canonicalizePHIIncomingOrder(F);
   return Changed;
