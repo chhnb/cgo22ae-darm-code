@@ -1232,8 +1232,6 @@ static void solveB2BStage1Matching(
     DirectILPPlan &OutDirectPlan) {
   if (S1Inst.Cands.empty())
     return;
-  const darm_stage1::FullILPStage1Solver ILPSolver;
-
   darm_stage1::FullILPConfig ICfg;
   ICfg.IsCanonicalDiamond = Ctx.IsCanonicalDiamond;
   ICfg.CostSplit1Way = Ctx.CM.CostSplit1Way;
@@ -1332,7 +1330,7 @@ static void solveB2BStage1Matching(
           }
           darm_stage1::gDARMProf.Stage1SolveCalls++;
           const auto SolT0 = std::chrono::steady_clock::now();
-          Res = ILPSolver.solve(S1Inst, CompatPairCount, ICfg);
+          Res = darm_stage1::solveFullILP2Way(S1Inst, CompatPairCount, ICfg);
           darm_stage1::gDARMProf.Stage1SolveMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - SolT0).count();
           FnUsed += Res.LpIters;
           if (FnCap > 0 && Res.LimitHit == "lp_iters" && FnUsed >= FnCap &&
@@ -1380,7 +1378,6 @@ static void solveB2BStage1Matching(
     OutDirectPlan.HL.assign(Res.HL.begin(), Res.HL.end());
     OutDirectPlan.HR.assign(Res.HR.begin(), Res.HR.end());
     OutQAPRes.QAPObjective = Res.ObjFull;
-    OutQAPRes.AcyclicComponents = OutQAPRes.Matching.size();
   }
 }
 
@@ -3370,13 +3367,13 @@ void prefetchB2BStage1Jobs(std::vector<Stage1BatchJob> &Jobs,
   Workers.reserve(NumThreads);
   for (unsigned T = 0; T < NumThreads; ++T) {
     Workers.emplace_back([T, NumThreads, BatchLen, &Unique, &Results]() {
-      const darm_stage1::FullILPStage1Solver ILPSolver;
       for (size_t I = T; I < BatchLen; I += NumThreads) {
         auto &J = Unique[I];
         darm_stage1::FullILPConfig LocalCfg = J.Cfg;
         LocalCfg.CaptureAuditOnly = J.Cfg.AuditStats;
         LocalCfg.AuditStats = false;
-        Results[I] = ILPSolver.solve(J.Inst, J.CompatPairCount, LocalCfg);
+        Results[I] = darm_stage1::solveFullILP2Way(J.Inst, J.CompatPairCount,
+                                                   LocalCfg);
       }
     });
   }

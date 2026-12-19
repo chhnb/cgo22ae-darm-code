@@ -243,7 +243,6 @@ struct DerivedSolution {
   double ObjStage1 = 0.0;
   double SplitCost2Way = 0.0;
   double ObjFull2Way = 0.0;
-  std::vector<double> TL, TR;
 };
 
 static DerivedSolution deriveFullSolution(const Stage1Instance &Inst,
@@ -385,7 +384,6 @@ static DerivedSolution deriveFullSolution(const Stage1Instance &Inst,
     return D.GR[N - M - NL];
   };
   std::vector<unsigned> HNode(NumNodes, 0);
-  std::vector<double> TNode(NumNodes, 0.0);
   for (unsigned N : TopoOrder) {
     uint8_t GN = nodeGuard(N);
     for (unsigned W : Adj[N]) {
@@ -393,8 +391,6 @@ static DerivedSolution deriveFullSolution(const Stage1Instance &Inst,
       unsigned Inc = (GN == 1 && GW == 0) ? 1u : 0u;
       if (HNode[N] + Inc > HNode[W])
         HNode[W] = HNode[N] + Inc;
-      if (TNode[N] + 1.0 > TNode[W])
-        TNode[W] = TNode[N] + 1.0;
     }
   }
   // Sink unguarded (shared/merged/speculated) nodes to the earliest layer of
@@ -412,20 +408,16 @@ static DerivedSolution deriveFullSolution(const Stage1Instance &Inst,
   }
   D.HL.assign(NL, 0);
   D.HR.assign(NR, 0);
-  D.TL.assign(NL, 0.0);
-  D.TR.assign(NR, 0.0);
   D.H = 0;
   for (unsigned U = 0; U < NL; ++U) {
     unsigned N = nodeL(U);
     D.HL[U] = HNode[N];
-    D.TL[U] = TNode[N];
     if (D.GL[U])
       D.H = std::max(D.H, D.HL[U] + 1);
   }
   for (unsigned V = 0; V < NR; ++V) {
     unsigned N = nodeR(V);
     D.HR[V] = HNode[N];
-    D.TR[V] = TNode[N];
     if (D.GR[V])
       D.H = std::max(D.H, D.HR[V] + 1);
   }
@@ -669,7 +661,7 @@ static void addCliqueAggregatedSelectRows(
   }
 }
 
-struct Stage1OldRes {
+struct ExactMILPRes {
   bool Optimal = false;
   bool Infeasible = false;
   bool UsedTopo = false;
@@ -682,9 +674,6 @@ struct Stage1OldRes {
   double DualBound = 0.0;
   DerivedSolution Sol;
 };
-
-/// Solve Stage-1 Old ILP (x, y only; optionally ForceBranchless where every
-/// NonSpec instruction must be matched).
 
 //===----------------------------------------------------------------------===//
 // Part A: Strictly Optimality-Preserving MILP Space Tightening Helpers
@@ -1093,7 +1082,7 @@ static void addCompressedTopoVarsAndRows(
   }
 }
 
-static Stage1OldRes solveStage1OldILP(
+static ExactMILPRes solveExactMILP(
     const Stage1Instance &Inst,
     const std::vector<std::vector<unsigned>> &UToCands,
     const std::vector<std::vector<unsigned>> &VToCands,
@@ -1101,7 +1090,7 @@ static Stage1OldRes solveStage1OldILP(
         &PairToCands,
     const TighteningInfo &Tight, const FullILPConfig &Cfg, int64_t MaxLpIters,
     Clock::time_point T0) {
-  Stage1OldRes Out;
+  ExactMILPRes Out;
   const unsigned NL = Inst.NL, NR = Inst.NR;
   const unsigned NumC = Inst.Cands.size(), NumS = Inst.Selects.size();
   const unsigned TotalVars = NumC + NumS;
@@ -1441,12 +1430,357 @@ buildMicroTiles(const std::vector<unsigned> &Ord,
   return Tiles;
 }
 
+struct AlignedWindow {
+  unsigned TileL0, TileL1, TileR0, TileR1;
+  unsigned PosL0, PosL1, PosR0, PosR1;
+};
+
+/// Compute micro-tile similarity matrix and monotone Needleman-Wunsch alignment.
+static std::vector<std::pair<unsigned, unsigned>> alignMicroTilesDP(
+    const Stage1Instance &Inst, const std::vector<unsigned> &PosL,
+    const std::vector<unsigned> &PosR, const std::vector<MicroTile> &TilesL,
+    const std::vector<MicroTile> &TilesR,
+    const std::vector<unsigned> &TileOfPosL,
+    const std::vector<unsigned> &TileOfPosR,
+    const std::vector<std::vector<unsigned>> &UToCands,
+    const std::vector<std::vector<unsigned>> &VToCands) {
+  const unsigned KL = static_cast<unsigned>(TilesL.size());
+  const unsigned KR = static_cast<unsigned>(TilesR.size());
+
+  std::unordered_map<uint64_t, double> ExitCredit;
+  for (const auto &S : Inst.Selects)
+    if (S.IsExit && S.ProdU >= 0 && S.ProdV >= 0)
+      ExitCredit[packPair(static_cast<unsigned>(S.ProdU),
+                          static_cast<unsigned>(S.ProdV))] += S.Sigma;
+
+  auto candValue = [&](unsigned M) -> double {
+    const auto &C = Inst.Cands[M];
+    double Val = std::max(0.0, C.B);
+    if (!ExitCredit.empty()) {
+      auto It = ExitCredit.find(packPair(C.U, C.V));
+      if (It != ExitCredit.end())
+        Val += It->second;
+    }
+    return Val;
+  };
+
+  // Single-pass O(|C|) upper bound on 1-to-1 benefit per micro-tile pair (a, b).
+  auto accumulateOneSide = [&](unsigned N, unsigned OtherK, bool IsLeft,
+                               const std::vector<std::vector<unsigned>> &AdjC) {
+    std::vector<double> Sum(static_cast<size_t>(KL) * KR, 0.0);
+    std::vector<double> BestOther(OtherK, 0.0);
+    std::vector<unsigned> Touched;
+    Touched.reserve(OtherK);
+    for (unsigned I = 0; I < N; ++I) {
+      unsigned FixedT = IsLeft ? TileOfPosL[PosL[I]] : TileOfPosR[PosR[I]];
+      Touched.clear();
+      for (unsigned M : AdjC[I]) {
+        unsigned OtherT = IsLeft ? TileOfPosR[PosR[Inst.Cands[M].V]]
+                                 : TileOfPosL[PosL[Inst.Cands[M].U]];
+        double Val = candValue(M);
+        if (Val > BestOther[OtherT]) {
+          if (BestOther[OtherT] == 0.0)
+            Touched.push_back(OtherT);
+          BestOther[OtherT] = Val;
+        }
+      }
+      for (unsigned OtherT : Touched) {
+        size_t Cell = IsLeft ? (static_cast<size_t>(FixedT) * KR + OtherT)
+                             : (static_cast<size_t>(OtherT) * KR + FixedT);
+        Sum[Cell] += BestOther[OtherT];
+        BestOther[OtherT] = 0.0;
+      }
+    }
+    return Sum;
+  };
+
+  std::vector<double> RowSum = accumulateOneSide(Inst.NL, KR, true, UToCands);
+  std::vector<double> ColSum = accumulateOneSide(Inst.NR, KL, false, VToCands);
+
+  const size_t Stride = KR + 1;
+  std::vector<double> DP(static_cast<size_t>(KL + 1) * Stride, 0.0);
+  std::vector<uint8_t> Back(static_cast<size_t>(KL + 1) * Stride, 0);
+  for (unsigned A = 0; A < KL; ++A) {
+    for (unsigned B = 0; B < KR; ++B) {
+      double Sim = std::min(RowSum[static_cast<size_t>(A) * KR + B],
+                            ColSum[static_cast<size_t>(A) * KR + B]);
+      double DiagPen = 1e-4 * std::abs(static_cast<double>(A) / KL -
+                                       static_cast<double>(B) / KR);
+      double MatchVal = (Sim > 0.0) ? (Sim - DiagPen) : -1e-9;
+
+      double Best = DP[static_cast<size_t>(A) * Stride + (B + 1)];
+      uint8_t Dir = 1;
+      double SkipR = DP[static_cast<size_t>(A + 1) * Stride + B];
+      if (SkipR > Best) {
+        Best = SkipR;
+        Dir = 2;
+      }
+      double Match = DP[static_cast<size_t>(A) * Stride + B] + MatchVal;
+      if (Match > Best) {
+        Best = Match;
+        Dir = 3;
+      }
+      DP[static_cast<size_t>(A + 1) * Stride + (B + 1)] = Best;
+      Back[static_cast<size_t>(A + 1) * Stride + (B + 1)] = Dir;
+    }
+  }
+
+  std::vector<std::pair<unsigned, unsigned>> Aligned;
+  for (unsigned A = KL, B = KR; A > 0 && B > 0;) {
+    uint8_t Dir = Back[static_cast<size_t>(A) * Stride + B];
+    if (Dir == 3) {
+      size_t Cell = static_cast<size_t>(A - 1) * KR + (B - 1);
+      if (std::min(RowSum[Cell], ColSum[Cell]) > 0.0)
+        Aligned.push_back({A - 1, B - 1});
+      --A;
+      --B;
+    } else if (Dir == 1) {
+      --A;
+    } else {
+      --B;
+    }
+  }
+  std::reverse(Aligned.begin(), Aligned.end());
+  return Aligned;
+}
+
+/// Coalesce aligned micro-tiles into disjoint monotone convex windows and
+/// expand each window into adjacent unused tile gaps for asymmetric blocks.
+static std::vector<AlignedWindow> buildAlignedWindows(
+    const std::vector<std::pair<unsigned, unsigned>> &AlignedTiles,
+    const std::vector<MicroTile> &TilesL, const std::vector<MicroTile> &TilesR,
+    const std::vector<unsigned> &TileCandCnt, unsigned TileSize,
+    unsigned WinMaxInsts, unsigned WinMaxCands) {
+  const unsigned KL = static_cast<unsigned>(TilesL.size());
+  const unsigned KR = static_cast<unsigned>(TilesR.size());
+  const unsigned MaxAsymLen = 4 * WinMaxInsts;
+
+  auto boxCands = [&](unsigned TL0, unsigned TL1, unsigned TR0, unsigned TR1) {
+    unsigned Sum = 0;
+    for (unsigned A = TL0; A <= TL1; ++A)
+      for (unsigned B = TR0; B <= TR1; ++B)
+        Sum += TileCandCnt[static_cast<size_t>(A) * KR + B];
+    return Sum;
+  };
+
+  std::vector<AlignedWindow> Windows;
+  auto makeSingle = [&](unsigned A, unsigned B) -> AlignedWindow {
+    return {A, A, B, B, TilesL[A].Start, TilesL[A].End,
+            TilesR[B].Start, TilesR[B].End};
+  };
+  AlignedWindow Cur = makeSingle(AlignedTiles[0].first, AlignedTiles[0].second);
+  for (size_t I = 1; I < AlignedTiles.size(); ++I) {
+    unsigned NA = AlignedTiles[I].first, NB = AlignedTiles[I].second;
+    unsigned NewLenL = TilesL[NA].End - Cur.PosL0 + 1;
+    unsigned NewLenR = TilesR[NB].End - Cur.PosR0 + 1;
+    bool PrevEndedNS =
+        (TilesL[Cur.TileL1].EndsAtNonSpec && TilesR[Cur.TileR1].EndsAtNonSpec &&
+         std::max(Cur.PosL1 - Cur.PosL0 + 1, Cur.PosR1 - Cur.PosR0 + 1) >=
+             WinMaxInsts / 2);
+    bool CanMerge = !PrevEndedNS &&
+                    (TilesL[NA].Start - Cur.PosL1 - 1) <= TileSize &&
+                    (TilesR[NB].Start - Cur.PosR1 - 1) <= TileSize &&
+                    std::min(NewLenL, NewLenR) <= WinMaxInsts &&
+                    std::max(NewLenL, NewLenR) <= MaxAsymLen &&
+                    boxCands(Cur.TileL0, NA, Cur.TileR0, NB) <= WinMaxCands;
+    if (CanMerge) {
+      Cur.TileL1 = NA;
+      Cur.TileR1 = NB;
+      Cur.PosL1 = TilesL[NA].End;
+      Cur.PosR1 = TilesR[NB].End;
+    } else {
+      Windows.push_back(Cur);
+      Cur = makeSingle(NA, NB);
+    }
+  }
+  Windows.push_back(Cur);
+
+  for (size_t I = 0; I < Windows.size(); ++I) {
+    auto &W = Windows[I];
+    unsigned MinTL = (I == 0) ? 0u : (Windows[I - 1].TileL1 + 1);
+    unsigned MaxTL = (I + 1 == Windows.size())
+                         ? (KL - 1)
+                         : (W.TileL1 + (Windows[I + 1].TileL0 - W.TileL1 - 1) / 2);
+    unsigned MinTR = (I == 0) ? 0u : (Windows[I - 1].TileR1 + 1);
+    unsigned MaxTR = (I + 1 == Windows.size())
+                         ? (KR - 1)
+                         : (W.TileR1 + (Windows[I + 1].TileR0 - W.TileR1 - 1) / 2);
+
+    auto tryGrow = [&](unsigned NL0, unsigned NL1, unsigned NR0, unsigned NR1) {
+      if (TilesL[NL1].End - TilesL[NL0].Start + 1 > MaxAsymLen ||
+          TilesR[NR1].End - TilesR[NR0].Start + 1 > MaxAsymLen ||
+          boxCands(NL0, NL1, NR0, NR1) > WinMaxCands)
+        return false;
+      W = {NL0, NL1, NR0, NR1, TilesL[NL0].Start, TilesL[NL1].End,
+           TilesR[NR0].Start, TilesR[NR1].End};
+      return true;
+    };
+
+    bool Grew = true;
+    while (Grew) {
+      Grew = false;
+      if (W.TileL0 > MinTL && tryGrow(W.TileL0 - 1, W.TileL1, W.TileR0, W.TileR1))
+        Grew = true;
+      if (W.TileL1 < MaxTL && tryGrow(W.TileL0, W.TileL1 + 1, W.TileR0, W.TileR1))
+        Grew = true;
+      if (W.TileR0 > MinTR && tryGrow(W.TileL0, W.TileL1, W.TileR0 - 1, W.TileR1))
+        Grew = true;
+      if (W.TileR1 < MaxTR && tryGrow(W.TileL0, W.TileL1, W.TileR0, W.TileR1 + 1))
+        Grew = true;
+    }
+  }
+  return Windows;
+}
+
+/// Extract and solve a single aligned window via exact MILP, propagating
+/// already-merged producer pairs and already-paid selects across windows.
+static void solveWindowExactMILP(
+    const Stage1Instance &Inst, const AlignedWindow &W,
+    const std::vector<unsigned> &OrdL, const std::vector<unsigned> &OrdR,
+    const std::vector<std::vector<unsigned>> &UToCands,
+    const std::vector<std::vector<unsigned>> &OutEdgesL,
+    const std::vector<std::vector<unsigned>> &OutEdgesR,
+    const std::vector<unsigned> &ExitSelects, const FullILPConfig &SubCfg,
+    int64_t WinMaxLpIters, Clock::time_point T0,
+    std::vector<int> &GlobalToLocalL, std::vector<int> &GlobalToLocalR,
+    std::vector<int> &GlobalToLocalSel,
+    std::unordered_set<uint64_t> &MergedPairs,
+    std::vector<uint8_t> &PaidSelects, std::vector<unsigned> &AllChosen,
+    ChunkMILPRes &Res) {
+  const unsigned SubNL = W.PosL1 - W.PosL0 + 1;
+  const unsigned SubNR = W.PosR1 - W.PosR0 + 1;
+
+  Stage1Instance SubInst;
+  SubInst.Fn = Inst.Fn;
+  SubInst.NL = SubNL;
+  SubInst.NR = SubNR;
+  SubInst.NonSpecL.assign(SubNL, 0);
+  SubInst.NonSpecR.assign(SubNR, 0);
+  SubInst.GuardScoresL.assign(SubNL, 0);
+  SubInst.GuardScoresR.assign(SubNR, 0);
+
+  for (unsigned LU = 0; LU < SubNL; ++LU) {
+    unsigned U = OrdL[W.PosL0 + LU];
+    GlobalToLocalL[U] = static_cast<int>(LU);
+    if (U < Inst.NonSpecL.size())
+      SubInst.NonSpecL[LU] = Inst.NonSpecL[U];
+    if (U < Inst.GuardScoresL.size())
+      SubInst.GuardScoresL[LU] = Inst.GuardScoresL[U];
+  }
+  for (unsigned RV = 0; RV < SubNR; ++RV) {
+    unsigned V = OrdR[W.PosR0 + RV];
+    GlobalToLocalR[V] = static_cast<int>(RV);
+    if (V < Inst.NonSpecR.size())
+      SubInst.NonSpecR[RV] = Inst.NonSpecR[V];
+    if (V < Inst.GuardScoresR.size())
+      SubInst.GuardScoresR[RV] = Inst.GuardScoresR[V];
+  }
+
+  for (unsigned LU = 0; LU < SubNL; ++LU)
+    for (unsigned Dst : OutEdgesL[OrdL[W.PosL0 + LU]])
+      if (GlobalToLocalL[Dst] >= 0)
+        SubInst.EdgesL.push_back({LU, static_cast<unsigned>(GlobalToLocalL[Dst])});
+  for (unsigned RV = 0; RV < SubNR; ++RV)
+    for (unsigned Dst : OutEdgesR[OrdR[W.PosR0 + RV]])
+      if (GlobalToLocalR[Dst] >= 0)
+        SubInst.EdgesR.push_back({RV, static_cast<unsigned>(GlobalToLocalR[Dst])});
+
+  std::vector<unsigned> LocalToGlobalCand, LocalToGlobalSel;
+  auto getOrAddLocalSel = [&](unsigned GS) -> unsigned {
+    if (GlobalToLocalSel[GS] >= 0)
+      return static_cast<unsigned>(GlobalToLocalSel[GS]);
+    const auto &OrigS = Inst.Selects[GS];
+    Stage1Select LS;
+    LS.Sigma = OrigS.Sigma;
+    if (OrigS.ProdU >= 0 && OrigS.ProdV >= 0) {
+      int LPU = GlobalToLocalL[static_cast<unsigned>(OrigS.ProdU)];
+      int RPV = GlobalToLocalR[static_cast<unsigned>(OrigS.ProdV)];
+      if (LPU >= 0 && RPV >= 0) {
+        LS.ProdU = LPU;
+        LS.ProdV = RPV;
+        LS.IsExit = OrigS.IsExit;
+      }
+    }
+    unsigned Idx = static_cast<unsigned>(SubInst.Selects.size());
+    SubInst.Selects.push_back(LS);
+    LocalToGlobalSel.push_back(GS);
+    GlobalToLocalSel[GS] = static_cast<int>(Idx);
+    return Idx;
+  };
+
+  for (unsigned LU = 0; LU < SubNL; ++LU) {
+    for (unsigned GM : UToCands[OrdL[W.PosL0 + LU]]) {
+      const auto &GC = Inst.Cands[GM];
+      int RV = GlobalToLocalR[GC.V];
+      if (RV < 0)
+        continue;
+      Stage1Cand LC{LU, static_cast<unsigned>(RV), GC.O, GC.B, {}};
+      for (unsigned GS : GC.Reqs) {
+        if (PaidSelects[GS])
+          continue;
+        const auto &OrigS = Inst.Selects[GS];
+        if (OrigS.ProdU >= 0 && OrigS.ProdV >= 0 &&
+            MergedPairs.count(packPair(static_cast<unsigned>(OrigS.ProdU),
+                                       static_cast<unsigned>(OrigS.ProdV))))
+          continue;
+        LC.Reqs.push_back(getOrAddLocalSel(GS));
+      }
+      SubInst.Cands.push_back(std::move(LC));
+      LocalToGlobalCand.push_back(GM);
+    }
+  }
+  for (unsigned GS : ExitSelects) {
+    if (PaidSelects[GS])
+      continue;
+    const auto &OrigS = Inst.Selects[GS];
+    if (GlobalToLocalL[static_cast<unsigned>(OrigS.ProdU)] >= 0 &&
+        GlobalToLocalR[static_cast<unsigned>(OrigS.ProdV)] >= 0)
+      getOrAddLocalSel(GS);
+  }
+
+  if (!SubInst.Cands.empty()) {
+    const unsigned SubNumC = static_cast<unsigned>(SubInst.Cands.size());
+    std::vector<std::vector<unsigned>> SubUToC(SubNL), SubVToC(SubNR);
+    std::map<std::pair<unsigned, unsigned>, std::vector<unsigned>> SubPairToC;
+    for (unsigned LM = 0; LM < SubNumC; ++LM) {
+      unsigned LU = SubInst.Cands[LM].U, RV = SubInst.Cands[LM].V;
+      SubUToC[LU].push_back(LM);
+      SubVToC[RV].push_back(LM);
+      SubPairToC[{LU, RV}].push_back(LM);
+    }
+    TighteningInfo SubTight = computeTighteningInfo(SubInst, SubUToC, SubVToC);
+    ExactMILPRes SubR = solveExactMILP(SubInst, SubUToC, SubVToC, SubPairToC,
+                                       SubTight, SubCfg, WinMaxLpIters, T0);
+    Res.MipNodes += SubR.MipNodes;
+    Res.LpIters += SubR.LpIters;
+    if (SubR.Optimal)
+      Res.OptWindows++;
+    if (SubR.Sol.Valid) {
+      for (unsigned LM : SubR.Sol.ChosenCands) {
+        unsigned GM = LocalToGlobalCand[LM];
+        AllChosen.push_back(GM);
+        MergedPairs.insert(packPair(Inst.Cands[GM].U, Inst.Cands[GM].V));
+      }
+      for (unsigned LS = 0; LS < SubR.Sol.Y.size(); ++LS)
+        if (SubR.Sol.Y[LS])
+          PaidSelects[LocalToGlobalSel[LS]] = 1;
+    }
+  }
+
+  for (unsigned LU = 0; LU < SubNL; ++LU)
+    GlobalToLocalL[OrdL[W.PosL0 + LU]] = -1;
+  for (unsigned RV = 0; RV < SubNR; ++RV)
+    GlobalToLocalR[OrdR[W.PosR0 + RV]] = -1;
+  for (unsigned GS : LocalToGlobalSel)
+    GlobalToLocalSel[GS] = -1;
+}
+
 /// Anchor-aligned topological micro-tile DP + sequential exact MILP solver for
 /// large blocks. Each window is a disjoint monotone convex interval in
 /// topological order, guaranteeing global 1-to-1 matching and acyclicity.
-static ChunkMILPRes solveStage1ChunkedMILP(const Stage1Instance &Inst,
-                                           const FullILPConfig &Cfg,
-                                           Clock::time_point T0) {
+static ChunkMILPRes solveChunkedMILP(const Stage1Instance &Inst,
+                                     const FullILPConfig &Cfg,
+                                     Clock::time_point T0) {
   ChunkMILPRes Res;
   const unsigned NL = Inst.NL, NR = Inst.NR;
   const unsigned NumC = static_cast<unsigned>(Inst.Cands.size());
@@ -1455,8 +1789,6 @@ static ChunkMILPRes solveStage1ChunkedMILP(const Stage1Instance &Inst,
   const unsigned TileSize = std::max(4u, Cfg.ChunkTileSize);
   const unsigned WinMaxInsts = std::max(16u, Cfg.ChunkWinMaxInsts);
   const unsigned WinMaxCands = std::max(200u, Cfg.ChunkWinMaxCands);
-  const int64_t WinMaxLpIters = Cfg.ChunkWinMaxLpIters;
-  const int64_t WinMaxNodes = Cfg.ChunkWinMaxMipNodes;
 
   std::vector<unsigned> OrdL =
       computeTopoOrderPreservingProgram(NL, Inst.EdgesL);
@@ -1470,13 +1802,13 @@ static ChunkMILPRes solveStage1ChunkedMILP(const Stage1Instance &Inst,
 
   auto TilesL = buildMicroTiles(OrdL, Inst.NonSpecL, TileSize);
   auto TilesR = buildMicroTiles(OrdR, Inst.NonSpecR, TileSize);
-  const unsigned KL = static_cast<unsigned>(TilesL.size());
-  const unsigned KR = static_cast<unsigned>(TilesR.size());
-  if (KL == 0 || KR == 0) {
+  if (TilesL.empty() || TilesR.empty()) {
     Res.Sol = deriveFullSolution(Inst, {}, Cfg);
     return Res;
   }
 
+  const unsigned KL = static_cast<unsigned>(TilesL.size());
+  const unsigned KR = static_cast<unsigned>(TilesR.size());
   std::vector<unsigned> TileOfPosL(NL, 0), TileOfPosR(NR, 0);
   for (unsigned A = 0; A < KL; ++A)
     for (unsigned P = TilesL[A].Start; P <= TilesL[A].End; ++P)
@@ -1485,263 +1817,26 @@ static ChunkMILPRes solveStage1ChunkedMILP(const Stage1Instance &Inst,
     for (unsigned P = TilesR[B].Start; P <= TilesR[B].End; ++P)
       TileOfPosR[P] = B;
 
-  std::unordered_map<uint64_t, double> ExitCredit;
-  for (const auto &S : Inst.Selects) {
-    if (S.IsExit && S.ProdU >= 0 && S.ProdV >= 0)
-      ExitCredit[packPair(static_cast<unsigned>(S.ProdU),
-                          static_cast<unsigned>(S.ProdV))] += S.Sigma;
-  }
-
   std::vector<std::vector<unsigned>> UToCands(NL), VToCands(NR);
   std::vector<unsigned> TileCandCnt(static_cast<size_t>(KL) * KR, 0);
   for (unsigned M = 0; M < NumC; ++M) {
     unsigned U = Inst.Cands[M].U, V = Inst.Cands[M].V;
     UToCands[U].push_back(M);
     VToCands[V].push_back(M);
-    unsigned A = TileOfPosL[PosL[U]];
-    unsigned B = TileOfPosR[PosR[V]];
-    TileCandCnt[static_cast<size_t>(A) * KR + B]++;
+    TileCandCnt[static_cast<size_t>(TileOfPosL[PosL[U]]) * KR +
+                TileOfPosR[PosR[V]]]++;
   }
 
-  std::vector<double> RowSum(static_cast<size_t>(KL) * KR, 0.0);
-  std::vector<double> ColSum(static_cast<size_t>(KL) * KR, 0.0);
-  {
-    std::vector<double> BestB(KR, 0.0);
-    std::vector<unsigned> Touched;
-    Touched.reserve(KR);
-    for (unsigned U = 0; U < NL; ++U) {
-      unsigned A = TileOfPosL[PosL[U]];
-      Touched.clear();
-      for (unsigned M : UToCands[U]) {
-        unsigned V = Inst.Cands[M].V;
-        unsigned B = TileOfPosR[PosR[V]];
-        double Val = std::max(0.0, Inst.Cands[M].B);
-        if (!ExitCredit.empty()) {
-          auto It = ExitCredit.find(packPair(U, V));
-          if (It != ExitCredit.end())
-            Val += It->second;
-        }
-        if (Val > BestB[B]) {
-          if (BestB[B] == 0.0)
-            Touched.push_back(B);
-          BestB[B] = Val;
-        }
-      }
-      for (unsigned B : Touched) {
-        RowSum[static_cast<size_t>(A) * KR + B] += BestB[B];
-        BestB[B] = 0.0;
-      }
-    }
-  }
-  {
-    std::vector<double> BestA(KL, 0.0);
-    std::vector<unsigned> Touched;
-    Touched.reserve(KL);
-    for (unsigned V = 0; V < NR; ++V) {
-      unsigned B = TileOfPosR[PosR[V]];
-      Touched.clear();
-      for (unsigned M : VToCands[V]) {
-        unsigned U = Inst.Cands[M].U;
-        unsigned A = TileOfPosL[PosL[U]];
-        double Val = std::max(0.0, Inst.Cands[M].B);
-        if (!ExitCredit.empty()) {
-          auto It = ExitCredit.find(packPair(U, V));
-          if (It != ExitCredit.end())
-            Val += It->second;
-        }
-        if (Val > BestA[A]) {
-          if (BestA[A] == 0.0)
-            Touched.push_back(A);
-          BestA[A] = Val;
-        }
-      }
-      for (unsigned A : Touched) {
-        ColSum[static_cast<size_t>(A) * KR + B] += BestA[A];
-        BestA[A] = 0.0;
-      }
-    }
-  }
-
-  // Coarse O(KL * KR) monotone Needleman-Wunsch alignment over micro-tiles.
-  const size_t Stride = KR + 1;
-  std::vector<double> DP(static_cast<size_t>(KL + 1) * Stride, 0.0);
-  std::vector<uint8_t> Back(static_cast<size_t>(KL + 1) * Stride, 0);
-  for (unsigned A = 0; A < KL; ++A) {
-    for (unsigned B = 0; B < KR; ++B) {
-      double Sim = std::min(RowSum[static_cast<size_t>(A) * KR + B],
-                            ColSum[static_cast<size_t>(A) * KR + B]);
-      double DiagPenalty =
-          1e-4 * std::abs(static_cast<double>(A) / KL -
-                          static_cast<double>(B) / KR);
-      double MatchVal = (Sim > 0.0) ? (Sim - DiagPenalty) : -1e-9;
-
-      double Best = DP[static_cast<size_t>(A) * Stride + (B + 1)];
-      uint8_t Dir = 1; // skip L tile A
-      double SkipR = DP[static_cast<size_t>(A + 1) * Stride + B];
-      if (SkipR > Best) {
-        Best = SkipR;
-        Dir = 2; // skip R tile B
-      }
-      double Match = DP[static_cast<size_t>(A) * Stride + B] + MatchVal;
-      if (Match > Best) {
-        Best = Match;
-        Dir = 3; // align (A, B)
-      }
-      DP[static_cast<size_t>(A + 1) * Stride + (B + 1)] = Best;
-      Back[static_cast<size_t>(A + 1) * Stride + (B + 1)] = Dir;
-    }
-  }
-
-  std::vector<std::pair<unsigned, unsigned>> AlignedTiles;
-  {
-    unsigned A = KL, B = KR;
-    while (A > 0 && B > 0) {
-      uint8_t Dir = Back[static_cast<size_t>(A) * Stride + B];
-      if (Dir == 3) {
-        double Sim = std::min(RowSum[static_cast<size_t>(A - 1) * KR + (B - 1)],
-                              ColSum[static_cast<size_t>(A - 1) * KR + (B - 1)]);
-        if (Sim > 0.0)
-          AlignedTiles.push_back({A - 1, B - 1});
-        --A;
-        --B;
-      } else if (Dir == 1) {
-        --A;
-      } else {
-        --B;
-      }
-    }
-    std::reverse(AlignedTiles.begin(), AlignedTiles.end());
-  }
-
+  auto AlignedTiles = alignMicroTilesDP(Inst, PosL, PosR, TilesL, TilesR,
+                                        TileOfPosL, TileOfPosR, UToCands,
+                                        VToCands);
   if (AlignedTiles.empty()) {
     Res.Sol = deriveFullSolution(Inst, {}, Cfg);
     return Res;
   }
 
-  // Coalesce consecutive aligned micro-tiles into contiguous convex windows.
-  struct Window {
-    unsigned TileL0, TileL1, TileR0, TileR1;
-    unsigned PosL0, PosL1, PosR0, PosR1;
-  };
-  auto countCandsInTileBox = [&](unsigned TL0, unsigned TL1, unsigned TR0,
-                                 unsigned TR1) -> unsigned {
-    unsigned Sum = 0;
-    for (unsigned A = TL0; A <= TL1; ++A)
-      for (unsigned B = TR0; B <= TR1; ++B)
-        Sum += TileCandCnt[static_cast<size_t>(A) * KR + B];
-    return Sum;
-  };
-
-  const unsigned MaxAsymLen = 4 * WinMaxInsts;
-  std::vector<Window> Windows;
-  Window Cur{AlignedTiles[0].first,
-             AlignedTiles[0].first,
-             AlignedTiles[0].second,
-             AlignedTiles[0].second,
-             TilesL[AlignedTiles[0].first].Start,
-             TilesL[AlignedTiles[0].first].End,
-             TilesR[AlignedTiles[0].second].Start,
-             TilesR[AlignedTiles[0].second].End};
-  for (size_t I = 1; I < AlignedTiles.size(); ++I) {
-    unsigned NA = AlignedTiles[I].first;
-    unsigned NB = AlignedTiles[I].second;
-    unsigned NewPosL1 = TilesL[NA].End;
-    unsigned NewPosR1 = TilesR[NB].End;
-    unsigned GapL = TilesL[NA].Start - Cur.PosL1 - 1;
-    unsigned GapR = TilesR[NB].Start - Cur.PosR1 - 1;
-    unsigned NewLenL = NewPosL1 - Cur.PosL0 + 1;
-    unsigned NewLenR = NewPosR1 - Cur.PosR0 + 1;
-
-    bool PrevEndedNS =
-        (TilesL[Cur.TileL1].EndsAtNonSpec && TilesR[Cur.TileR1].EndsAtNonSpec &&
-         std::max(Cur.PosL1 - Cur.PosL0 + 1, Cur.PosR1 - Cur.PosR0 + 1) >=
-             WinMaxInsts / 2);
-
-    bool CanMerge =
-        !PrevEndedNS && GapL <= TileSize && GapR <= TileSize &&
-        std::min(NewLenL, NewLenR) <= WinMaxInsts &&
-        std::max(NewLenL, NewLenR) <= MaxAsymLen &&
-        countCandsInTileBox(Cur.TileL0, NA, Cur.TileR0, NB) <= WinMaxCands;
-    if (CanMerge) {
-      Cur.TileL1 = NA;
-      Cur.TileR1 = NB;
-      Cur.PosL1 = NewPosL1;
-      Cur.PosR1 = NewPosR1;
-    } else {
-      Windows.push_back(Cur);
-      Cur = {NA,
-             NA,
-             NB,
-             NB,
-             TilesL[NA].Start,
-             TilesL[NA].End,
-             TilesR[NB].Start,
-             TilesR[NB].End};
-    }
-  }
-  Windows.push_back(Cur);
-
-  // Expand each window into adjacent unused tile gaps while preserving strict
-  // disjointness & monotonicity so asymmetric blocks do not drop scattered
-  // matches on the larger side.
-  for (size_t I = 0; I < Windows.size(); ++I) {
-    unsigned MinTL = (I == 0) ? 0u : (Windows[I - 1].TileL1 + 1);
-    unsigned MaxTL =
-        (I + 1 == Windows.size())
-            ? (KL - 1)
-            : (Windows[I].TileL1 +
-               (Windows[I + 1].TileL0 - Windows[I].TileL1 - 1) / 2);
-    unsigned MinTR = (I == 0) ? 0u : (Windows[I - 1].TileR1 + 1);
-    unsigned MaxTR =
-        (I + 1 == Windows.size())
-            ? (KR - 1)
-            : (Windows[I].TileR1 +
-               (Windows[I + 1].TileR0 - Windows[I].TileR1 - 1) / 2);
-
-    auto tryExpandL = [&](unsigned NewTL0, unsigned NewTL1) -> bool {
-      unsigned LenL = TilesL[NewTL1].End - TilesL[NewTL0].Start + 1;
-      if (LenL > MaxAsymLen)
-        return false;
-      if (countCandsInTileBox(NewTL0, NewTL1, Windows[I].TileR0,
-                              Windows[I].TileR1) > WinMaxCands)
-        return false;
-      Windows[I].TileL0 = NewTL0;
-      Windows[I].TileL1 = NewTL1;
-      Windows[I].PosL0 = TilesL[NewTL0].Start;
-      Windows[I].PosL1 = TilesL[NewTL1].End;
-      return true;
-    };
-    auto tryExpandR = [&](unsigned NewTR0, unsigned NewTR1) -> bool {
-      unsigned LenR = TilesR[NewTR1].End - TilesR[NewTR0].Start + 1;
-      if (LenR > MaxAsymLen)
-        return false;
-      if (countCandsInTileBox(Windows[I].TileL0, Windows[I].TileL1, NewTR0,
-                              NewTR1) > WinMaxCands)
-        return false;
-      Windows[I].TileR0 = NewTR0;
-      Windows[I].TileR1 = NewTR1;
-      Windows[I].PosR0 = TilesR[NewTR0].Start;
-      Windows[I].PosR1 = TilesR[NewTR1].End;
-      return true;
-    };
-
-    bool Grew = true;
-    while (Grew) {
-      Grew = false;
-      if (Windows[I].TileL0 > MinTL &&
-          tryExpandL(Windows[I].TileL0 - 1, Windows[I].TileL1))
-        Grew = true;
-      if (Windows[I].TileL1 < MaxTL &&
-          tryExpandL(Windows[I].TileL0, Windows[I].TileL1 + 1))
-        Grew = true;
-      if (Windows[I].TileR0 > MinTR &&
-          tryExpandR(Windows[I].TileR0 - 1, Windows[I].TileR1))
-        Grew = true;
-      if (Windows[I].TileR1 < MaxTR &&
-          tryExpandR(Windows[I].TileR0, Windows[I].TileR1 + 1))
-        Grew = true;
-    }
-  }
+  auto Windows = buildAlignedWindows(AlignedTiles, TilesL, TilesR, TileCandCnt,
+                                     TileSize, WinMaxInsts, WinMaxCands);
 
   std::vector<std::vector<unsigned>> OutEdgesL(NL), OutEdgesR(NR);
   for (const auto &E : Inst.EdgesL)
@@ -1760,165 +1855,18 @@ static ChunkMILPRes solveStage1ChunkedMILP(const Stage1Instance &Inst,
   std::unordered_set<uint64_t> MergedPairs;
   std::vector<uint8_t> PaidSelects(NumS, 0);
   std::vector<unsigned> AllChosen;
-
   std::vector<int> GlobalToLocalL(NL, -1), GlobalToLocalR(NR, -1);
   std::vector<int> GlobalToLocalSel(NumS, -1);
 
   FullILPConfig SubCfg = Cfg;
-  SubCfg.MaxMipNodes = WinMaxNodes;
+  SubCfg.MaxMipNodes = Cfg.ChunkWinMaxMipNodes;
 
   Res.NumWindows = static_cast<unsigned>(Windows.size());
-  for (const auto &W : Windows) {
-    const unsigned SubNL = W.PosL1 - W.PosL0 + 1;
-    const unsigned SubNR = W.PosR1 - W.PosR0 + 1;
-
-    Stage1Instance SubInst;
-    SubInst.Fn = Inst.Fn;
-    SubInst.NL = SubNL;
-    SubInst.NR = SubNR;
-    SubInst.NonSpecL.assign(SubNL, 0);
-    SubInst.NonSpecR.assign(SubNR, 0);
-    SubInst.GuardScoresL.assign(SubNL, 0);
-    SubInst.GuardScoresR.assign(SubNR, 0);
-
-    for (unsigned LU = 0; LU < SubNL; ++LU) {
-      unsigned U = OrdL[W.PosL0 + LU];
-      GlobalToLocalL[U] = static_cast<int>(LU);
-      if (U < Inst.NonSpecL.size())
-        SubInst.NonSpecL[LU] = Inst.NonSpecL[U];
-      if (U < Inst.GuardScoresL.size())
-        SubInst.GuardScoresL[LU] = Inst.GuardScoresL[U];
-    }
-    for (unsigned RV = 0; RV < SubNR; ++RV) {
-      unsigned V = OrdR[W.PosR0 + RV];
-      GlobalToLocalR[V] = static_cast<int>(RV);
-      if (V < Inst.NonSpecR.size())
-        SubInst.NonSpecR[RV] = Inst.NonSpecR[V];
-      if (V < Inst.GuardScoresR.size())
-        SubInst.GuardScoresR[RV] = Inst.GuardScoresR[V];
-    }
-
-    for (unsigned LU = 0; LU < SubNL; ++LU) {
-      unsigned U = OrdL[W.PosL0 + LU];
-      for (unsigned Dst : OutEdgesL[U]) {
-        int LDst = GlobalToLocalL[Dst];
-        if (LDst >= 0)
-          SubInst.EdgesL.push_back({LU, static_cast<unsigned>(LDst)});
-      }
-    }
-    for (unsigned RV = 0; RV < SubNR; ++RV) {
-      unsigned V = OrdR[W.PosR0 + RV];
-      for (unsigned Dst : OutEdgesR[V]) {
-        int RDst = GlobalToLocalR[Dst];
-        if (RDst >= 0)
-          SubInst.EdgesR.push_back({RV, static_cast<unsigned>(RDst)});
-      }
-    }
-
-    std::vector<unsigned> LocalToGlobalCand;
-    std::vector<unsigned> LocalToGlobalSel;
-    auto getOrAddLocalSel = [&](unsigned GS) -> unsigned {
-      if (GlobalToLocalSel[GS] >= 0)
-        return static_cast<unsigned>(GlobalToLocalSel[GS]);
-      const auto &OrigS = Inst.Selects[GS];
-      Stage1Select LS;
-      LS.Sigma = OrigS.Sigma;
-      if (OrigS.ProdU >= 0 && OrigS.ProdV >= 0) {
-        int LPU = GlobalToLocalL[static_cast<unsigned>(OrigS.ProdU)];
-        int RPV = GlobalToLocalR[static_cast<unsigned>(OrigS.ProdV)];
-        if (LPU >= 0 && RPV >= 0) {
-          LS.ProdU = LPU;
-          LS.ProdV = RPV;
-          LS.IsExit = OrigS.IsExit;
-        } else {
-          LS.ProdU = -1;
-          LS.ProdV = -1;
-          LS.IsExit = false;
-        }
-      }
-      unsigned Idx = static_cast<unsigned>(SubInst.Selects.size());
-      SubInst.Selects.push_back(LS);
-      LocalToGlobalSel.push_back(GS);
-      GlobalToLocalSel[GS] = static_cast<int>(Idx);
-      return Idx;
-    };
-
-    for (unsigned LU = 0; LU < SubNL; ++LU) {
-      unsigned U = OrdL[W.PosL0 + LU];
-      for (unsigned GM : UToCands[U]) {
-        const auto &GC = Inst.Cands[GM];
-        int RV = GlobalToLocalR[GC.V];
-        if (RV < 0)
-          continue;
-        Stage1Cand LC;
-        LC.U = LU;
-        LC.V = static_cast<unsigned>(RV);
-        LC.O = GC.O;
-        LC.B = GC.B;
-        for (unsigned GS : GC.Reqs) {
-          if (PaidSelects[GS])
-            continue;
-          const auto &OrigS = Inst.Selects[GS];
-          if (OrigS.ProdU >= 0 && OrigS.ProdV >= 0 &&
-              MergedPairs.count(packPair(static_cast<unsigned>(OrigS.ProdU),
-                                         static_cast<unsigned>(OrigS.ProdV))))
-            continue;
-          LC.Reqs.push_back(getOrAddLocalSel(GS));
-        }
-        SubInst.Cands.push_back(std::move(LC));
-        LocalToGlobalCand.push_back(GM);
-      }
-    }
-
-    for (unsigned GS : ExitSelects) {
-      if (PaidSelects[GS])
-        continue;
-      const auto &OrigS = Inst.Selects[GS];
-      if (GlobalToLocalL[static_cast<unsigned>(OrigS.ProdU)] >= 0 &&
-          GlobalToLocalR[static_cast<unsigned>(OrigS.ProdV)] >= 0)
-        getOrAddLocalSel(GS);
-    }
-
-    if (!SubInst.Cands.empty()) {
-      const unsigned SubNumC = static_cast<unsigned>(SubInst.Cands.size());
-      std::vector<std::vector<unsigned>> SubUToC(SubNL), SubVToC(SubNR);
-      std::map<std::pair<unsigned, unsigned>, std::vector<unsigned>>
-          SubPairToC;
-      for (unsigned LM = 0; LM < SubNumC; ++LM) {
-        unsigned LU = SubInst.Cands[LM].U, RV = SubInst.Cands[LM].V;
-        SubUToC[LU].push_back(LM);
-        SubVToC[RV].push_back(LM);
-        SubPairToC[{LU, RV}].push_back(LM);
-      }
-      TighteningInfo SubTight =
-          computeTighteningInfo(SubInst, SubUToC, SubVToC);
-      Stage1OldRes SubR = solveStage1OldILP(SubInst, SubUToC, SubVToC,
-                                            SubPairToC, SubTight, SubCfg,
-                                            WinMaxLpIters, T0);
-      Res.MipNodes += SubR.MipNodes;
-      Res.LpIters += SubR.LpIters;
-      if (SubR.Optimal)
-        Res.OptWindows++;
-      if (SubR.Sol.Valid) {
-        for (unsigned LM : SubR.Sol.ChosenCands) {
-          unsigned GM = LocalToGlobalCand[LM];
-          AllChosen.push_back(GM);
-          MergedPairs.insert(packPair(Inst.Cands[GM].U, Inst.Cands[GM].V));
-        }
-        for (unsigned LS = 0; LS < SubR.Sol.Y.size(); ++LS) {
-          if (SubR.Sol.Y[LS])
-            PaidSelects[LocalToGlobalSel[LS]] = 1;
-        }
-      }
-    }
-
-    for (unsigned LU = 0; LU < SubNL; ++LU)
-      GlobalToLocalL[OrdL[W.PosL0 + LU]] = -1;
-    for (unsigned RV = 0; RV < SubNR; ++RV)
-      GlobalToLocalR[OrdR[W.PosR0 + RV]] = -1;
-    for (unsigned GS : LocalToGlobalSel)
-      GlobalToLocalSel[GS] = -1;
-  }
+  for (const auto &W : Windows)
+    solveWindowExactMILP(Inst, W, OrdL, OrdR, UToCands, OutEdgesL, OutEdgesR,
+                         ExitSelects, SubCfg, Cfg.ChunkWinMaxLpIters, T0,
+                         GlobalToLocalL, GlobalToLocalR, GlobalToLocalSel,
+                         MergedPairs, PaidSelects, AllChosen, Res);
 
   Res.Sol = deriveFullSolution(Inst, AllChosen, Cfg);
   return Res;
@@ -2000,7 +1948,7 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
   // Large-block path: anchor-aligned segmented sequential exact MILP.
   if (CompatPairCount > Cfg.ChunkCandThresh || NumC > Cfg.ChunkCandThresh ||
       std::max(NL, NR) > Cfg.ChunkMaxN) {
-    ChunkMILPRes CR = solveStage1ChunkedMILP(Inst, Cfg, T0);
+    ChunkMILPRes CR = solveChunkedMILP(Inst, Cfg, T0);
     if (!CR.Sol.Valid)
       CR.Sol = deriveFullSolution(Inst, {}, Cfg);
     std::string St = "ChunkMILP(" + std::to_string(CR.OptWindows) + "/" +
@@ -2033,32 +1981,33 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
     return std::max<int64_t>(8000, std::min(Cfg.MaxLpIters, Scaled));
   }();
 
-  Stage1OldRes OldR = solveStage1OldILP(Inst, UToCands, VToCands, PairToCands,
-                                        Tight, Cfg, EffMaxLpIters, T0);
+  ExactMILPRes ExactR = solveExactMILP(Inst, UToCands, VToCands, PairToCands,
+                                       Tight, Cfg, EffMaxLpIters, T0);
 
-  if (OldR.Sol.Valid && OldR.Sol.FeasibleHmax) {
-    std::string St = OldR.Optimal
-                         ? (OldR.UsedTopo ? "Optimal+TOPO" : "Optimal")
-                         : ("Limit(" + OldR.LimitHit + ")");
+  if (ExactR.Sol.Valid && ExactR.Sol.FeasibleHmax) {
+    std::string St = ExactR.Optimal
+                         ? (ExactR.UsedTopo ? "Optimal+TOPO" : "Optimal")
+                         : ("Limit(" + ExactR.LimitHit + ")");
     return emitAudit(makeResultFromDerived(
-                         Inst, OldR.Sol, St, OldR.Optimal,
-                         /*UsedChunking=*/false, OldR.LimitHit,
-                         OldR.DualBound + Kappa0, OldR.MipNodes, OldR.LpIters,
-                         T0),
-                     TotalNonSpec, OldR.Sol.ObjFull2Way, OldR.MatchableNodes,
-                     OldR.CutRounds, OldR.TotalCyclesCut);
+                         Inst, ExactR.Sol, St, ExactR.Optimal,
+                         /*UsedChunking=*/false, ExactR.LimitHit,
+                         ExactR.DualBound + Kappa0, ExactR.MipNodes,
+                         ExactR.LpIters, T0),
+                     TotalNonSpec, ExactR.Sol.ObjFull2Way,
+                     ExactR.MatchableNodes, ExactR.CutRounds,
+                     ExactR.TotalCyclesCut);
   }
 
   // Fallback to segmented sequential MILP if global MILP failed to obtain a
   // feasible solution within budget or exceeded Hmax.
-  ChunkMILPRes CR = solveStage1ChunkedMILP(Inst, Cfg, T0);
+  ChunkMILPRes CR = solveChunkedMILP(Inst, Cfg, T0);
   if (!CR.Sol.Valid)
     CR.Sol = deriveFullSolution(Inst, {}, Cfg);
-  std::string FbReason = OldR.LimitHit;
+  std::string FbReason = ExactR.LimitHit;
   if (FbReason == "none") {
-    if (OldR.Infeasible)
+    if (ExactR.Infeasible)
       FbReason = "infeasible";
-    else if (OldR.Sol.Valid && !OldR.Sol.FeasibleHmax)
+    else if (ExactR.Sol.Valid && !ExactR.Sol.FeasibleHmax)
       FbReason = "hmax";
   }
   std::string St = "ChunkFallback(" + FbReason + "," +
@@ -2066,18 +2015,12 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
                    std::to_string(CR.NumWindows) + ")";
   return emitAudit(makeResultFromDerived(
                        Inst, CR.Sol, St, /*Certified=*/false,
-                       /*UsedChunking=*/true, FbReason, OldR.DualBound + Kappa0,
-                       OldR.MipNodes + CR.MipNodes, OldR.LpIters + CR.LpIters,
-                       T0),
-                   TotalNonSpec, CR.Sol.ObjFull2Way, OldR.MatchableNodes,
-                   OldR.CutRounds, OldR.TotalCyclesCut);
+                       /*UsedChunking=*/true, FbReason,
+                       ExactR.DualBound + Kappa0, ExactR.MipNodes + CR.MipNodes,
+                       ExactR.LpIters + CR.LpIters, T0),
+                   TotalNonSpec, CR.Sol.ObjFull2Way, ExactR.MatchableNodes,
+                   ExactR.CutRounds, ExactR.TotalCyclesCut);
 #endif
-}
-
-FullILPResult FullILPStage1Solver::solve(const Stage1Instance &Inst,
-                                         unsigned CompatPairCount,
-                                         const FullILPConfig &Cfg) const {
-  return solveFullILP2Way(Inst, CompatPairCount, Cfg);
 }
 
 } // namespace darm_stage1

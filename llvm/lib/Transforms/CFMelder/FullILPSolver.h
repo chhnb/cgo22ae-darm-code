@@ -220,24 +220,6 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
                                unsigned CompatPairCount,
                                const FullILPConfig &Cfg);
 
-/// Unified Stage-1 solver interface: takes a canonical Stage1Instance and
-/// returns a Stage-1 matching and direct 2-way guard/layer schedule.
-class Stage1Solver {
-public:
-  virtual ~Stage1Solver() = default;
-  virtual FullILPResult solve(const Stage1Instance &Inst,
-                              unsigned CompatPairCount,
-                              const FullILPConfig &Cfg) const = 0;
-};
-
-/// Exact 2-way guard-segment MILP solver (HiGHS) with anchor-aligned segmented
-/// sequential MILP for large blocks.
-class FullILPStage1Solver final : public Stage1Solver {
-public:
-  FullILPResult solve(const Stage1Instance &Inst, unsigned CompatPairCount,
-                      const FullILPConfig &Cfg) const override;
-};
-
 struct DARMPhaseProfile {
   double RecognizeMs = 0.0;
   double PrepareMs = 0.0;
@@ -280,10 +262,8 @@ using ValPair = std::pair<const Value *, const Value *>;
 
 struct Stage1MatchResult {
   SmallVector<PairKey, 64> Matching;
-  unsigned AcyclicComponents = 0;
   double QAPObjective = 0.0;
 };
-using AcyclicQAPResult = Stage1MatchResult;
 
 /// Canonical Stage-1 instance builder for the built-in MILP solver.
 template <typename BlockDDGT, typename CanMatchFn, typename IsCommFn,
