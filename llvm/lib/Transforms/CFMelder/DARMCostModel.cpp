@@ -48,11 +48,6 @@ cl::opt<double> OptModelOccupancy(
     cl::desc("Fixed gfx906 model occupancy O (waves/SIMD in [1.0, 8.5333], "
              "default 2.0) used by the cycle cost model"));
 
-// --- Solver iteration knob ---
-cl::opt<unsigned> OptLagrangianMaxIters(
-    "darm-lag-iters", cl::init(50), cl::Hidden,
-    cl::desc("Max Polyak subgradient iterations in LagrangianFlowMatcher"));
-
 // gfx906 occupancy interpolation grid (waves/SIMD).
 constexpr unsigned kOccGridSize = 6;
 constexpr double kOccGrid[kOccGridSize] = {
@@ -263,7 +258,6 @@ DARMCostModel llvm::getDARMCostModel() {
   M.MinNetGainThreshold = 0.0;
   M.MaxBranchSplitsPerBlock = 16;
   M.EnableBranchCoalescing = true;
-  M.LagrangianMaxIters = OptLagrangianMaxIters;
   return M;
 }
 

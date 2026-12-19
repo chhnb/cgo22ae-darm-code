@@ -6,7 +6,7 @@
 
 ```text
 .
-├── llvm/lib/Transforms/CFMelder/   # 周期成本模型、DDG-MILP/LagFlow、多路贪心调度
+├── llvm/lib/Transforms/CFMelder/   # 周期成本模型、DDG-MILP（全局+分段）、多路贪心调度
 ├── calibration/                    # gfx906 周期 / ISA / Guard 微基准校准脚本
 ├── test_b2b/                       # 30 项 FileCheck 回归测试
 └── release/

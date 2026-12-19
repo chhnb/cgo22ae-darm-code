@@ -205,7 +205,6 @@ struct DARMCostModel {
   // --- Solver structural knobs ---
   unsigned MaxBranchSplitsPerBlock = 16;// Max guarded branch segments HMAX per B2B merge
   bool EnableBranchCoalescing = true;   // Coalesce legally reorderable fragmented BRANCH segments
-  unsigned LagrangianMaxIters = 50;     // Max Polyak subgradient iterations in LagFlow solver
 
   /// Single canonical objective function shared by Stage-1 ILP, Stage-2 B2B,
   /// and Region-level B2B/R2R/B2R evaluation (in dynamic wavefront-count units):

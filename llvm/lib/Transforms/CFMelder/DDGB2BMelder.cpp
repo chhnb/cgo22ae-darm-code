@@ -3,7 +3,6 @@
 #include "DDGB2BMelder.h"
 #include "DARMCostModel.h"
 #include "FullILPSolver.h"
-#include "LagrangianFlowMatcher.h"
 #include "CFMelderUtils.h"
 #include "InstructionMatch.h"
 #include "llvm/ADT/DenseSet.h"
@@ -38,11 +37,6 @@ cl::opt<bool> SkipUniformBranchInDDG(
     "darm-skip-uniform-branch", cl::init(true), cl::Hidden,
     cl::desc("Skip branches proven uniform by GPUDivergenceAnalysis in DDG mode"));
 
-static cl::opt<bool> UseBuiltinILP(
-    "darm-use-builtin-ilp", cl::init(true), cl::Hidden,
-    cl::desc("Use built-in HiGHS C++ 2-way ILP solver on the main path "
-             "(auto-falls back to LagFlow if HiGHS unavailable or limit hit)"));
-
 static cl::opt<int64_t> ILPMaxLpIters(
     "darm-ilp-max-lp-iters", cl::init(120000), cl::Hidden,
     cl::desc("Primary deterministic per-block base LP simplex-iteration budget "
@@ -51,8 +45,7 @@ static cl::opt<int64_t> ILPMaxLpIters(
 static cl::opt<int64_t> ILPFnMaxLpIters(
     "darm-ilp-fn-max-lp-iters", cl::init(400000), cl::Hidden,
     cl::desc("Deterministic per-function cumulative LP simplex-iteration "
-             "budget across all ILP blocks (0 = unlimited; excess falls back "
-             "to LagFlow)"));
+             "budget across all ILP blocks (0 = unlimited)"));
 
 static cl::opt<int64_t> ILPMaxNodes(
     "darm-ilp-max-nodes", cl::init(2000), cl::Hidden,
@@ -63,13 +56,22 @@ static cl::opt<double> ILPTimeLimit(
     cl::desc("Hard wall-clock safety cap (seconds, min 600s) for built-in "
              "HiGHS solver; aborts via report_fatal_error if exceeded"));
 
-static cl::opt<unsigned> ILPMaxCands(
-    "darm-ilp-max-cands", cl::init(25000), cl::Hidden,
-    cl::desc("Max compatible pair count |P| for ILP (larger blocks fall back to LagFlow)"));
+static cl::opt<unsigned> ILPChunkCandThresh(
+    "darm-ilp-chunk-cands", cl::init(2500), cl::Hidden,
+    cl::desc("Max candidate count |P| for direct global MILP (larger blocks use "
+             "anchor-aligned segmented sequential MILP)"));
 
-static cl::opt<bool> ILPSkipStep0(
-    "darm-ilp-skip-step0", cl::init(false), cl::Hidden,
-    cl::desc("Ablation: skip Step-0 LR-MinCut fast certification and warm start, run MILP directly"));
+static cl::opt<unsigned> ILPChunkMaxN(
+    "darm-ilp-chunk-max-n", cl::init(200), cl::Hidden,
+    cl::desc("Max block instruction count max(NL, NR) for direct global MILP"));
+
+static cl::opt<unsigned> ILPChunkWinInsts(
+    "darm-ilp-chunk-win-insts", cl::init(96), cl::Hidden,
+    cl::desc("Target max instructions per aligned window in segmented MILP"));
+
+static cl::opt<unsigned> ILPChunkWinCands(
+    "darm-ilp-chunk-win-cands", cl::init(2400), cl::Hidden,
+    cl::desc("Max candidate count per aligned window in segmented MILP"));
 
 static cl::opt<unsigned> ParallelJobs(
     "darm-parallel-jobs", cl::init(1), cl::Hidden,
@@ -1230,14 +1232,7 @@ static void solveB2BStage1Matching(
     DirectILPPlan &OutDirectPlan) {
   if (S1Inst.Cands.empty())
     return;
-  const auto ProfT0 = std::chrono::steady_clock::now();
-
-  const bool UseILP = UseBuiltinILP && darm_stage1::isBuiltinHiGHSAvailable();
   const darm_stage1::FullILPStage1Solver ILPSolver;
-  const darm_stage1::LagFlowStage1Solver LagSolver;
-  const darm_stage1::Stage1Solver &Solver =
-      UseILP ? static_cast<const darm_stage1::Stage1Solver &>(ILPSolver)
-             : static_cast<const darm_stage1::Stage1Solver &>(LagSolver);
 
   darm_stage1::FullILPConfig ICfg;
   ICfg.IsCanonicalDiamond = Ctx.IsCanonicalDiamond;
@@ -1247,11 +1242,12 @@ static void solveB2BStage1Matching(
   ICfg.RetainedExtra2Way = Ctx.CM.CostRetainedSplit2Way - ICfg.CostSplit2Way;
   ICfg.OuterBranchCredit = Ctx.OuterBrNorm;
   ICfg.MaxBranchSplits = Ctx.CM.MaxBranchSplitsPerBlock;
-  ICfg.LagMaxIters = Ctx.CM.LagrangianMaxIters;
   ICfg.MaxMipNodes = ILPMaxNodes.getValue();
   ICfg.SafetyTimeoutSec = std::max(600.0, ILPTimeLimit.getValue());
-  ICfg.MaxCompatPairs = ILPMaxCands.getValue();
-  ICfg.SkipStep0 = ILPSkipStep0.getValue();
+  ICfg.ChunkCandThresh = ILPChunkCandThresh.getValue();
+  ICfg.ChunkMaxN = ILPChunkMaxN.getValue();
+  ICfg.ChunkWinMaxInsts = ILPChunkWinInsts.getValue();
+  ICfg.ChunkWinMaxCands = ILPChunkWinCands.getValue();
   ICfg.AuditStats = ILPAuditStats.getValue();
 
   std::string HashHex;
@@ -1262,8 +1258,7 @@ static void solveB2BStage1Matching(
     HashHex = darm_stage1::computeStage1StructuralHash(
         S1Inst, Ctx.IsCanonicalDiamond);
     std::string CacheKey =
-        HashHex + "|" + (UseILP ? "1" : "0") + "|" +
-        (Ctx.IsCanonicalDiamond ? "1" : "0") + "|" +
+        HashHex + "|" + (Ctx.IsCanonicalDiamond ? "1" : "0") + "|" +
         std::to_string(static_cast<int64_t>(
             std::llround(S1Inst.UnmodeledExitSel * 1000.0))) +
         "|" +
@@ -1274,7 +1269,10 @@ static void solveB2BStage1Matching(
             static_cast<int64_t>(std::llround(Ctx.NMerged * 100.0))) +
         "|" + std::to_string(ILPMaxLpIters.getValue()) + "|" +
         std::to_string(ILPMaxNodes.getValue()) + "|" +
-        (ICfg.SkipStep0 ? "1" : "0");
+        std::to_string(ICfg.ChunkCandThresh) + "|" +
+        std::to_string(ICfg.ChunkMaxN) + "|" +
+        std::to_string(ICfg.ChunkWinMaxInsts) + "|" +
+        std::to_string(ICfg.ChunkWinMaxCands);
 
     if (PassState) {
       auto ItC = PassState->ILPCache.find(CacheKey);
@@ -1292,7 +1290,7 @@ static void solveB2BStage1Matching(
           const int64_t FnCap = ILPFnMaxLpIters.getValue();
           const int64_t BlkCap = ILPMaxLpIters.getValue();
           bool BudgetMatch =
-              (!UseILP || FnCap <= 0 ||
+              (FnCap <= 0 ||
                (BlkCap > 0 && PassState->FnILPLpItersUsed < FnCap &&
                 (FnCap - PassState->FnILPLpItersUsed) >= BlkCap));
           if (BudgetMatch) {
@@ -1300,8 +1298,7 @@ static void solveB2BStage1Matching(
             PassState->PrefetchCache.erase(ItP);
             UsedPrefetch = true;
             darm_stage1::gDARMProf.Stage1SolveCalls++;
-            if (UseILP)
-              PassState->FnILPLpItersUsed += Res.LpIters;
+            PassState->FnILPLpItersUsed += Res.LpIters;
             if (ICfg.AuditStats && !Res.AuditLine.empty())
               llvm::errs() << Res.AuditLine;
           }
@@ -1309,27 +1306,20 @@ static void solveB2BStage1Matching(
       }
       if (UsedPrefetch) {
         // Already solved in deterministic parallel batch with identical MaxLpIters
-      } else if (!UseILP) {
-        darm_stage1::gDARMProf.Stage1SolveCalls++;
-        const auto SolT0 = std::chrono::steady_clock::now();
-        Res = LagSolver.solve(S1Inst, CompatPairCount, ICfg);
-        darm_stage1::gDARMProf.Stage1SolveMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - SolT0).count();
       } else {
         int64_t LocalFallbackUsed = 0;
         int64_t &FnUsed =
             PassState ? PassState->FnILPLpItersUsed : LocalFallbackUsed;
         const int64_t FnCap = ILPFnMaxLpIters.getValue();
         if (FnCap > 0 && FnUsed >= FnCap) {
-          Res = LagSolver.solve(S1Inst, CompatPairCount, ICfg);
+          Res.Valid = false;
           Res.Certified = false;
-          Res.FallbackLag = true;
-          Res.Status = "FallbackLag(fn_budget)";
+          Res.Status = "BudgetExhausted(fn_budget)";
           Res.LimitHit = "fn_budget";
           if (ICfg.AuditStats) {
             llvm::errs() << "ILP_AUDIT fn=" << S1Inst.Fn
-                         << " status=FallbackLag(fn_budget) keff_full=0 keff=0"
-                         << " stage2=0 step1_obj=0.0000 obj="
-                         << llvm::format("%.4f", Res.ObjFull)
+                         << " status=BudgetExhausted(fn_budget) keff_full=0 keff=0"
+                         << " stage2=0 step1_obj=0.0000 obj=0.0000"
                          << " h=0 n1=0 n2=0 nodes=0 lp=0 ms=0.000\n";
           }
         } else {
@@ -1342,14 +1332,12 @@ static void solveB2BStage1Matching(
           }
           darm_stage1::gDARMProf.Stage1SolveCalls++;
           const auto SolT0 = std::chrono::steady_clock::now();
-          Res = Solver.solve(S1Inst, CompatPairCount, ICfg);
+          Res = ILPSolver.solve(S1Inst, CompatPairCount, ICfg);
           darm_stage1::gDARMProf.Stage1SolveMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - SolT0).count();
           FnUsed += Res.LpIters;
           if (FnCap > 0 && Res.LimitHit == "lp_iters" && FnUsed >= FnCap &&
               (BlkCap <= 0 || Res.LpIters < BlkCap)) {
             Res.LimitHit = "fn_budget";
-            if (Res.FallbackLag)
-              Res.Status = "FallbackLag(fn_budget)";
           }
         }
       }
@@ -1358,11 +1346,8 @@ static void solveB2BStage1Matching(
     }
 
     if (!SilentDryRun && Res.LimitHit == "time_limit") {
-      bool SkippedHiGHS =
-          (Res.LimitHit == "max_cands" || Res.LimitHit == "fn_budget" ||
-           Res.LimitHit == "no_highs");
       double TLRatio =
-          (!SkippedHiGHS && ILPTimeLimit.getValue() > 0.0)
+          (ILPTimeLimit.getValue() > 0.0)
               ? (Res.SolveMs / (ILPTimeLimit.getValue() * 1000.0))
               : 0.0;
       errs() << "ILP_SOLVE hash=" << HashHex << " fn=" << S1Inst.Fn
@@ -1377,12 +1362,12 @@ static void solveB2BStage1Matching(
              << " ms=" << format("%.2f", Res.SolveMs)
              << " tl_ratio=" << format("%.4f", TLRatio)
              << " limit=" << Res.LimitHit
-             << " fallback_lag=" << (Res.FallbackLag ? 1 : 0)
+             << " chunked=" << (Res.UsedChunking ? 1 : 0)
              << " cached=" << (WasCached ? 1 : 0) << "\n";
     }
   }
 
-  if (Res.Valid && !Res.FallbackLag) {
+  if (Res.Valid) {
     OutDirectPlan.Valid = true;
     for (size_t I = 0; I < Res.Pairs.size(); ++I) {
       unsigned UU = Res.Pairs[I].first;
@@ -1394,11 +1379,6 @@ static void solveB2BStage1Matching(
     OutDirectPlan.GR.assign(Res.GR.begin(), Res.GR.end());
     OutDirectPlan.HL.assign(Res.HL.begin(), Res.HL.end());
     OutDirectPlan.HR.assign(Res.HR.begin(), Res.HR.end());
-    OutQAPRes.QAPObjective = Res.ObjFull;
-    OutQAPRes.AcyclicComponents = OutQAPRes.Matching.size();
-  } else if (Res.Valid && Res.FallbackLag) {
-    for (const auto &P : Res.Pairs)
-      OutQAPRes.Matching.push_back({P.first, P.second});
     OutQAPRes.QAPObjective = Res.ObjFull;
     OutQAPRes.AcyclicComponents = OutQAPRes.Matching.size();
   }
@@ -3297,7 +3277,6 @@ bool collectB2BStage1Job(
   if (S1Inst.Cands.empty())
     return false;
 
-  const bool UseILP = UseBuiltinILP && darm_stage1::isBuiltinHiGHSAvailable();
   darm_stage1::FullILPConfig ICfg;
   ICfg.IsCanonicalDiamond = Ctx.IsCanonicalDiamond;
   ICfg.CostSplit1Way = Ctx.CM.CostSplit1Way;
@@ -3306,18 +3285,18 @@ bool collectB2BStage1Job(
   ICfg.RetainedExtra2Way = Ctx.CM.CostRetainedSplit2Way - ICfg.CostSplit2Way;
   ICfg.OuterBranchCredit = Ctx.OuterBrNorm;
   ICfg.MaxBranchSplits = Ctx.CM.MaxBranchSplitsPerBlock;
-  ICfg.LagMaxIters = Ctx.CM.LagrangianMaxIters;
   ICfg.MaxMipNodes = ILPMaxNodes.getValue();
   ICfg.SafetyTimeoutSec = std::max(600.0, ILPTimeLimit.getValue());
-  ICfg.MaxCompatPairs = ILPMaxCands.getValue();
-  ICfg.SkipStep0 = ILPSkipStep0.getValue();
+  ICfg.ChunkCandThresh = ILPChunkCandThresh.getValue();
+  ICfg.ChunkMaxN = ILPChunkMaxN.getValue();
+  ICfg.ChunkWinMaxInsts = ILPChunkWinInsts.getValue();
+  ICfg.ChunkWinMaxCands = ILPChunkWinCands.getValue();
   ICfg.AuditStats = ILPAuditStats.getValue();
 
   std::string HashHex = darm_stage1::computeStage1StructuralHash(
       S1Inst, Ctx.IsCanonicalDiamond);
   std::string CacheKey =
-      HashHex + "|" + (UseILP ? "1" : "0") + "|" +
-      (Ctx.IsCanonicalDiamond ? "1" : "0") + "|" +
+      HashHex + "|" + (Ctx.IsCanonicalDiamond ? "1" : "0") + "|" +
       std::to_string(static_cast<int64_t>(
           std::llround(S1Inst.UnmodeledExitSel * 1000.0))) +
       "|" +
@@ -3328,7 +3307,10 @@ bool collectB2BStage1Job(
           static_cast<int64_t>(std::llround(Ctx.NMerged * 100.0))) +
       "|" + std::to_string(ILPMaxLpIters.getValue()) + "|" +
       std::to_string(ILPMaxNodes.getValue()) + "|" +
-      (ICfg.SkipStep0 ? "1" : "0");
+      std::to_string(ICfg.ChunkCandThresh) + "|" +
+      std::to_string(ICfg.ChunkMaxN) + "|" +
+      std::to_string(ICfg.ChunkWinMaxInsts) + "|" +
+      std::to_string(ICfg.ChunkWinMaxCands);
 
   if (PassState->ILPCache.count(CacheKey) ||
       PassState->PrefetchCache.count(CacheKey))
@@ -3338,7 +3320,6 @@ bool collectB2BStage1Job(
   OutJob.Inst = std::move(S1Inst);
   OutJob.CompatPairCount = CompatPairCount;
   OutJob.Cfg = ICfg;
-  OutJob.UseILP = UseILP;
   return true;
 }
 
@@ -3371,7 +3352,7 @@ void prefetchB2BStage1Jobs(std::vector<Stage1BatchJob> &Jobs,
   const int64_t FnCap = ILPFnMaxLpIters.getValue();
   const int64_t BlkCap = ILPMaxLpIters.getValue();
   size_t BatchLen = Unique.size();
-  if (Unique[0].UseILP && FnCap > 0) {
+  if (FnCap > 0) {
     if (BlkCap <= 0 || PassState->FnILPLpItersUsed >= FnCap)
       return;
     int64_t Rem = FnCap - PassState->FnILPLpItersUsed;
@@ -3390,15 +3371,12 @@ void prefetchB2BStage1Jobs(std::vector<Stage1BatchJob> &Jobs,
   for (unsigned T = 0; T < NumThreads; ++T) {
     Workers.emplace_back([T, NumThreads, BatchLen, &Unique, &Results]() {
       const darm_stage1::FullILPStage1Solver ILPSolver;
-      const darm_stage1::LagFlowStage1Solver LagSolver;
       for (size_t I = T; I < BatchLen; I += NumThreads) {
         auto &J = Unique[I];
         darm_stage1::FullILPConfig LocalCfg = J.Cfg;
         LocalCfg.CaptureAuditOnly = J.Cfg.AuditStats;
         LocalCfg.AuditStats = false;
-        Results[I] = J.UseILP
-                         ? ILPSolver.solve(J.Inst, J.CompatPairCount, LocalCfg)
-                         : LagSolver.solve(J.Inst, J.CompatPairCount, LocalCfg);
+        Results[I] = ILPSolver.solve(J.Inst, J.CompatPairCount, LocalCfg);
       }
     });
   }

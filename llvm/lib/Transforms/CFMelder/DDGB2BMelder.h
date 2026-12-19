@@ -240,7 +240,6 @@ struct Stage1BatchJob {
   darm_stage1::Stage1Instance Inst;
   unsigned CompatPairCount = 0;
   darm_stage1::FullILPConfig Cfg;
-  bool UseILP = true;
 };
 
 /// Collect a read-only Stage-1 job for a single-BB canonical pair (no IR mutation).
