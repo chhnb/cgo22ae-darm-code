@@ -22,9 +22,10 @@
 //       the exact unmodified b(m), sigma(s) coefficients.
 //     - General, universally acyclic primal recovery:
 //         * Initial feasible primal via exact O(|C| log NR) topo-ordered
-//           Needleman-Wunsch (NW) monotone alignment;
-//         * Periodic x_bar-guided NW + bucketed Hungarian (with exact cycle
-//           elimination) + exact Dinic skeleton evaluation.
+//           Needleman-Wunsch (NW) monotone alignment + dependency-aware
+//           monotone refinement;
+//         * Periodic x_bar-guided topo-ordered NW + exact Dinic s-t Min-Cut
+//           optimal subset evaluation.
 //
 //===----------------------------------------------------------------------===//
 
@@ -132,80 +133,6 @@ struct DinicSolver {
     return InS;
   }
 };
-
-/// Exact 1-indexed Kuhn-Munkres (Hungarian) maximum-weight partial matching.
-inline std::vector<std::pair<unsigned, unsigned>>
-solveHungarian(unsigned Rows, unsigned Cols,
-               const std::vector<double> &Weights) {
-  std::vector<std::pair<unsigned, unsigned>> Result;
-  if (Rows == 0 || Cols == 0)
-    return Result;
-  bool Transposed = (Rows > Cols);
-  unsigned N = Transposed ? Cols : Rows;
-  unsigned M = Transposed ? Rows : Cols;
-
-  auto rawW = [&](unsigned R, unsigned C) -> double {
-    return Transposed ? Weights[static_cast<size_t>(C) * Cols + R]
-                      : Weights[static_cast<size_t>(R) * Cols + C];
-  };
-
-  std::vector<double> U(N + 1, 0.0), V(M + 1, 0.0);
-  std::vector<unsigned> P(M + 1, 0), Way(M + 1, 0);
-  std::vector<double> MinV(M + 1, 0.0);
-  std::vector<uint8_t> Used(M + 1, 0);
-  const double INF = 1e18;
-
-  for (unsigned I = 1; I <= N; ++I) {
-    P[0] = I;
-    unsigned J0 = 0;
-    std::fill(MinV.begin(), MinV.end(), INF);
-    std::fill(Used.begin(), Used.end(), 0);
-    do {
-      Used[J0] = 1;
-      unsigned I0 = P[J0];
-      double Delta = INF;
-      unsigned J1 = 0;
-      for (unsigned J = 1; J <= M; ++J) {
-        if (Used[J])
-          continue;
-        double W = std::max(0.0, rawW(I0 - 1, J - 1));
-        double Cur = -W - U[I0] - V[J];
-        if (Cur < MinV[J]) {
-          MinV[J] = Cur;
-          Way[J] = J0;
-        }
-        if (MinV[J] < Delta) {
-          Delta = MinV[J];
-          J1 = J;
-        }
-      }
-      for (unsigned J = 0; J <= M; ++J) {
-        if (Used[J]) {
-          U[P[J]] += Delta;
-          V[J] -= Delta;
-        } else {
-          MinV[J] -= Delta;
-        }
-      }
-      J0 = J1;
-    } while (P[J0] != 0);
-    do {
-      unsigned J1 = Way[J0];
-      P[J0] = P[J1];
-      J0 = J1;
-    } while (J0 != 0);
-  }
-
-  for (unsigned J = 1; J <= M; ++J) {
-    if (P[J] != 0) {
-      unsigned R = Transposed ? (J - 1) : (P[J] - 1);
-      unsigned C = Transposed ? (P[J] - 1) : (J - 1);
-      if (Weights[static_cast<size_t>(R) * Cols + C] > 1e-9)
-        Result.push_back({R, C});
-    }
-  }
-  return Result;
-}
 
 /// IR-independent Stage-1 matching instance.
 struct Stage1Cand {
@@ -524,8 +451,8 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
   }
   const unsigned NumComm = CommProdPairs.size();
 
-  // Group compatible pairs into connected bipartite buckets for exact Hungarian
-  // using flat CSR adjacency (preserves exact BFS visitation order).
+  // Group compatible pairs into connected bipartite components (used to place
+  // initial dual bottleneck multipliers on the smaller side of each component).
   std::vector<int> BuckOfL(NL, -1), BuckOfR(NR, -1);
   struct BipBucket {
     std::vector<unsigned> NodesL, NodesR;
@@ -1046,103 +973,6 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
     return BestIter;
   };
 
-  // General Primal Builder B: Bucketed Hungarian restricted to active vertices
-  // (AvgX > 1e-3) and skipping huge dense buckets (R*C > 4096, where O(|C|logN)
-  // NW already runs in <1ms) + exact cycle removal.
-  auto extractHungarianPrimal =
-      [&](const std::vector<double> &CandScores) -> PrimalSol {
-    std::vector<unsigned> RawCands;
-    std::vector<unsigned> RawPairs;
-    std::vector<double> RawScore;
-
-    for (const auto &B : Buckets) {
-      // Collect only active rows/cols with at least one positive candidate score
-      std::vector<unsigned> ActL, ActR;
-      std::unordered_map<unsigned, unsigned> LToRow, RToCol;
-      for (unsigned U : B.NodesL) {
-        for (unsigned PIdx : PairsOfL[U]) {
-          bool Pos = false;
-          for (unsigned CIdx : PairCands[PIdx])
-            if (CandScores[CIdx] > 1e-6) {
-              Pos = true;
-              break;
-            }
-          if (!Pos)
-            continue;
-          unsigned V = Pairs[PIdx].second;
-          if (!LToRow.count(U)) {
-            LToRow[U] = ActL.size();
-            ActL.push_back(U);
-          }
-          if (!RToCol.count(V)) {
-            RToCol[V] = ActR.size();
-            ActR.push_back(V);
-          }
-        }
-      }
-      unsigned R = ActL.size(), C = ActR.size();
-      if (R == 0 || C == 0)
-        continue;
-      if (static_cast<size_t>(R) * C > 4096)
-        continue; // Huge dense bucket: handled cleanly by O(|C|logNR) NW
-
-      std::vector<double> W(static_cast<size_t>(R) * C, -1e9);
-      std::vector<unsigned> BestC(static_cast<size_t>(R) * C, 0);
-      for (unsigned U : ActL) {
-        unsigned I = LToRow[U];
-        for (unsigned PIdx : PairsOfL[U]) {
-          auto ItC = RToCol.find(Pairs[PIdx].second);
-          if (ItC == RToCol.end())
-            continue;
-          unsigned J = ItC->second;
-          double BS = -1e9;
-          unsigned BC = PairCands[PIdx][0];
-          for (unsigned CIdx : PairCands[PIdx]) {
-            if (CandScores[CIdx] > BS) {
-              BS = CandScores[CIdx];
-              BC = CIdx;
-            }
-          }
-          if (BS > 1e-6) {
-            W[static_cast<size_t>(I) * C + J] = BS;
-            BestC[static_cast<size_t>(I) * C + J] = BC;
-          }
-        }
-      }
-      auto BM = solveHungarian(R, C, W);
-      for (const auto &P : BM) {
-        size_t Cell = static_cast<size_t>(P.first) * C + P.second;
-        if (W[Cell] > 1e-6) {
-          unsigned CIdx = BestC[Cell];
-          RawCands.push_back(CIdx);
-          RawPairs.push_back(CandPairIdx[CIdx]);
-          RawScore.push_back(W[Cell]);
-        }
-      }
-    }
-
-    while (true) {
-      auto Cyc = findCyclePairs(RawPairs);
-      if (Cyc.empty())
-        break;
-      std::unordered_set<unsigned> CycSet(Cyc.begin(), Cyc.end());
-      int DropIdx = -1;
-      double MinS = 1e18;
-      for (size_t I = 0; I < RawPairs.size(); ++I) {
-        if (CycSet.count(RawPairs[I]) && RawScore[I] < MinS) {
-          MinS = RawScore[I];
-          DropIdx = static_cast<int>(I);
-        }
-      }
-      if (DropIdx < 0)
-        break;
-      RawCands.erase(RawCands.begin() + DropIdx);
-      RawPairs.erase(RawPairs.begin() + DropIdx);
-      RawScore.erase(RawScore.begin() + DropIdx);
-    }
-    return evaluateSkeletonExact(RawCands);
-  };
-
   // 2. Initial feasible primal via universal NW on raw b(m)
   PrimalSol BestPrimal;
   BestPrimal.ExactObj = 0.0;
@@ -1380,7 +1210,7 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
       }
     }
 
-    // Periodic general primal recovery: x_bar-guided NW + Bucketed Hungarian
+    // Periodic general primal recovery: x_bar-guided topo-ordered NW
     if (Iter == 0 || (Iter % 3 == 2) || Iter + 1 == EffMaxIters) {
       std::vector<double> XBarScore(NumC, 0.0);
       for (unsigned M = 0; M < NumC; ++M) {
@@ -1392,9 +1222,6 @@ inline Stage1LagResult solveStage1Lagrangian(const Stage1Instance &Inst,
       PrimalSol NWR = extractNWPrimal(XBarScore);
       if (NWR.Valid && (!BestPrimal.Valid || NWR.ExactObj > BestPrimal.ExactObj + 1e-7))
         BestPrimal = std::move(NWR);
-      PrimalSol HGR = extractHungarianPrimal(XBarScore);
-      if (HGR.Valid && (!BestPrimal.Valid || HGR.ExactObj > BestPrimal.ExactObj + 1e-7))
-        BestPrimal = std::move(HGR);
     }
 
     if (BestPrimal.Valid && BestPrimal.ExactObj >= BestDual - 1e-4)

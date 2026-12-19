@@ -2450,8 +2450,8 @@ static void guardHeavySpeculatedClusters(const B2BStageContext &Ctx,
       return false;
     double Br1Cost = Ctx.CM.guardSegmentCost(Score, /*TwoWay=*/false);
     // Keep small/medium unmatched ALU speculative; guard only when the cluster
-    // payload clearly outweighs a 1-way EXECZ guard (4x margin).
-    return Weight >= 4.0 * Br1Cost;
+    // payload clearly outweighs a 1-way EXECZ guard (6x margin).
+    return Weight >= 6.0 * Br1Cost;
   };
 
   SmallVector<B2BSegment, 8> Out;
