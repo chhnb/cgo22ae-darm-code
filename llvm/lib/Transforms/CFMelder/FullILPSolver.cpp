@@ -1259,6 +1259,7 @@ static Stage1OldRes solveStage1OldILP(
   int64_t RemIters = MaxLpIters;
   auto HP = buildModel(/*WithTopo=*/false, RemNodes);
   bool UsedTopo = false;
+  bool HaveSol = false;
   unsigned Cuts = 0;
   std::vector<unsigned> Chosen;
 
@@ -1299,8 +1300,9 @@ static Stage1OldRes solveStage1OldILP(
     else
       Out.DualBound = H.getObjectiveValue() + ExitConst;
 
-    const auto &ColVal = H.getSolution().col_value;
-    if (ColVal.size() < TotalVars) {
+    const auto &Sol = H.getSolution();
+    const auto &ColVal = Sol.col_value;
+    if (!Sol.value_valid || ColVal.size() < TotalVars) {
       if (HitIter)
         Out.LimitHit = "lp_iters";
       else if (St != HighsModelStatus::kOptimal)
@@ -1308,6 +1310,7 @@ static Stage1OldRes solveStage1OldILP(
       break;
     }
 
+    HaveSol = true;
     Chosen.clear();
     std::vector<std::pair<unsigned, unsigned>> Pairs;
     for (unsigned M = 0; M < NumC; ++M) {
@@ -1390,6 +1393,9 @@ static Stage1OldRes solveStage1OldILP(
     }
   }
 
+  if (!Out.Optimal && Out.LimitHit == "none" && Cuts >= 32)
+    Out.LimitHit = "cut_limit";
+
   // Deterministic cycle repair if limit hit mid-cycle
   if (!Chosen.empty()) {
     while (true) {
@@ -1421,8 +1427,9 @@ static Stage1OldRes solveStage1OldILP(
                                   }),
                    Chosen.end());
     }
-    Out.Sol = deriveFullSolution(Inst, Chosen, Cfg);
   }
+  if (HaveSol)
+    Out.Sol = deriveFullSolution(Inst, Chosen, Cfg);
   Out.UsedTopo = UsedTopo;
   return Out;
 }
@@ -1583,9 +1590,16 @@ FullILPResult solveFullILP2Way(const Stage1Instance &Inst,
                      TotalNonSpec, PickS1->ObjFull2Way, OldR.MatchableNodes, OldR.CutRounds, OldR.TotalCyclesCut);
   }
   ensureLag();
+  std::string FbReason = OldR.LimitHit;
+  if (FbReason == "none") {
+    if (OldR.Infeasible)
+      FbReason = "infeasible";
+    else if (OldR.Sol.Valid && !OldR.Sol.FeasibleHmax)
+      FbReason = "hmax";
+  }
   return emitAudit(makeResultFromDerived(
-                       Inst, LagDer, "FallbackLag(" + OldR.LimitHit + ")",
-                       /*Certified=*/false, /*FallbackLag=*/true, OldR.LimitHit,
+                       Inst, LagDer, "FallbackLag(" + FbReason + ")",
+                       /*Certified=*/false, /*FallbackLag=*/true, FbReason,
                        OldR.DualBound + Kappa0, OldR.MipNodes, OldR.LpIters, T0),
                    TotalNonSpec, LagDer.ObjFull2Way, OldR.MatchableNodes,
                    OldR.CutRounds, OldR.TotalCyclesCut);
